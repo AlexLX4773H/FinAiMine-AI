@@ -4,6 +4,7 @@ Missing data is always ``None`` (never 0). Return windows are calendar-based and
 from the last non-NaN value on or before the window start (API contract, Conventions).
 """
 
+import html
 import math
 import re
 from datetime import date
@@ -89,10 +90,10 @@ def spark(s: pd.Series, n: int = 30) -> list[float | None]:
 
 
 def snippet(text: str | None, limit: int = 200) -> str:
-    """Text with tags stripped and whitespace collapsed, cut on a word at ``limit`` with an ellipsis."""
+    """Text with tags stripped, entities decoded and whitespace collapsed, cut on a word at ``limit`` with an ellipsis."""
     if not text:
         return ""
-    plain = " ".join(_TAG_RE.sub(" ", text).split())
+    plain = " ".join(html.unescape(_TAG_RE.sub(" ", text)).split())
     if len(plain) <= limit:
         return plain
     cut = plain.rfind(" ", 0, limit + 1)

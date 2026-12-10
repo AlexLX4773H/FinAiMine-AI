@@ -153,3 +153,9 @@ def test_round_or_none():
     assert round_or_none(1.23456, 2) == 1.23
     assert round_or_none(float("nan"), 2) is None
     assert round_or_none(None, 2) is None
+
+
+def test_snippet_decodes_entities_after_stripping_tags():
+    assert snippet("<p>AT&amp;T &amp; M&amp;M&#39;s&nbsp;x</p>") == "AT&T & M&M's x"
+    # unescaping must not turn escaped markup into a real tag that is then kept or stripped
+    assert snippet("&lt;b&gt;bold&lt;/b&gt;") == "<b>bold</b>"
