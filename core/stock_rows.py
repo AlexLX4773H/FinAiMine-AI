@@ -170,6 +170,13 @@ class Snapshot:
     fundamentals: dict[str, pd.DataFrame]
 
 
+def _up_to(frame: pd.DataFrame, latest: str | None) -> pd.DataFrame:
+    """The rows dated on or before ``latest`` (none at all when there is no session); undated frames pass through."""
+    if frame.empty or "date" not in frame.columns:
+        return frame
+    return frame.iloc[0:0] if latest is None else frame[frame["date"] <= latest]
+
+
 def load_snapshot(wh: Warehouse) -> Snapshot:
     """Read every table once and normalise its dates; ``as_of`` comes from this same snapshot.
     """
@@ -186,7 +193,7 @@ def load_snapshot(wh: Warehouse) -> Snapshot:
         nifty_ret_1d=window_return_pct(nifty, days=1),
         nifty_ret_1m=window_return_pct(nifty, months=1),
         features=by_ticker,
-        sentiment=_by_ticker(_iso_dates(wh.table("gold_sentiment_agg"))),
+        sentiment=_by_ticker(_up_to(_iso_dates(wh.table("gold_sentiment_agg")), latest)),
         predictions=_by_ticker(wh.table("gold_predictions")),
         fundamentals=_by_ticker(wh.table("silver_fundamentals")),
     )

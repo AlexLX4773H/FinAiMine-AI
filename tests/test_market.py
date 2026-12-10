@@ -301,6 +301,32 @@ def test_daily_14_is_the_last_14_dates_with_rows(tmp_path):
     assert block.most_covered == []
 
 
+def test_sentiment_dated_after_the_last_session_never_leaks(tmp_path):
+    rows = [
+        {**sentiment("2026-12-08", 1, 0, 0, 0.1), "news_count": 3},
+        {**sentiment("2026-12-09", 2, 1, 0, 0.2), "news_count": 4},
+        {**sentiment("2026-12-12", 5, 5, 5, 0.9), "news_count": 9},  # a Saturday: after the last session
+    ]
+    settings, wh, uni = custom_world(
+        tmp_path,
+        ["RELIANCE.NS"],
+        moves(RELIANCE=(50.0, 51.0)),
+        gold_sentiment_agg=(rows, SENTIMENT_AGG_SCHEMA),
+    )
+    client = TestClient(create_app(settings))
+    body = overview(client)
+    assert body["as_of"] == "2026-12-09"
+    daily = body["sentiment"]["daily_14"]
+    assert [d["date"] for d in daily] == ["2026-12-08", "2026-12-09"]
+    assert daily[-1] == {"date": "2026-12-09", "bullish": 2, "bearish": 1, "neutral": 0}
+    assert body["sentiment"]["last_session"] == {"bullish": 2, "bearish": 1, "neutral": 0}  # the last bar's counts
+    assert body["sentiment"]["most_covered"] == [{"symbol": "RELIANCE", "count": 4}]
+    detail = client.get("/api/stocks/RELIANCE").json()
+    assert [d["date"] for d in detail["sentiment_daily"]] == ["2026-12-08", "2026-12-09"]
+    assert detail["sentiment_daily"][-1]["avg"] == 0.2
+    assert stock(client, "RELIANCE")["sentiment_7d"] == {"bullish": 3, "bearish": 1, "neutral": 0, "avg": 0.15}
+
+
 # ---- the model block -------------------------------------------------------------------
 
 
