@@ -24,6 +24,7 @@ from api.schemas import (
     SentimentDay,
     StockDetail,
     StockRow,
+    StocksResponse,
     Technicals,
 )
 from config.settings import Settings
@@ -63,11 +64,6 @@ def _text(x: object) -> str | None:
     return None if x is None or pd.isna(x) else str(x)
 
 
-def as_of_iso(wh: Warehouse) -> str | None:
-    latest = wh.latest_session()
-    return latest.isoformat() if latest is not None else None
-
-
 def normalise_symbol(raw: str) -> str:
     """``" reliance.ns "`` -> ``"RELIANCE"``."""
     return symbol_of(raw.strip().upper())
@@ -76,13 +72,32 @@ def normalise_symbol(raw: str) -> str:
 # ---- market calendar -------------------------------------------------------------------
 
 
-def _calendar(features: pd.DataFrame, latest: date | None) -> pd.Index:
-    """The market's sessions up to ``latest``, ascending: the ^NSEI dates, else every date seen."""
-    if latest is None or features.empty or "date" not in features.columns:
+def _iso_dates(frame: pd.DataFrame) -> pd.DataFrame:
+    """``frame`` with its ``date`` column as canonical ``YYYY-MM-DD`` strings (unparseable -> null)."""
+    if frame.empty or "date" not in frame.columns:
+        return frame
+    return frame.assign(date=pd.to_datetime(frame["date"], errors="coerce").dt.strftime("%Y-%m-%d"))
+
+
+def _session_dates(features: pd.DataFrame) -> pd.Series:
+    """The market's session dates as ISO strings: the ^NSEI dates, else every date seen."""
+    if features.empty or "date" not in features.columns:
+        return pd.Series(dtype=object)
+    nifty_dates = features.loc[features["ticker"] == NIFTY_TICKER, "date"].dropna()
+    return nifty_dates if not nifty_dates.empty else features["date"].dropna()
+
+
+def _latest_session(features: pd.DataFrame) -> str | None:
+    """What ``Warehouse.latest_session`` gives, from the already-normalised table."""
+    dates = _session_dates(features)
+    return None if dates.empty else str(dates.max())
+
+
+def _calendar(features: pd.DataFrame, latest: str | None) -> pd.Index:
+    """The market's sessions up to ``latest`` (ISO), ascending, as ``datetime.date``."""
+    if latest is None:
         return pd.Index([], dtype=object)
-    nifty_dates = features.loc[features["ticker"] == NIFTY_TICKER, "date"]
-    dates = nifty_dates if not nifty_dates.empty else features["date"]
-    sessions = {d for d in pd.to_datetime(dates.dropna()).dt.date if d <= latest}
+    sessions = {date.fromisoformat(d) for d in _session_dates(features) if d <= latest}
     return pd.Index(sorted(sessions), dtype=object)
 
 
@@ -101,8 +116,8 @@ def _nifty_close(features: pd.DataFrame, calendar: pd.Index) -> pd.Series:
 
 def nifty_series(wh: Warehouse) -> pd.Series:
     """The Nifty 50 close on the market calendar, indexed by ``datetime.date`` (all NaN if there is no ^NSEI)."""
-    features = wh.table("gold_stock_features")
-    return _nifty_close(features, _calendar(features, wh.latest_session()))
+    features = _iso_dates(wh.table("gold_stock_features"))
+    return _nifty_close(features, _calendar(features, _latest_session(features)))
 
 
 def _spark_30(series: pd.Series) -> list[float | None]:
@@ -140,18 +155,19 @@ class _Tables:
 
 
 def _load(wh: Warehouse) -> _Tables:
-    latest = wh.latest_session()
-    features = wh.table("gold_stock_features")
+    """Read every table once and normalise its dates; ``as_of`` comes from this same snapshot."""
+    features = _iso_dates(wh.table("gold_stock_features"))
+    latest = _latest_session(features)
     calendar = _calendar(features, latest)
     nifty = _nifty_close(features, calendar)
     return _Tables(
-        as_of=latest.isoformat() if latest is not None else None,
+        as_of=latest,
         calendar=calendar,
         nifty=nifty,
         nifty_ret_1d=window_return_pct(nifty, days=1),
         nifty_ret_1m=window_return_pct(nifty, months=1),
         features=_by_ticker(features),
-        sentiment=_by_ticker(wh.table("gold_sentiment_agg")),
+        sentiment=_by_ticker(_iso_dates(wh.table("gold_sentiment_agg"))),
         predictions=_by_ticker(wh.table("gold_predictions")),
         fundamentals=_by_ticker(wh.table("silver_fundamentals")),
     )
@@ -214,6 +230,7 @@ def _sentiment_days(t: _Tables, ticker: str) -> pd.DataFrame:
 
 def _sentiment_7d(days: pd.DataFrame) -> Sentiment7d:
     if days.empty:
+        # The schema makes the counts ints, so "no data" is 0/0/0; avg None is what marks it as no data.
         return Sentiment7d(bullish=0, bearish=0, neutral=0, avg=None)
     return Sentiment7d(
         bullish=int(days["bullish_count"].sum()),
@@ -231,19 +248,8 @@ def _latest_prediction(t: _Tables, ticker: str) -> pd.Series | None:
     return None if dated_rows.empty else dated_rows.sort_values("as_of_date").iloc[-1]
 
 
-def _row_model(prediction: pd.Series | None) -> RowModel | None:
-    if prediction is None:
-        return None
-    predicted = pct(prediction.get("predicted_return"))
-    implied = _field(prediction, "implied_close")
-    beats = _flag(prediction.get("beats_baseline"))
-    if predicted is None or implied is None or beats is None:
-        return None
-    return RowModel(predicted_return_pct=_value(predicted), implied_close=_price(implied), beats_baseline=beats)
-
-
-def _detail_model(prediction: pd.Series | None) -> ModelOut | None:
-    """None unless every field the contract makes mandatory is present."""
+def _model(prediction: pd.Series | None) -> ModelOut | None:
+    """The one eligibility rule for a stock's model: None unless every mandatory contract field is present."""
     if prediction is None:
         return None
     predicted = pct(prediction.get("predicted_return"))
@@ -272,6 +278,17 @@ def _detail_model(prediction: pd.Series | None) -> ModelOut | None:
     )
 
 
+def _row_model(model: ModelOut | None) -> RowModel | None:
+    """The list view of a model, derived from the detail's so both views always agree."""
+    if model is None:
+        return None
+    return RowModel(
+        predicted_return_pct=model.predicted_return_pct,
+        implied_close=model.implied_close,
+        beats_baseline=model.beats_baseline,
+    )
+
+
 def _latest_fundamentals(t: _Tables, ticker: str) -> pd.Series | None:
     frame = t.fundamentals.get(ticker)
     if frame is None or frame.empty:
@@ -287,6 +304,7 @@ def _row(t: _Tables, stock: UniverseStock, s: Settings) -> StockRow:
     row = latest.row
     fundamentals = _latest_fundamentals(t, stock.ticker)
     closes = latest.closes
+    ret_1m = window_return_pct(closes, months=1)
     return StockRow(
         symbol=stock.symbol,
         ticker=stock.ticker,
@@ -296,16 +314,16 @@ def _row(t: _Tables, stock: UniverseStock, s: Settings) -> StockRow:
         change=_price(None if latest.close is None or latest.prev_close is None else latest.close - latest.prev_close),
         ret_1d_pct=_value(latest.ret_1d),
         ret_1w_pct=_value(window_return_pct(closes, days=7)),
-        ret_1m_pct=_value(window_return_pct(closes, months=1)),
+        ret_1m_pct=_value(ret_1m),
         ret_1y_pct=_value(window_return_pct(closes, months=12)),
         excess_1d_pts=_value(excess_pts(latest.ret_1d, t.nifty_ret_1d)),
-        excess_1m_pts=_value(excess_pts(window_return_pct(closes, months=1), t.nifty_ret_1m)),
+        excess_1m_pts=_value(excess_pts(ret_1m, t.nifty_ret_1m)),
         rsi_14=_value(_field(row, "rsi_14")),
         delivery_pct=_value(latest.delivery_pct),
         delivery_avg_20_pct=_value(latest.delivery_avg_20),
         delivery_spike=latest.delivery_spike,
         sentiment_7d=_sentiment_7d(_sentiment_days(t, stock.ticker)),
-        model=_row_model(_latest_prediction(t, stock.ticker)),
+        model=_row_model(_model(_latest_prediction(t, stock.ticker))),
         pe=_value(None if fundamentals is None else _field(fundamentals, "pe_ratio")),
         market_cap=_price(None if fundamentals is None else _field(fundamentals, "market_cap")),
         volatility_20d_pct=_value(pct(row.get("volatility_20d"))),
@@ -319,11 +337,21 @@ def _above_sma_200(close: float | None, sma_200: float | None) -> bool | None:
     return None if close is None or sma_200 is None else close > sma_200
 
 
-def build_rows(wh: Warehouse, uni: Universe, s: Settings) -> tuple[list[StockRow], list[float | None]]:
-    """One row per enabled stock, sorted by symbol, plus the Nifty's last 30 sessions."""
-    t = _load(wh)
+def _rows(t: _Tables, uni: Universe, s: Settings) -> tuple[list[StockRow], list[float | None]]:
     rows = [_row(t, stock, s) for stock in sorted(uni.stocks, key=lambda x: x.symbol)]
     return rows, [_price(v) for v in _spark_30(t.nifty)]
+
+
+def build_rows(wh: Warehouse, uni: Universe, s: Settings) -> tuple[list[StockRow], list[float | None]]:
+    """One row per enabled stock, sorted by symbol, plus the Nifty's last 30 sessions."""
+    return _rows(_load(wh), uni, s)
+
+
+def build_stocks_response(wh: Warehouse, uni: Universe, s: Settings) -> StocksResponse:
+    """The ``GET /api/stocks`` body; ``as_of`` comes from the same snapshot as the rows."""
+    t = _load(wh)
+    rows, nifty_spark_30 = _rows(t, uni, s)
+    return StocksResponse(as_of=t.as_of, source=STOCK_SOURCE, nifty_spark_30=nifty_spark_30, stocks=rows)
 
 
 # ---- detail ----------------------------------------------------------------------------
@@ -394,7 +422,7 @@ def build_detail(wh: Warehouse, uni: Universe, s: Settings, symbol: str) -> Stoc
             atr_14=_price(_field(row, "atr_14")),
             volatility_20d_pct=_value(pct(row.get("volatility_20d"))),
         ),
-        model=_detail_model(_latest_prediction(t, stock.ticker)),
+        model=_model(_latest_prediction(t, stock.ticker)),
         fundamentals=_fundamentals_out(_latest_fundamentals(t, stock.ticker)),
         sentiment_daily=[
             SentimentDay(

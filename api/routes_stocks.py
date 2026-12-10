@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from api.deps import current_user, get_settings, get_universe, get_warehouse
 from api.schemas import StockDetail, StocksResponse
 from config.settings import Settings
-from core.stock_rows import STOCK_SOURCE, as_of_iso, build_detail, build_rows, normalise_symbol
+from core.stock_rows import build_detail, build_stocks_response, normalise_symbol
 from core.universe import Universe
 from core.warehouse import Warehouse
 
@@ -18,8 +18,7 @@ def list_stocks(
     uni: Universe = Depends(get_universe),
     settings: Settings = Depends(get_settings),
 ) -> StocksResponse:
-    rows, nifty_spark_30 = build_rows(wh, uni, settings)
-    return StocksResponse(as_of=as_of_iso(wh), source=STOCK_SOURCE, nifty_spark_30=nifty_spark_30, stocks=rows)
+    return build_stocks_response(wh, uni, settings)
 
 
 @router.get("/{symbol}", response_model=StockDetail)

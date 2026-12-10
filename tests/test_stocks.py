@@ -1,9 +1,21 @@
-import pytest
+import dataclasses
+import json
 
+import pytest
+from fastapi.testclient import TestClient
+
+from config.settings import load_settings
 from core.stock_rows import build_detail, build_rows, nifty_series
 from core.universe import load_universe
 from core.warehouse import Warehouse
-from tests.factories import STOCK_FEATURES_SCHEMA, _write
+from main import create_app
+from tests.factories import (
+    FUNDAMENTALS_SCHEMA,
+    PREDICTIONS_SCHEMA,
+    SENTIMENT_AGG_SCHEMA,
+    STOCK_FEATURES_SCHEMA,
+    _write,
+)
 
 
 def stock(client, symbol: str) -> dict:
@@ -200,7 +212,7 @@ def test_delivery_spike_ratio_comes_from_settings(settings, wh_root, config_root
     rows, _ = build_rows(wh, uni, settings)
     assert {r.symbol: r.delivery_spike for r in rows}["TCS"] is False
 
-    lowered = type(settings)(**{**settings.__dict__, "delivery_spike_ratio": 1.1})
+    lowered = dataclasses.replace(settings, delivery_spike_ratio=1.1)
     rows, _ = build_rows(wh, uni, lowered)
     assert {r.symbol: r.delivery_spike for r in rows}["TCS"] is True
 
@@ -253,3 +265,151 @@ def test_calendar_is_the_union_of_dates_when_nifty_is_absent(settings, wh_root, 
     assert reliance.close is None and reliance.change is None and reliance.ret_1d_pct is None
     assert reliance.spark_30 == [None] * 27 + [100.0, 110.0, None]
     assert reliance.excess_1d_pts is None
+
+
+def custom_world(tmp_path, tickers: list[str], features: list[dict], **tables: tuple[list[dict], object]):
+    """A tiny warehouse and universe of one's own; returns (settings, warehouse, universe)."""
+    wh_root, config_root = tmp_path / "wh", tmp_path / "cfg"
+    _write(wh_root, "gold_stock_features", features, STOCK_FEATURES_SCHEMA, ["ticker"])
+    for key, (rows, schema) in tables.items():
+        _write(wh_root, key, rows, schema)
+    config_root.mkdir()
+    (config_root / "universe.json").write_text(
+        json.dumps({"stocks": [{"ticker": t, "enabled": True, "name": t} for t in tickers]}), encoding="utf-8"
+    )
+    settings = load_settings(
+        {
+            "FINAIMINE_AUTH_MODE": "dev",
+            "DELTA_WAREHOUSE_PATH": str(wh_root),
+            "CONFIG_STORE_PATH": str(config_root),
+            "STATE_DB_PATH": str(tmp_path / "state.db"),
+        }
+    )
+    wh = Warehouse(wh_root)
+    return settings, wh, load_universe(config_root, wh)
+
+
+def two_sessions(*tickers: str) -> list[dict]:
+    rows = [{"ticker": "^NSEI", "date": d, "close": c} for d, c in (("2026-12-08", 100.0), ("2026-12-09", 101.0))]
+    for t in tickers:
+        rows += [{"ticker": t, "date": "2026-12-08", "close": 50.0}, {"ticker": t, "date": "2026-12-09", "close": 51.0}]
+    return rows
+
+
+def prediction(**overrides) -> dict:
+    row = {
+        "ticker": "RELIANCE.NS",
+        "as_of_date": "2026-12-09",
+        "predicted_return": 0.01,
+        "implied_close": 51.5,
+        "baseline_return": 0.001,
+        "model_version": "v1",
+        "horizon": "1-session",
+        "beats_baseline": True,
+    }
+    return {**row, **overrides}
+
+
+@pytest.mark.parametrize("missing", ["baseline_return", "model_version", "horizon", "implied_close", "beats_baseline"])
+def test_model_is_null_in_row_and_detail_when_a_required_field_is_missing(tmp_path, missing):
+    settings, wh, uni = custom_world(
+        tmp_path,
+        ["RELIANCE.NS"],
+        two_sessions("RELIANCE.NS"),
+        gold_predictions=([prediction(**{missing: None})], PREDICTIONS_SCHEMA),
+    )
+    rows, _ = build_rows(wh, uni, settings)
+    detail = build_detail(wh, uni, settings, "RELIANCE")
+    assert rows[0].model is None
+    assert detail is not None and detail.model is None
+
+
+def test_model_is_the_same_in_row_and_detail(tmp_path):
+    settings, wh, uni = custom_world(
+        tmp_path,
+        ["RELIANCE.NS"],
+        two_sessions("RELIANCE.NS"),
+        gold_predictions=([prediction()], PREDICTIONS_SCHEMA),
+    )
+    rows, _ = build_rows(wh, uni, settings)
+    detail = build_detail(wh, uni, settings, "RELIANCE")
+    assert rows[0].model is not None and detail is not None and detail.model is not None
+    assert rows[0].model.model_dump() == {
+        "predicted_return_pct": detail.model.predicted_return_pct,
+        "implied_close": detail.model.implied_close,
+        "beats_baseline": detail.model.beats_baseline,
+    }
+
+
+def test_non_canonical_date_strings_are_normalised_once(tmp_path):
+    features = [
+        {**r, "date": r["date"] + " 00:00:00"} for r in two_sessions("RELIANCE.NS")
+    ]
+    settings, wh, uni = custom_world(tmp_path, ["RELIANCE.NS"], features)
+    stocks, nifty_spark = build_rows(wh, uni, settings)
+    row = stocks[0]
+    assert row.date == "2026-12-09"
+    assert row.close == 51.0
+    assert row.ret_1d_pct == 2.0
+    assert nifty_spark[-2:] == [100.0, 101.0]
+    detail = build_detail(wh, uni, settings, "RELIANCE")
+    assert detail is not None and detail.as_of == "2026-12-09" and detail.quote.close == 51.0
+
+
+def test_list_as_of_comes_from_the_rows_snapshot(client):
+    body = client.get("/api/stocks").json()
+    assert body["as_of"] == "2026-12-09"
+    assert body["stocks"][2]["date"] == body["as_of"]
+
+
+def sentiment(day: str, bullish, bearish, neutral, avg) -> dict:
+    return {
+        "ticker": "RELIANCE.NS",
+        "date": day,
+        "avg_sentiment": avg,
+        "news_count": 1,
+        "bullish_count": bullish,
+        "bearish_count": bearish,
+        "neutral_count": neutral,
+    }
+
+
+def test_sentiment_skips_days_with_a_null_count(tmp_path):
+    days = [
+        sentiment("2026-12-07", 1, 0, 0, 0.5),
+        sentiment("2026-12-08", None, 2, 2, 0.9),  # no bullish count: not a day with data
+        sentiment("2026-12-09", 3, 1, 0, 0.1),
+    ]
+    settings, wh, uni = custom_world(
+        tmp_path, ["RELIANCE.NS"], two_sessions("RELIANCE.NS"), gold_sentiment_agg=(days, SENTIMENT_AGG_SCHEMA)
+    )
+    row = build_rows(wh, uni, settings)[0][0]
+    assert row.sentiment_7d.model_dump() == {"bullish": 4, "bearish": 1, "neutral": 0, "avg": 0.3}
+    detail = build_detail(wh, uni, settings, "RELIANCE")
+    assert detail is not None
+    assert [d.date for d in detail.sentiment_daily] == ["2026-12-07", "2026-12-09"]
+
+
+def test_fundamentals_use_the_latest_period_whatever_the_row_order(tmp_path):
+    def fundamentals(period: str, pe: float) -> dict:
+        return {"ticker": "RELIANCE.NS", "period": period, "pe_ratio": pe}
+
+    rows = [fundamentals("FY2026", 24.1), fundamentals("FY2027", 30.0), fundamentals("FY2025", 22.0)]
+    settings, wh, uni = custom_world(
+        tmp_path, ["RELIANCE.NS"], two_sessions("RELIANCE.NS"), silver_fundamentals=(rows, FUNDAMENTALS_SCHEMA)
+    )
+    assert build_rows(wh, uni, settings)[0][0].pe == 30.0
+    detail = build_detail(wh, uni, settings, "RELIANCE")
+    assert detail is not None and detail.fundamentals is not None
+    assert (detail.fundamentals.period, detail.fundamentals.pe) == ("FY2027", 30.0)
+
+
+def test_symbols_with_ampersand_and_hyphen(tmp_path):
+    tickers = ["M&M.NS", "BAJAJ-AUTO.NS"]
+    settings, wh, uni = custom_world(tmp_path, tickers, two_sessions(*tickers))
+    client = TestClient(create_app(settings))
+    listed = [s["symbol"] for s in client.get("/api/stocks").json()["stocks"]]
+    assert listed == ["BAJAJ-AUTO", "M&M"]
+    assert client.get("/api/stocks/M%26M").json()["ticker"] == "M&M.NS"
+    assert client.get("/api/stocks/bajaj-auto").json()["ticker"] == "BAJAJ-AUTO.NS"
+    assert client.get("/api/stocks/M%26X").json() == {"detail": "FinAiMine doesn't track M&X."}
