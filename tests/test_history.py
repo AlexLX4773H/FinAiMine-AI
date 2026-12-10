@@ -1,14 +1,17 @@
 import dataclasses
+from datetime import date
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
 
 from config.settings import load_settings
-from core.stock_rows import _iso_dates, build_nifty_history, build_stock_history
-from core.universe import load_universe
+from core.stock_rows import _iso_dates, _own_rows, build_nifty_history, build_rows, build_stock_history
+from core.universe import Universe, UniverseStock, load_universe
 from core.warehouse import Warehouse
 from main import create_app
+from tests.factories import DOUBLE, STRING, _write
 from tests.test_stocks import custom_world, two_sessions
 
 HISTORY_SOURCE = "gold_stock_features"
@@ -133,6 +136,35 @@ def test_history_bars_are_the_stocks_own_rows_only(tmp_path):
     assert [(b.date, b.close) for b in body.bars] == [("2026-12-08", 50.0), ("2026-12-09", 52.0)]
     assert body.bars[-1].news_count == 3.0 and body.bars[-1].avg_sentiment == -0.25
     assert body.bars[0].news_count is None  # never coerced to 0
+
+
+def test_history_has_no_bar_after_the_last_session(tmp_path):
+    features = two_sessions("RELIANCE.NS") + [{"ticker": "RELIANCE.NS", "date": "2026-12-10", "close": 53.0}]
+    settings, wh, uni = custom_world(tmp_path, ["RELIANCE.NS"], features)  # the last ^NSEI session is 2026-12-09
+    body = build_stock_history(wh, uni, settings, "RELIANCE", None, None)
+    assert body.as_of == "2026-12-09"
+    assert [b.date for b in body.bars] == ["2026-12-08", "2026-12-09"]  # nothing dated after as_of
+    assert [b.date for b in build_stock_history(wh, uni, settings, "RELIANCE", date(2026, 12, 10), None).bars] == []
+    row = build_rows(wh, uni, settings)[0][0]
+    assert row.date == body.bars[-1].date == "2026-12-09" and row.close == body.bars[-1].close == 51.0
+
+
+def test_history_without_a_date_column_is_empty_not_an_error(tmp_path, settings):
+    schema = pa.schema([("ticker", STRING), ("close", DOUBLE)])
+    root = tmp_path / "no_date_warehouse"
+    _write(root, "gold_stock_features", [{"ticker": "RELIANCE.NS", "close": 1.0}], schema)
+    wh = Warehouse(root)
+    uni = Universe(stocks=[UniverseStock(ticker="RELIANCE.NS", symbol="RELIANCE", name="Reliance")], fund_codes=[])
+    body = build_stock_history(wh, uni, settings, "RELIANCE", None, None)
+    assert body.bars == [] and body.as_of is None
+    assert build_nifty_history(wh, None, None).bars == []
+    assert _own_rows(wh.table("gold_stock_features"), "RELIANCE.NS", None, None).empty
+
+
+@pytest.mark.parametrize(("symbol", "expected"), [("RELIANCE", True), ("TCS", False)])
+def test_history_latest_spike_flag_is_the_stocks_row_flag(client, symbol, expected):
+    row = next(s for s in client.get("/api/stocks").json()["stocks"] if s["symbol"] == symbol)
+    assert history(client, symbol)["bars"][-1]["delivery_spike"] is row["delivery_spike"] is expected
 
 
 def test_history_dates_are_normalised(tmp_path):

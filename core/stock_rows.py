@@ -454,12 +454,16 @@ def build_detail(wh: Warehouse, uni: Universe, s: Settings, symbol: str) -> Stoc
 def _own_rows(features: pd.DataFrame, ticker: str, start: date | None, end: date | None) -> pd.DataFrame:
     """The ticker's own dated rows, one per date (the last wins), oldest first, within ``start..end`` inclusive.
 
-    No row, no bar: sessions the ticker has no row on are never filled in.
+    No row, no bar: sessions the ticker has no row on are never filled in. Nothing after the
+    snapshot's latest session (``as_of``) is returned either, so history never outruns the rows.
     """
-    if features.empty or "ticker" not in features.columns:
+    if features.empty or "ticker" not in features.columns or "date" not in features.columns:
         return features.iloc[0:0]
     rows = features[features["ticker"] == ticker].dropna(subset=["date"])
     rows = rows.drop_duplicates("date", keep="last").sort_values("date")
+    latest = _latest_session(features)
+    if latest is not None:
+        rows = rows[rows["date"] <= latest]
     if start is not None:
         rows = rows[rows["date"] >= start.isoformat()]
     if end is not None:
