@@ -67,11 +67,14 @@ PREDICTIONS_SCHEMA = pa.schema(
         ("predicted_return", DOUBLE),
         ("implied_close", DOUBLE),
         ("baseline_return", DOUBLE),
+        ("model_version", STRING),
+        ("horizon", STRING),
         ("test_mae_return", DOUBLE),
         ("test_direction_accuracy", DOUBLE),
         ("baseline_mae_return", DOUBLE),
         ("baseline_direction_accuracy", DOUBLE),
         ("beats_baseline", BOOLEAN),
+        ("train_end_date", STRING),
     ]
 )
 NEWS_SCHEMA = pa.schema(
@@ -154,6 +157,7 @@ def _stock_feature_rows() -> list[dict]:
                 row.update(open=close, high=close * 1.01, low=close * 0.99, volume=1_000_000.0)
             if ticker == "RELIANCE.NS" and last:
                 row.update(rsi_14=64.8, sma_200=2100.0)
+                row.update(week_52_high=3000.0, week_52_low=1500.0, dist_52w=0.9575, volatility_20d=0.2)
             rows.append(row)
     return rows
 
@@ -165,6 +169,12 @@ def _prediction_rows() -> list[dict]:
         test_direction_accuracy=0.541,
         baseline_direction_accuracy=0.503,
         beats_baseline=True,
+        baseline_return=0.0005,
+        test_mae_return=0.0112,
+        baseline_mae_return=0.0125,
+        model_version="v1",
+        horizon="1-session",
+        train_end_date="2026-06-30",
     )
     return [
         {"ticker": "RELIANCE.NS", "as_of_date": "2026-12-08", "predicted_return": 0.0042, **common},
