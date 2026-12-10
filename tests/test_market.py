@@ -1,7 +1,8 @@
+import pyarrow as pa
 from fastapi.testclient import TestClient
 
-from api.routes_market import build_market_overview
 from config.settings import load_settings
+from core.market import build_market_overview
 from core.stock_rows import STOCK_SOURCE
 from main import create_app
 from tests.factories import (
@@ -225,6 +226,43 @@ def test_most_covered_is_capped_at_five_and_most_news_at_ten(tmp_path):
     result = build_market_overview(wh, uni, settings)
     assert [c.symbol for c in result.sentiment.most_covered] == ["C12", "C11", "C10", "C09", "C08"]
     assert [r.symbol for r in result.movers.most_news] == [f"C{k:02d}" for k in range(12, 2, -1)]
+
+
+def test_a_null_count_day_is_not_covered_news(tmp_path):
+    rows = [
+        {**sentiment("2026-12-09", None, 1, 1, 0.1), "ticker": "X1.NS", "news_count": 9},  # a null count: no data
+        {**sentiment("2026-12-09", 1, 0, 0, 0.1), "ticker": "X2.NS", "news_count": 2},
+    ]
+    settings, wh, uni = custom_world(
+        tmp_path,
+        tickers_of("X1", "X2"),
+        moves(X1=(50.0, 51.0), X2=(50.0, 51.0)),
+        gold_sentiment_agg=(rows, SENTIMENT_AGG_SCHEMA),
+    )
+    result = build_market_overview(wh, uni, settings)
+    assert [(c.symbol, c.count) for c in result.sentiment.most_covered] == [("X2", 2)]
+    assert [r.symbol for r in result.movers.most_news] == ["X2"]
+    assert result.sentiment.last_session.model_dump() == {"bullish": 1, "bearish": 0, "neutral": 0}
+
+
+def test_sentiment_table_without_a_date_column_is_empty_not_an_error(tmp_path):
+    schema = pa.schema(
+        [
+            ("ticker", pa.string()),
+            ("news_count", pa.int64()),
+            ("bullish_count", pa.int64()),
+            ("bearish_count", pa.int64()),
+            ("neutral_count", pa.int64()),
+        ]
+    )
+    rows = [{"ticker": "RELIANCE.NS", "news_count": 3, "bullish_count": 1, "bearish_count": 0, "neutral_count": 0}]
+    settings, wh, uni = custom_world(
+        tmp_path, ["RELIANCE.NS"], moves(RELIANCE=(50.0, 51.0)), gold_sentiment_agg=(rows, schema)
+    )
+    result = build_market_overview(wh, uni, settings)
+    assert result.sentiment.daily_14 == [] and result.sentiment.most_covered == []
+    assert result.sentiment.last_session.model_dump() == {"bullish": 0, "bearish": 0, "neutral": 0}
+    assert result.movers.most_news == []
 
 
 def test_sentiment_counts_ignore_disabled_stocks_and_incomplete_days(tmp_path):

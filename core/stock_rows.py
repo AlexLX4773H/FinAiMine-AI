@@ -40,18 +40,20 @@ STOCK_SOURCE = "gold_stock_features,gold_sentiment_agg,gold_predictions,silver_f
 HISTORY_SOURCE = "gold_stock_features"
 
 SPARK_LENGTH = 30
-SENTIMENT_DAYS = 7
+ROW_SENTIMENT_DAYS = 7  # days of sentiment on a stock row / detail
+SENTIMENT_COUNTS = ["bullish_count", "bearish_count", "neutral_count"]
+SENTIMENT_DAY_COLUMNS = ["ticker", "date", "news_count", *SENTIMENT_COUNTS]
 PRICE_DP = 2  # prices, levels, money
 VALUE_DP = 4  # percents, percentage points, ratios and indicators
 
 _EMPTY_ROW = pd.Series(dtype=float)
 
 
-def _price(x: object) -> float | None:
+def round_price(x: object) -> float | None:
     return round_or_none(x, PRICE_DP)
 
 
-def _value(x: object) -> float | None:
+def round_value(x: object) -> float | None:
     return round_or_none(x, VALUE_DP)
 
 
@@ -153,10 +155,13 @@ def _by_ticker(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
 
 
 @dataclass(frozen=True)
-class _Tables:
+class Snapshot:
+    """Every table read once, with dates normalised; ``as_of`` is the latest session of this same snapshot."""
+
     as_of: str | None
     calendar: pd.Index
     nifty: pd.Series
+    has_nifty: bool
     nifty_ret_1d: float | None
     nifty_ret_1m: float | None
     features: dict[str, pd.DataFrame]
@@ -165,23 +170,35 @@ class _Tables:
     fundamentals: dict[str, pd.DataFrame]
 
 
-def _load(wh: Warehouse) -> _Tables:
-    """Read every table once and normalise its dates; ``as_of`` comes from this same snapshot."""
+def load_snapshot(wh: Warehouse) -> Snapshot:
+    """Read every table once and normalise its dates; ``as_of`` comes from this same snapshot.
+    """
     features = _iso_dates(wh.table("gold_stock_features"))
     latest = _latest_session(features)
     calendar = _calendar(features, latest)
     nifty = _nifty_close(features, calendar)
-    return _Tables(
+    by_ticker = _by_ticker(features)
+    return Snapshot(
         as_of=latest,
         calendar=calendar,
         nifty=nifty,
+        has_nifty=NIFTY_TICKER in by_ticker,
         nifty_ret_1d=window_return_pct(nifty, days=1),
         nifty_ret_1m=window_return_pct(nifty, months=1),
-        features=_by_ticker(features),
+        features=by_ticker,
         sentiment=_by_ticker(_iso_dates(wh.table("gold_sentiment_agg"))),
         predictions=_by_ticker(wh.table("gold_predictions")),
         fundamentals=_by_ticker(wh.table("silver_fundamentals")),
     )
+
+
+def nifty_quote(t: Snapshot) -> tuple[float | None, float | None]:
+    """The Nifty's ``(close, change)`` on the latest session, rounded; both None when it has no close there."""
+    close = num(t.nifty.iloc[-1]) if len(t.nifty) else None
+    if close is None:
+        return None, None
+    prev = _prev_value(t.nifty)
+    return round_price(close), round_price(None if prev is None else close - prev)
 
 
 # ---- per-stock pieces ------------------------------------------------------------------
@@ -197,12 +214,13 @@ class _Latest:
     prev_close: float | None
     ret_1d: float | None
     delivery_pct: float | None
+    delivery_ratio: float | None  # delivery % over its 20-session average, as the warehouse has it
     delivery_avg_20: float | None
     delivery_spike: bool
     pos_52w: float | None
 
 
-def _latest(t: _Tables, ticker: str, s: Settings) -> _Latest:
+def _latest(t: Snapshot, ticker: str, s: Settings) -> _Latest:
     frame = t.features.get(ticker, pd.DataFrame())
     closes = _on_calendar(frame, "close", t.calendar)
     on_day = frame[frame["date"] == t.as_of] if not frame.empty and t.as_of is not None else frame.iloc[0:0]
@@ -218,25 +236,41 @@ def _latest(t: _Tables, ticker: str, s: Settings) -> _Latest:
         prev_close=_prev_value(closes) if close is not None else None,
         ret_1d=window_return_pct(closes, days=1),
         delivery_pct=delivery_pct,
+        delivery_ratio=ratio,
         delivery_avg_20=delivery_pct / ratio if delivery_pct is not None and ratio else None,
         delivery_spike=_is_spike(ratio, s),
         pos_52w=_field(row, "dist_52w"),
     )
 
 
-def _session_date(t: _Tables, latest: _Latest) -> str | None:
+def _session_date(t: Snapshot, latest: _Latest) -> str | None:
     """The session a close belongs to: the latest session, and only if the stock has a close on it."""
     return t.as_of if latest.close is not None else None
 
 
-def _sentiment_days(t: _Tables, ticker: str) -> pd.DataFrame:
+def valid_sentiment_days(frame: pd.DataFrame) -> pd.DataFrame:
+    """The one rule for "a day with sentiment data": it has a date and all three counts.
+
+    One row per date (the last wins), ascending; a row with a null count is not a day with data.
+    """
+    if frame.empty or any(c not in frame.columns for c in ["date", *SENTIMENT_COUNTS]):
+        return frame.iloc[0:0]
+    valid = frame.dropna(subset=["date", *SENTIMENT_COUNTS]).drop_duplicates("date", keep="last")
+    return valid.sort_values("date")
+
+
+def sentiment_day_rows(t: Snapshot, tickers: list[str]) -> pd.DataFrame:
+    """Every valid sentiment day of the given tickers, with ``SENTIMENT_DAY_COLUMNS`` (empty if there are none)."""
+    frames = [valid_sentiment_days(t.sentiment[ticker]) for ticker in tickers if ticker in t.sentiment]
+    if not frames:
+        return pd.DataFrame(columns=SENTIMENT_DAY_COLUMNS)
+    return pd.concat(frames).reindex(columns=SENTIMENT_DAY_COLUMNS)
+
+
+def _sentiment_days(t: Snapshot, ticker: str) -> pd.DataFrame:
     """The stock's last 7 dates that have counts, ascending."""
     frame = t.sentiment.get(ticker)
-    if frame is None or frame.empty:
-        return pd.DataFrame()
-    counts = ["bullish_count", "bearish_count", "neutral_count"]
-    valid = frame.dropna(subset=["date", *counts]).drop_duplicates("date", keep="last")
-    return valid.sort_values("date").tail(SENTIMENT_DAYS)
+    return valid_sentiment_days(frame if frame is not None else pd.DataFrame()).tail(ROW_SENTIMENT_DAYS)
 
 
 def _sentiment_7d(days: pd.DataFrame) -> Sentiment7d:
@@ -247,16 +281,21 @@ def _sentiment_7d(days: pd.DataFrame) -> Sentiment7d:
         bullish=int(days["bullish_count"].sum()),
         bearish=int(days["bearish_count"].sum()),
         neutral=int(days["neutral_count"].sum()),
-        avg=_value(days["avg_sentiment"].mean()),
+        avg=round_value(days["avg_sentiment"].mean()),
     )
 
 
-def _latest_prediction(t: _Tables, ticker: str) -> pd.Series | None:
+def _latest_prediction(t: Snapshot, ticker: str) -> pd.Series | None:
     frame = t.predictions.get(ticker)
     if frame is None:
         return None
     dated_rows = frame.dropna(subset=["as_of_date"])
     return None if dated_rows.empty else dated_rows.sort_values("as_of_date").iloc[-1]
+
+
+def model_for(t: Snapshot, ticker: str) -> ModelOut | None:
+    """The stock's latest prediction as a model, or None when it fails the one eligibility rule."""
+    return _model(_latest_prediction(t, ticker))
 
 
 def _model(prediction: pd.Series | None) -> ModelOut | None:
@@ -275,14 +314,14 @@ def _model(prediction: pd.Series | None) -> ModelOut | None:
         return None
     return ModelOut(
         as_of_date=as_of_date,
-        predicted_return_pct=_value(predicted),
-        implied_close=_price(implied),
-        baseline_return_pct=_value(baseline),
+        predicted_return_pct=round_value(predicted),
+        implied_close=round_price(implied),
+        baseline_return_pct=round_value(baseline),
         beats_baseline=beats,
-        test_direction_accuracy_pct=_value(pct(prediction.get("test_direction_accuracy"))),
-        baseline_direction_accuracy_pct=_value(pct(prediction.get("baseline_direction_accuracy"))),
-        test_mae_return_pct=_value(pct(prediction.get("test_mae_return"))),
-        baseline_mae_return_pct=_value(pct(prediction.get("baseline_mae_return"))),
+        test_direction_accuracy_pct=round_value(pct(prediction.get("test_direction_accuracy"))),
+        baseline_direction_accuracy_pct=round_value(pct(prediction.get("baseline_direction_accuracy"))),
+        test_mae_return_pct=round_value(pct(prediction.get("test_mae_return"))),
+        baseline_mae_return_pct=round_value(pct(prediction.get("baseline_mae_return"))),
         model_version=version,
         horizon=horizon,
         train_end_date=_text(prediction.get("train_end_date")),
@@ -300,7 +339,7 @@ def _row_model(model: ModelOut | None) -> RowModel | None:
     )
 
 
-def _latest_fundamentals(t: _Tables, ticker: str) -> pd.Series | None:
+def _latest_fundamentals(t: Snapshot, ticker: str) -> pd.Series | None:
     frame = t.fundamentals.get(ticker)
     if frame is None or frame.empty:
         return None
@@ -310,58 +349,72 @@ def _latest_fundamentals(t: _Tables, ticker: str) -> pd.Series | None:
 # ---- rows ------------------------------------------------------------------------------
 
 
-def _row(t: _Tables, stock: UniverseStock, s: Settings) -> StockRow:
+@dataclass(frozen=True)
+class StockView:
+    """A stock row with what only the market overview needs beside it."""
+
+    row: StockRow
+    delivery_ratio: float | None  # the warehouse's unrounded ratio, for ranking spikes
+
+
+def _view(t: Snapshot, stock: UniverseStock, s: Settings) -> StockView:
     latest = _latest(t, stock.ticker, s)
     row = latest.row
     fundamentals = _latest_fundamentals(t, stock.ticker)
     closes = latest.closes
     ret_1m = window_return_pct(closes, months=1)
-    return StockRow(
+    row_out = StockRow(
         symbol=stock.symbol,
         ticker=stock.ticker,
         name=stock.name,
         date=_session_date(t, latest),
-        close=_price(latest.close),
-        change=_price(None if latest.close is None or latest.prev_close is None else latest.close - latest.prev_close),
-        ret_1d_pct=_value(latest.ret_1d),
-        ret_1w_pct=_value(window_return_pct(closes, days=7)),
-        ret_1m_pct=_value(ret_1m),
-        ret_1y_pct=_value(window_return_pct(closes, months=12)),
-        excess_1d_pts=_value(excess_pts(latest.ret_1d, t.nifty_ret_1d)),
-        excess_1m_pts=_value(excess_pts(ret_1m, t.nifty_ret_1m)),
-        rsi_14=_value(_field(row, "rsi_14")),
-        delivery_pct=_value(latest.delivery_pct),
-        delivery_avg_20_pct=_value(latest.delivery_avg_20),
+        close=round_price(latest.close),
+        change=round_price(None if latest.close is None or latest.prev_close is None else latest.close - latest.prev_close),
+        ret_1d_pct=round_value(latest.ret_1d),
+        ret_1w_pct=round_value(window_return_pct(closes, days=7)),
+        ret_1m_pct=round_value(ret_1m),
+        ret_1y_pct=round_value(window_return_pct(closes, months=12)),
+        excess_1d_pts=round_value(excess_pts(latest.ret_1d, t.nifty_ret_1d)),
+        excess_1m_pts=round_value(excess_pts(ret_1m, t.nifty_ret_1m)),
+        rsi_14=round_value(_field(row, "rsi_14")),
+        delivery_pct=round_value(latest.delivery_pct),
+        delivery_avg_20_pct=round_value(latest.delivery_avg_20),
         delivery_spike=latest.delivery_spike,
         sentiment_7d=_sentiment_7d(_sentiment_days(t, stock.ticker)),
-        model=_row_model(_model(_latest_prediction(t, stock.ticker))),
-        pe=_value(None if fundamentals is None else _field(fundamentals, "pe_ratio")),
-        market_cap=_price(None if fundamentals is None else _field(fundamentals, "market_cap")),
-        volatility_20d_pct=_value(pct(row.get("volatility_20d"))),
-        pos_52w=_value(latest.pos_52w),
+        model=_row_model(model_for(t, stock.ticker)),
+        pe=round_value(None if fundamentals is None else _field(fundamentals, "pe_ratio")),
+        market_cap=round_price(None if fundamentals is None else _field(fundamentals, "market_cap")),
+        volatility_20d_pct=round_value(pct(row.get("volatility_20d"))),
+        pos_52w=round_value(latest.pos_52w),
         above_sma_200=_above_sma_200(latest.close, _field(row, "sma_200")),
-        spark_30=[_price(v) for v in _spark_30(closes)],
+        spark_30=[round_price(v) for v in _spark_30(closes)],
     )
+    return StockView(row=row_out, delivery_ratio=latest.delivery_ratio)
 
 
 def _above_sma_200(close: float | None, sma_200: float | None) -> bool | None:
     return None if close is None or sma_200 is None else close > sma_200
 
 
-def _rows(t: _Tables, uni: Universe, s: Settings) -> tuple[list[StockRow], list[float | None]]:
-    rows = [_row(t, stock, s) for stock in sorted(uni.stocks, key=lambda x: x.symbol)]
-    return rows, [_price(v) for v in _spark_30(t.nifty)]
+def stock_views(t: Snapshot, uni: Universe, s: Settings) -> list[StockView]:
+    """One view per enabled stock, sorted by symbol."""
+    return [_view(t, stock, s) for stock in sorted(uni.stocks, key=lambda x: x.symbol)]
+
+
+def rows_for(t: Snapshot, uni: Universe, s: Settings) -> tuple[list[StockRow], list[float | None]]:
+    """``build_rows`` over an already-loaded snapshot."""
+    return [v.row for v in stock_views(t, uni, s)], [round_price(v) for v in _spark_30(t.nifty)]
 
 
 def build_rows(wh: Warehouse, uni: Universe, s: Settings) -> tuple[list[StockRow], list[float | None]]:
     """One row per enabled stock, sorted by symbol, plus the Nifty's last 30 sessions."""
-    return _rows(_load(wh), uni, s)
+    return rows_for(load_snapshot(wh), uni, s)
 
 
 def build_stocks_response(wh: Warehouse, uni: Universe, s: Settings) -> StocksResponse:
     """The ``GET /api/stocks`` body; ``as_of`` comes from the same snapshot as the rows."""
-    t = _load(wh)
-    rows, nifty_spark_30 = _rows(t, uni, s)
+    t = load_snapshot(wh)
+    rows, nifty_spark_30 = rows_for(t, uni, s)
     return StocksResponse(as_of=t.as_of, source=STOCK_SOURCE, nifty_spark_30=nifty_spark_30, stocks=rows)
 
 
@@ -373,15 +426,15 @@ def _fundamentals_out(fundamentals: pd.Series | None) -> Fundamentals | None:
         return None
     return Fundamentals(
         period=_text(fundamentals.get("period")),
-        pe=_value(_field(fundamentals, "pe_ratio")),
-        pb=_value(_field(fundamentals, "pb_ratio")),
-        eps=_value(_field(fundamentals, "eps")),
-        market_cap=_price(_field(fundamentals, "market_cap")),
-        dividend_yield_pct=_value(_field(fundamentals, "dividend_yield")),
-        profit_margin_pct=_value(_field(fundamentals, "profit_margin")),
-        debt_to_equity=_value(_field(fundamentals, "debt_to_equity")),
-        revenue=_price(_field(fundamentals, "revenue")),
-        net_income=_price(_field(fundamentals, "net_income")),
+        pe=round_value(_field(fundamentals, "pe_ratio")),
+        pb=round_value(_field(fundamentals, "pb_ratio")),
+        eps=round_value(_field(fundamentals, "eps")),
+        market_cap=round_price(_field(fundamentals, "market_cap")),
+        dividend_yield_pct=round_value(_field(fundamentals, "dividend_yield")),
+        profit_margin_pct=round_value(_field(fundamentals, "profit_margin")),
+        debt_to_equity=round_value(_field(fundamentals, "debt_to_equity")),
+        revenue=round_price(_field(fundamentals, "revenue")),
+        net_income=round_price(_field(fundamentals, "net_income")),
     )
 
 
@@ -392,7 +445,7 @@ def build_detail(wh: Warehouse, uni: Universe, s: Settings, symbol: str) -> Stoc
     if stock is None:
         return None
 
-    t = _load(wh)
+    t = load_snapshot(wh)
     latest = _latest(t, stock.ticker, s)
     row = latest.row
     change = None if latest.close is None or latest.prev_close is None else latest.close - latest.prev_close
@@ -405,35 +458,35 @@ def build_detail(wh: Warehouse, uni: Universe, s: Settings, symbol: str) -> Stoc
         name=stock.name,
         quote=Quote(
             date=_session_date(t, latest),
-            close=_price(latest.close),
-            change=_price(change),
-            change_pct=_value(latest.ret_1d),
-            excess_1d_pts=_value(excess_pts(latest.ret_1d, t.nifty_ret_1d)),
-            prev_close=_price(latest.prev_close),
-            open=_price(_field(row, "open")),
-            high=_price(_field(row, "high")),
-            low=_price(_field(row, "low")),
-            volume=_price(_field(row, "volume")),
-            delivery_qty=_price(_field(row, "delivery_qty")),
-            delivery_pct=_value(latest.delivery_pct),
-            delivery_avg_20_pct=_value(latest.delivery_avg_20),
+            close=round_price(latest.close),
+            change=round_price(change),
+            change_pct=round_value(latest.ret_1d),
+            excess_1d_pts=round_value(excess_pts(latest.ret_1d, t.nifty_ret_1d)),
+            prev_close=round_price(latest.prev_close),
+            open=round_price(_field(row, "open")),
+            high=round_price(_field(row, "high")),
+            low=round_price(_field(row, "low")),
+            volume=round_price(_field(row, "volume")),
+            delivery_qty=round_price(_field(row, "delivery_qty")),
+            delivery_pct=round_value(latest.delivery_pct),
+            delivery_avg_20_pct=round_value(latest.delivery_avg_20),
             delivery_spike=latest.delivery_spike,
-            week_52_high=_price(_field(row, "week_52_high")),
-            week_52_low=_price(_field(row, "week_52_low")),
-            pos_52w=_value(latest.pos_52w),
+            week_52_high=round_price(_field(row, "week_52_high")),
+            week_52_low=round_price(_field(row, "week_52_low")),
+            pos_52w=round_value(latest.pos_52w),
         ),
         technicals=Technicals(
-            rsi_14=_value(_field(row, "rsi_14")),
-            macd=_value(_field(row, "macd")),
-            macd_signal=_value(_field(row, "macd_signal")),
-            macd_hist=_value(_field(row, "macd_hist")),
-            sma_20=_price(_field(row, "sma_20")),
-            sma_50=_price(_field(row, "sma_50")),
-            sma_200=_price(_field(row, "sma_200")),
-            atr_14=_price(_field(row, "atr_14")),
-            volatility_20d_pct=_value(pct(row.get("volatility_20d"))),
+            rsi_14=round_value(_field(row, "rsi_14")),
+            macd=round_value(_field(row, "macd")),
+            macd_signal=round_value(_field(row, "macd_signal")),
+            macd_hist=round_value(_field(row, "macd_hist")),
+            sma_20=round_price(_field(row, "sma_20")),
+            sma_50=round_price(_field(row, "sma_50")),
+            sma_200=round_price(_field(row, "sma_200")),
+            atr_14=round_price(_field(row, "atr_14")),
+            volatility_20d_pct=round_value(pct(row.get("volatility_20d"))),
         ),
-        model=_model(_latest_prediction(t, stock.ticker)),
+        model=model_for(t, stock.ticker),
         fundamentals=_fundamentals_out(_latest_fundamentals(t, stock.ticker)),
         sentiment_daily=[
             SentimentDay(
@@ -441,7 +494,7 @@ def build_detail(wh: Warehouse, uni: Universe, s: Settings, symbol: str) -> Stoc
                 bullish=int(day["bullish_count"]),
                 bearish=int(day["bearish_count"]),
                 neutral=int(day["neutral_count"]),
-                avg=_value(day["avg_sentiment"]),
+                avg=round_value(day["avg_sentiment"]),
             )
             for _, day in sentiment_days.iterrows()
         ],
@@ -474,14 +527,14 @@ def _own_rows(features: pd.DataFrame, ticker: str, start: date | None, end: date
 def _history_bar(row: pd.Series, s: Settings) -> HistoryBar:
     return HistoryBar(
         date=str(row["date"]),
-        open=_price(_field(row, "open")),
-        high=_price(_field(row, "high")),
-        low=_price(_field(row, "low")),
-        close=_price(_field(row, "close")),
-        volume=_price(_field(row, "volume")),
-        delivery_pct=_value(_field(row, "delivery_pct")),
+        open=round_price(_field(row, "open")),
+        high=round_price(_field(row, "high")),
+        low=round_price(_field(row, "low")),
+        close=round_price(_field(row, "close")),
+        volume=round_price(_field(row, "volume")),
+        delivery_pct=round_value(_field(row, "delivery_pct")),
         delivery_spike=_is_spike(_field(row, "delivery_spike"), s),
-        avg_sentiment=_value(_field(row, "avg_sentiment")),
+        avg_sentiment=round_value(_field(row, "avg_sentiment")),
         news_count=_field(row, "news_count"),
     )
 
@@ -514,5 +567,5 @@ def build_nifty_history(wh: Warehouse, start: date | None, end: date | None) -> 
     return IndexHistory(
         as_of=_latest_session(features),
         source=HISTORY_SOURCE,
-        bars=[CloseBar(date=str(row["date"]), close=_price(_field(row, "close"))) for _, row in rows.iterrows()],
+        bars=[CloseBar(date=str(row["date"]), close=round_price(_field(row, "close"))) for _, row in rows.iterrows()],
     )
