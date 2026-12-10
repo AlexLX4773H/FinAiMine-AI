@@ -1,8 +1,8 @@
 """Stock rows and stock detail, built from the warehouse and nothing else.
 
 Every per-stock series is put on the market's session calendar (the ^NSEI dates, or the union
-of all dates when ^NSEI is absent) ending at ``Warehouse.latest_session()`` before anything is
-calculated. A stock with no row, or a null close, on the latest session therefore has no close,
+of all dates when ^NSEI is absent) ending at the latest session of the same snapshot (the max
+of those dates, the same as ``Warehouse.latest_session()``) before anything is calculated. A stock with no row, or a null close, on the latest session therefore has no close,
 change or return: it never borrows an older value. Numbers are rounded here, at the response
 boundary; ``core.calc`` stays unrounded. Missing is ``None``, never 0.
 
@@ -16,13 +16,17 @@ import numpy as np
 import pandas as pd
 
 from api.schemas import (
+    CloseBar,
     Fundamentals,
+    HistoryBar,
+    IndexHistory,
     ModelOut,
     Quote,
     RowModel,
     Sentiment7d,
     SentimentDay,
     StockDetail,
+    StockHistory,
     StockRow,
     StocksResponse,
     Technicals,
@@ -33,6 +37,7 @@ from core.universe import Universe, UniverseStock, symbol_of
 from core.warehouse import NIFTY_TICKER, Warehouse
 
 STOCK_SOURCE = "gold_stock_features,gold_sentiment_agg,gold_predictions,silver_fundamentals"
+HISTORY_SOURCE = "gold_stock_features"
 
 SPARK_LENGTH = 30
 SENTIMENT_DAYS = 7
@@ -60,6 +65,11 @@ def _field(row: pd.Series, column: str) -> float | None:
     return num(row.get(column))
 
 
+def _is_spike(ratio: float | None, s: Settings) -> bool:
+    """The contract's delivery-spike rule; ``False`` (never None) when the ratio is missing."""
+    return ratio is not None and ratio >= s.delivery_spike_ratio
+
+
 def _text(x: object) -> str | None:
     return None if x is None or pd.isna(x) else str(x)
 
@@ -76,7 +86,8 @@ def _iso_dates(frame: pd.DataFrame) -> pd.DataFrame:
     """``frame`` with its ``date`` column as canonical ``YYYY-MM-DD`` strings (unparseable -> null)."""
     if frame.empty or "date" not in frame.columns:
         return frame
-    return frame.assign(date=pd.to_datetime(frame["date"], errors="coerce").dt.strftime("%Y-%m-%d"))
+    parsed = pd.to_datetime(frame["date"], format="ISO8601", errors="coerce")  # per element, so mixed formats survive
+    return frame.assign(date=parsed.dt.strftime("%Y-%m-%d"))
 
 
 def _session_dates(features: pd.DataFrame) -> pd.Series:
@@ -208,7 +219,7 @@ def _latest(t: _Tables, ticker: str, s: Settings) -> _Latest:
         ret_1d=window_return_pct(closes, days=1),
         delivery_pct=delivery_pct,
         delivery_avg_20=delivery_pct / ratio if delivery_pct is not None and ratio else None,
-        delivery_spike=ratio is not None and ratio >= s.delivery_spike_ratio,
+        delivery_spike=_is_spike(ratio, s),
         pos_52w=_field(row, "dist_52w"),
     )
 
@@ -434,4 +445,70 @@ def build_detail(wh: Warehouse, uni: Universe, s: Settings, symbol: str) -> Stoc
             )
             for _, day in sentiment_days.iterrows()
         ],
+    )
+
+
+# ---- history ---------------------------------------------------------------------------
+
+
+def _own_rows(features: pd.DataFrame, ticker: str, start: date | None, end: date | None) -> pd.DataFrame:
+    """The ticker's own dated rows, one per date (the last wins), oldest first, within ``start..end`` inclusive.
+
+    No row, no bar: sessions the ticker has no row on are never filled in.
+    """
+    if features.empty or "ticker" not in features.columns:
+        return features.iloc[0:0]
+    rows = features[features["ticker"] == ticker].dropna(subset=["date"])
+    rows = rows.drop_duplicates("date", keep="last").sort_values("date")
+    if start is not None:
+        rows = rows[rows["date"] >= start.isoformat()]
+    if end is not None:
+        rows = rows[rows["date"] <= end.isoformat()]
+    return rows
+
+
+def _history_bar(row: pd.Series, s: Settings) -> HistoryBar:
+    return HistoryBar(
+        date=str(row["date"]),
+        open=_price(_field(row, "open")),
+        high=_price(_field(row, "high")),
+        low=_price(_field(row, "low")),
+        close=_price(_field(row, "close")),
+        volume=_price(_field(row, "volume")),
+        delivery_pct=_value(_field(row, "delivery_pct")),
+        delivery_spike=_is_spike(_field(row, "delivery_spike"), s),
+        avg_sentiment=_value(_field(row, "avg_sentiment")),
+        news_count=_field(row, "news_count"),
+    )
+
+
+def build_stock_history(
+    wh: Warehouse, uni: Universe, s: Settings, symbol: str, start: date | None, end: date | None
+) -> StockHistory | None:
+    """The stock's own daily rows (``start..end`` inclusive), or None when it is not an enabled stock.
+
+    ``as_of`` is the latest session of the same snapshot the bars come from.
+    """
+    wanted = normalise_symbol(symbol)
+    stock = next((x for x in uni.stocks if x.symbol == wanted), None)
+    if stock is None:
+        return None
+    features = _iso_dates(wh.table("gold_stock_features"))
+    rows = _own_rows(features, stock.ticker, start, end)
+    return StockHistory(
+        as_of=_latest_session(features),
+        source=HISTORY_SOURCE,
+        symbol=stock.symbol,
+        bars=[_history_bar(row, s) for _, row in rows.iterrows()],
+    )
+
+
+def build_nifty_history(wh: Warehouse, start: date | None, end: date | None) -> IndexHistory:
+    """The Nifty 50's own daily closes (``start..end`` inclusive); a null close stays null."""
+    features = _iso_dates(wh.table("gold_stock_features"))
+    rows = _own_rows(features, NIFTY_TICKER, start, end)
+    return IndexHistory(
+        as_of=_latest_session(features),
+        source=HISTORY_SOURCE,
+        bars=[CloseBar(date=str(row["date"]), close=_price(_field(row, "close"))) for _, row in rows.iterrows()],
     )
