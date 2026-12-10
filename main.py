@@ -18,6 +18,7 @@ from api.routes_stocks import router as stocks_router
 from api.routes_dashboard import router as dashboard_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per whoami cache miss is noise
 logger = logging.getLogger("FinAiMine-AI")
 
 
@@ -28,11 +29,16 @@ def create_app(
     warehouse: Warehouse | None = None,
 ) -> FastAPI:
     settings = settings or load_settings()
+    owned_checker: SessionChecker | None = None
+    if session_checker is None and settings.auth_mode == "session":
+        owned_checker = session_checker = SessionChecker(settings.workspace_url)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         logger.info("FinAiMine-AI service is starting up on %s:%d...", settings.host, settings.port)
         yield
+        if owned_checker is not None:
+            owned_checker.close()
         logger.info("FinAiMine-AI service is shutting down...")
 
     app = FastAPI(
@@ -42,10 +48,8 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = settings
-    if session_checker is None and settings.auth_mode == "session":
-        session_checker = SessionChecker(settings.workspace_url)
     app.state.session_checker = session_checker
-    app.state.warehouse = warehouse or Warehouse(settings.warehouse_path)
+    app.state.warehouse = warehouse if warehouse is not None else Warehouse(settings.warehouse_path)
 
     app.add_middleware(
         CORSMiddleware,

@@ -1,3 +1,5 @@
+import hashlib
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -100,9 +102,7 @@ def test_dev_mode_is_admin(client):
 
 def test_cache_key_is_not_the_cookie(checker):
     assert checker.check("good") == User("alex", "reader")
-    assert checker._cache
-    assert "good" not in checker._cache
-    assert all("good" not in key for key in checker._cache)
+    assert list(checker._cache) == [hashlib.sha256(b"good").hexdigest()]
 
 
 def test_cookie_goes_only_in_the_cookie_header(checker, workspace):
@@ -112,10 +112,79 @@ def test_cookie_goes_only_in_the_cookie_header(checker, workspace):
     assert request.headers["cookie"] == "finaimine_session=good"
 
 
+HOSTILE_COOKIE_HEADERS = [
+    pytest.param(b"finaimine_session=\xff", id="non-ascii-bytes"),
+    pytest.param(b'finaimine_session="\377"', id="quoted-octal-non-ascii"),
+    pytest.param(b"finaimine_session=abc\r\nX-Evil: 1", id="raw-crlf"),
+    pytest.param(b'finaimine_session="abc\015\012X-Evil: 1"', id="quoted-octal-crlf"),
+    pytest.param(b'finaimine_session="abc\073 other=1"', id="quoted-octal-semicolon"),
+    pytest.param(b"finaimine_session=" + b"a" * 5000, id="over-long"),
+]
+
+
+@pytest.mark.parametrize("header", HOSTILE_COOKIE_HEADERS)
+def test_malformed_cookie_is_401_without_asking_the_workspace(session_client, workspace, header):
+    resp = session_client.get("/api/me", headers={"Cookie": header})
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "login required"}
+    assert workspace.calls == 0
+    assert not session_client.app.state.session_checker._cache
+
+
+def test_checker_rejects_anything_but_a_session_token(checker, workspace):
+    for cookie in ["a;b", "a b", "a\r\nb", "caf\u00e9", '"quoted"', "x" * 4097]:
+        assert checker.check(cookie) is None
+    assert workspace.calls == 0
+    assert not checker._cache
+
+
+def test_signed_token_shaped_cookie_is_accepted(workspace):
+    token = "eyJ1c2VyIjoiYWxleCJ9.aGVsbG8.c2ln-_x=="
+    checker = SessionChecker(WORKSPACE, transport=workspace.transport)
+    with pytest.raises(WorkspaceUnavailable):  # fake answers 500 for unknown cookies: it was asked
+        checker.check(token)
+    assert workspace.calls == 1
+
+
 def test_missing_or_empty_cookie_makes_no_request(checker, workspace):
     assert checker.check(None) is None
     assert checker.check("") is None
     assert workspace.calls == 0
+
+
+def test_set_cookie_from_the_workspace_is_never_kept():
+    def refresh(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"user": "alex", "role": "reader"},
+            headers={"Set-Cookie": "finaimine_session=REFRESHED; Path=/; Max-Age=604800"},
+        )
+
+    checker = SessionChecker(WORKSPACE, transport=httpx.MockTransport(refresh))
+    assert checker.check("good") == User("alex", "reader")
+    assert len(checker._client.cookies.jar) == 0
+
+
+def test_empty_username_is_unavailable():
+    def empty(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"user": "", "role": "reader"})
+
+    checker = SessionChecker(WORKSPACE, transport=httpx.MockTransport(empty))
+    with pytest.raises(WorkspaceUnavailable):
+        checker.check("good")
+
+
+def test_close_closes_the_client(checker):
+    checker.close()
+    assert checker._client.is_closed
+
+
+def test_503_cause_is_logged_without_the_cookie(session_client, caplog):
+    session_client.cookies.set("finaimine_session", "boom")
+    with caplog.at_level("WARNING", logger="api.deps"):
+        assert session_client.get("/api/me").status_code == 503
+    assert "workspace answered 500" in caplog.text
+    assert "boom" not in caplog.text.replace("workspace answered 500", "")
 
 
 def test_valid_session_is_cached_until_ttl_expires(workspace):
@@ -127,6 +196,18 @@ def test_valid_session_is_cached_until_ttl_expires(workspace):
     assert workspace.calls == 1
     now[0] = 31.0
     assert checker.check("good") == User("alex", "reader")
+    assert workspace.calls == 2
+
+
+def test_unauthenticated_answer_is_cached_until_ttl_expires(workspace):
+    now = [0.0]
+    checker = SessionChecker(WORKSPACE, transport=workspace.transport, ttl_s=30.0, clock=lambda: now[0])
+    assert checker.check("bad") is None
+    now[0] = 29.0
+    assert checker.check("bad") is None
+    assert workspace.calls == 1
+    now[0] = 31.0
+    assert checker.check("bad") is None
     assert workspace.calls == 2
 
 
@@ -159,7 +240,7 @@ def test_default_cache_cap_is_4096(workspace):
     checker = SessionChecker(WORKSPACE, transport=workspace.transport)
     for i in range(4096 + 50):
         checker._store(f"cookie-{i}", None)
-    assert len(checker._cache) <= 4096
+    assert len(checker._cache) == 4096
 
 
 def test_expired_entries_are_pruned_on_insert(workspace):
@@ -210,3 +291,7 @@ def test_cors_allows_ui_origin_with_credentials(session_client):
         "/api/me", headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "GET"}
     )
     assert "access-control-allow-origin" not in evil.headers
+
+    session_client.cookies.set("finaimine_session", "good")
+    simple = session_client.get("/api/me", headers={"Origin": "http://evil.example"})
+    assert "access-control-allow-origin" not in simple.headers

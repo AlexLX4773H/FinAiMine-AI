@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from core.auth import Role
+
 
 class _Contract(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -105,7 +107,7 @@ class CloseBar(_Contract):
 
 class Me(_Contract):
     username: str
-    role: Literal["reader", "writer", "contributor", "admin"]
+    role: Role
 
 
 # ---- GET /api/market/overview ----------------------------------------------------------

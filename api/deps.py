@@ -1,11 +1,15 @@
 """FastAPI dependencies shared by the platform routes."""
 
+import logging
+
 from fastapi import HTTPException, Request
 
 from config.settings import Settings
 from core.auth import SESSION_COOKIE, User, WorkspaceUnavailable
 from core.universe import Universe, load_universe
 from core.warehouse import Warehouse
+
+logger = logging.getLogger(__name__)
 
 
 def get_settings(request: Request) -> Settings:
@@ -27,7 +31,8 @@ def current_user(request: Request) -> User:
         return User("dev", "admin")
     try:
         user = request.app.state.session_checker.check(request.cookies.get(SESSION_COOKIE))
-    except WorkspaceUnavailable:
+    except WorkspaceUnavailable as exc:
+        logger.warning("sign-in check failed: %s", exc)
         raise HTTPException(503, "Can't check your sign-in right now.") from None
     if user is None:
         raise HTTPException(401, "login required")

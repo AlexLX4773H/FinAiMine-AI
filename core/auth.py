@@ -7,15 +7,22 @@ logged or used as a cache key (the key is its SHA-256).
 """
 
 import hashlib
+import http.cookiejar
+import re
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 import httpx
 
 SESSION_COOKIE = "finaimine_session"
-ROLES = frozenset({"reader", "writer", "contributor", "admin"})
+Role = Literal["reader", "writer", "contributor", "admin"]
+ROLES = frozenset(get_args(Role))
+# The workspace cookie is a Starlette SessionMiddleware token: base64 data, then itsdangerous's
+# ".timestamp.signature". Anything else is rejected before it can reach an outgoing header.
+_TOKEN = re.compile(r"[A-Za-z0-9+/=._-]{1,4096}")
 WHOAMI_TIMEOUT_S = 3.0
 DEFAULT_MAX_ENTRIES = 4096
 
@@ -45,7 +52,14 @@ class SessionChecker:
         self._ttl_s = ttl_s
         self._clock = clock
         self._max_entries = max_entries
-        self._client = httpx.Client(transport=transport, timeout=WHOAMI_TIMEOUT_S, follow_redirects=False)
+        # The workspace re-signs the session and sets the cookie on every valid answer. The jar
+        # refuses all cookies so a refreshed token for one user can never be sent for another.
+        self._client = httpx.Client(
+            transport=transport,
+            timeout=WHOAMI_TIMEOUT_S,
+            follow_redirects=False,
+            cookies=http.cookiejar.CookieJar(http.cookiejar.DefaultCookiePolicy(allowed_domains=[])),
+        )
         # sha256(cookie) -> (expires_at, user or None); dict order is insertion order, oldest first.
         self._cache: dict[str, tuple[float, User | None]] = {}
         self._lock = threading.Lock()
@@ -55,7 +69,7 @@ class SessionChecker:
 
         Raises WorkspaceUnavailable when the workspace gives any other answer.
         """
-        if not cookie:
+        if not cookie or not _TOKEN.fullmatch(cookie):
             return None
         key = hashlib.sha256(cookie.encode()).hexdigest()
 
@@ -67,6 +81,9 @@ class SessionChecker:
         user = self._ask_workspace(cookie)
         self._store(key, user)
         return user
+
+    def close(self) -> None:
+        self._client.close()
 
     def _ask_workspace(self, cookie: str) -> User | None:
         try:
@@ -86,7 +103,7 @@ class SessionChecker:
         if not isinstance(body, dict):
             raise WorkspaceUnavailable("workspace answered 200 with an unexpected body")
         username, role = body.get("user"), body.get("role")
-        if not isinstance(username, str) or role not in ROLES:
+        if not isinstance(username, str) or not username or role not in ROLES:
             raise WorkspaceUnavailable("workspace answered 200 with an unexpected body")
         return User(username=username, role=role)
 
@@ -94,8 +111,12 @@ class SessionChecker:
         """Cache an answer under ``key``: drop expired entries, then the oldest beyond the cap."""
         with self._lock:
             now = self._clock()
-            for stale in [k for k, (expires_at, _) in self._cache.items() if expires_at <= now]:
-                del self._cache[stale]
+            # Insertion order is expiry order (constant TTL, monotonic clock): stop at the first live entry.
+            while self._cache:
+                oldest = next(iter(self._cache))
+                if self._cache[oldest][0] > now:
+                    break
+                del self._cache[oldest]
             self._cache.pop(key, None)  # re-insert at the newest position
             self._cache[key] = (now + self._ttl_s, user)
             while len(self._cache) > self._max_entries:
