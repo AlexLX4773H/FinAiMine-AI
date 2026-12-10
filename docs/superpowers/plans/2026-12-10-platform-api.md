@@ -64,7 +64,7 @@ Read both before starting. The contract wins on any field name, unit or rule.
 ### Task 1: Settings, app factory and test harness
 
 **Files:**
-- Modify: `config/settings.py` (replace module constants with a `Settings` dataclass; keep `OLLAMA_*`, `GROQ_API_KEY`, `GEMINI_API_KEY` as fields)
+- Modify: `config/settings.py` (add a `Settings` dataclass and `load_settings`. Keep the existing module-level constants and `read_delta_table`: `agent/`, the old routers and `main.py`'s `__main__` import them until Task 12 removes the unused ones)
 - Modify: `main.py`
 - Create: `pytest.ini`, `requirements-dev.txt`, `tests/__init__.py`, `tests/test_settings.py`
 - Modify: `requirements.txt` (add `httpx>=0.27`)
@@ -114,7 +114,7 @@ Read both before starting. The contract wins on any field name, unit or rule.
 **Files:**
 - Create: `core/__init__.py`, `core/warehouse.py`, `core/universe.py`
 - Create: `tests/factories.py`, `tests/conftest.py`, `tests/test_warehouse.py`
-- Modify: `config/settings.py` (delete `TABLE_PATHS` and `read_delta_table`; their users are replaced in later tasks, and Task 12 removes any leftovers)
+- Leave `config/settings.py`'s `TABLE_PATHS` and `read_delta_table` in place. The old routers and `agent/tools.py` use them until Task 12.
 
 **Interfaces:**
 - Produces:
@@ -478,9 +478,9 @@ The remaining tables:
 
 **Files:**
 - Delete: `api/routes_dashboard.py`
-- Modify: `main.py` (mount only the new routers plus chat), `api/routes_chat.py` (add `dependencies=[Depends(current_user)]`)
-- Modify: `config/settings.py` (remove `DEFAULT_TICKERS`)
-- Modify: `agent/tools.py` (replace `from config.settings import read_delta_table` with a module-level `Warehouse` built from `load_settings()`; **behaviour is otherwise untouched**, because the Assistant plan owns the agent)
+- Modify: `main.py` (mount only the new routers plus chat), `api/routes_chat.py` (add `dependencies=[Depends(current_user)]` to the HTTP routes. `/ws/chat` checks the `finaimine_session` cookie with the app's `SessionChecker` (dev mode passes) and closes with code 1008 when not signed in)
+- Modify: `config/settings.py` (remove `DEFAULT_TICKERS`, `TABLE_PATHS`, `read_delta_table` and any other constant with no remaining user)
+- Modify: `agent/tools.py` (replace `from config.settings import read_delta_table` with a `Warehouse` built on first use through a cached module-level getter, so nothing runs at import time; **behaviour is otherwise untouched**, because the Assistant plan owns the agent)
 - Modify: `README.md` and `.env.example` (new env vars, `uvicorn main:create_app --factory`, the endpoint list pointing at the contract)
 - Create: `tests/test_routes_auth.py`
 
@@ -488,9 +488,10 @@ The remaining tables:
 
 - [ ] **Step 1: Write the failing test** `test_every_api_route_requires_sign_in`:
   - Build the app in session mode with a mock whoami that always answers 401.
-  - For every `APIRoute` in `app.routes` whose path starts with `/api` and isn't `/api/health`, request it with path params filled (`symbol=RELIANCE`, `code=120716`, `key=prefs`) and the route's first method.
+  - For every `APIRoute` in `app.routes` whose path starts with `/api` and isn't `/api/health`, request it with path params filled (`symbol` and `ticker` = `RELIANCE`, `code=120716`, `key=prefs`) and the route's first method.
   - Expect 401 for each.
   - Also assert `/api/dashboard` is absent.
+  - `test_ws_chat_requires_sign_in`: in session mode with no cookie, connecting to `/ws/chat` is closed with code 1008.
 - [ ] **Step 2: Run it and see it fail** (the chat routes and the dashboard are still open).
 - [ ] **Step 3: Implement the removals and wiring.** Then `grep -rn "DEFAULT_TICKERS\|routes_dashboard\|yfinance" api core main.py` should return nothing.
 - [ ] **Step 4: Run** `python -m pytest -q`. Expect all PASS.
