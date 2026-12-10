@@ -38,6 +38,14 @@ def dated(df: pd.DataFrame, value_col: str) -> pd.Series:
     return series.sort_index()
 
 
+def iso_dates(frame: pd.DataFrame) -> pd.DataFrame:
+    """``frame`` with its ``date`` column as canonical ``YYYY-MM-DD`` strings (unparseable -> null)."""
+    if frame.empty or "date" not in frame.columns:
+        return frame
+    parsed = pd.to_datetime(frame["date"], format="ISO8601", errors="coerce")  # per element, so mixed formats survive
+    return frame.assign(date=parsed.dt.strftime("%Y-%m-%d"))
+
+
 def _window_ends(s: pd.Series, days: int, months: int) -> tuple[float, float] | None:
     """(start, end) values for the window ending at the series' last point, or None."""
     if s.empty:

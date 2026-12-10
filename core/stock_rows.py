@@ -32,7 +32,7 @@ from api.schemas import (
     Technicals,
 )
 from config.settings import Settings
-from core.calc import dated, excess_pts, num, pct, round_or_none, spark, window_return_pct
+from core.calc import dated, excess_pts, iso_dates, num, pct, round_or_none, spark, window_return_pct
 from core.universe import Universe, UniverseStock, symbol_of
 from core.warehouse import NIFTY_TICKER, Warehouse
 
@@ -84,14 +84,6 @@ def normalise_symbol(raw: str) -> str:
 # ---- market calendar -------------------------------------------------------------------
 
 
-def _iso_dates(frame: pd.DataFrame) -> pd.DataFrame:
-    """``frame`` with its ``date`` column as canonical ``YYYY-MM-DD`` strings (unparseable -> null)."""
-    if frame.empty or "date" not in frame.columns:
-        return frame
-    parsed = pd.to_datetime(frame["date"], format="ISO8601", errors="coerce")  # per element, so mixed formats survive
-    return frame.assign(date=parsed.dt.strftime("%Y-%m-%d"))
-
-
 def _session_dates(features: pd.DataFrame) -> pd.Series:
     """The market's session dates as ISO strings: the ^NSEI dates, else every date seen."""
     if features.empty or "date" not in features.columns:
@@ -129,7 +121,7 @@ def _nifty_close(features: pd.DataFrame, calendar: pd.Index) -> pd.Series:
 
 def nifty_series(wh: Warehouse) -> pd.Series:
     """The Nifty 50 close on the market calendar, indexed by ``datetime.date`` (all NaN if there is no ^NSEI)."""
-    features = _iso_dates(wh.table("gold_stock_features"))
+    features = iso_dates(wh.table("gold_stock_features"))
     return _nifty_close(features, _calendar(features, _latest_session(features)))
 
 
@@ -180,7 +172,7 @@ def _up_to(frame: pd.DataFrame, latest: str | None) -> pd.DataFrame:
 def load_snapshot(wh: Warehouse) -> Snapshot:
     """Read every table once and normalise its dates; ``as_of`` comes from this same snapshot.
     """
-    features = _iso_dates(wh.table("gold_stock_features"))
+    features = iso_dates(wh.table("gold_stock_features"))
     latest = _latest_session(features)
     calendar = _calendar(features, latest)
     nifty = _nifty_close(features, calendar)
@@ -193,7 +185,7 @@ def load_snapshot(wh: Warehouse) -> Snapshot:
         nifty_ret_1d=window_return_pct(nifty, days=1),
         nifty_ret_1m=window_return_pct(nifty, months=1),
         features=by_ticker,
-        sentiment=_by_ticker(_up_to(_iso_dates(wh.table("gold_sentiment_agg")), latest)),
+        sentiment=_by_ticker(_up_to(iso_dates(wh.table("gold_sentiment_agg")), latest)),
         predictions=_by_ticker(wh.table("gold_predictions")),
         fundamentals=_by_ticker(wh.table("silver_fundamentals")),
     )
@@ -557,7 +549,7 @@ def build_stock_history(
     stock = next((x for x in uni.stocks if x.symbol == wanted), None)
     if stock is None:
         return None
-    features = _iso_dates(wh.table("gold_stock_features"))
+    features = iso_dates(wh.table("gold_stock_features"))
     rows = _own_rows(features, stock.ticker, start, end)
     return StockHistory(
         as_of=_latest_session(features),
@@ -569,7 +561,7 @@ def build_stock_history(
 
 def build_nifty_history(wh: Warehouse, start: date | None, end: date | None) -> IndexHistory:
     """The Nifty 50's own daily closes (``start..end`` inclusive); a null close stays null."""
-    features = _iso_dates(wh.table("gold_stock_features"))
+    features = iso_dates(wh.table("gold_stock_features"))
     rows = _own_rows(features, NIFTY_TICKER, start, end)
     return IndexHistory(
         as_of=_latest_session(features),

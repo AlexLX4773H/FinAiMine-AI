@@ -7,7 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from config.settings import load_settings
-from core.stock_rows import _iso_dates, _own_rows, build_nifty_history, build_rows, build_stock_history
+from core.calc import iso_dates
+from core.stock_rows import _own_rows, build_nifty_history, build_rows, build_stock_history
 from core.universe import Universe, UniverseStock, load_universe
 from core.warehouse import Warehouse
 from main import create_app
@@ -179,7 +180,7 @@ def test_history_dates_are_normalised(tmp_path):
 
 def test_iso_dates_handles_mixed_formats_in_one_column():
     frame = pd.DataFrame({"date": ["2026-12-09", "2026-12-08 00:00:00", "2026-12-07T00:00:00", "garbage", None]})
-    out = _iso_dates(frame)["date"].tolist()
+    out = iso_dates(frame)["date"].tolist()
     assert out[:3] == ["2026-12-09", "2026-12-08", "2026-12-07"]
     assert pd.isna(out[3]) and pd.isna(out[4])
 

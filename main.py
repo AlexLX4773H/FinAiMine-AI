@@ -15,6 +15,7 @@ from core.warehouse import Warehouse
 from api.routes_me import router as me_router
 from api.routes_index import router as index_router
 from api.routes_market import router as market_router
+from api.routes_funds import router as funds_router
 from api.routes_chat import router as chat_router
 from api.routes_stocks import router as stocks_router
 from api.routes_dashboard import router as dashboard_router
@@ -64,6 +65,7 @@ def create_app(
     app.include_router(me_router)
     app.include_router(index_router)
     app.include_router(market_router)
+    app.include_router(funds_router)
 
     # Legacy routers: removed in Task 12.
     app.include_router(chat_router)
