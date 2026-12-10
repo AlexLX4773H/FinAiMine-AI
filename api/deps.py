@@ -1,6 +1,8 @@
 """FastAPI dependencies shared by the platform routes."""
 
 import logging
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, Request
 
@@ -37,3 +39,8 @@ def current_user(request: Request) -> User:
     if user is None:
         raise HTTPException(401, "login required")
     return user
+
+
+def today_ist() -> date:
+    """Today's date in India (a dependency so tests can pin it)."""
+    return datetime.now(ZoneInfo("Asia/Kolkata")).date()
