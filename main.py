@@ -10,7 +10,9 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
 from config.settings import Settings, load_settings
+from core.auth import SessionChecker
 from core.warehouse import Warehouse
+from api.routes_me import router as me_router
 from api.routes_chat import router as chat_router
 from api.routes_stocks import router as stocks_router
 from api.routes_dashboard import router as dashboard_router
@@ -22,7 +24,7 @@ logger = logging.getLogger("FinAiMine-AI")
 def create_app(
     settings: Settings | None = None,
     *,
-    session_checker: object | None = None,  # Task 4 tightens this to SessionChecker | None
+    session_checker: SessionChecker | None = None,
     warehouse: Warehouse | None = None,
 ) -> FastAPI:
     settings = settings or load_settings()
@@ -40,8 +42,10 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = settings
+    if session_checker is None and settings.auth_mode == "session":
+        session_checker = SessionChecker(settings.workspace_url)
     app.state.session_checker = session_checker
-    app.state.warehouse = warehouse
+    app.state.warehouse = warehouse or Warehouse(settings.warehouse_path)
 
     app.add_middleware(
         CORSMiddleware,
@@ -50,6 +54,8 @@ def create_app(
         allow_methods=["GET", "PUT", "POST"],
         allow_headers=["Content-Type"],
     )
+
+    app.include_router(me_router)
 
     # Legacy routers: removed in Task 12.
     app.include_router(chat_router)

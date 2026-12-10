@@ -1,0 +1,212 @@
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from config.settings import load_settings
+from core.auth import SessionChecker, User, WorkspaceUnavailable
+from main import create_app
+
+UI_ORIGIN = "http://casaos.local:5173"
+WORKSPACE = "http://workspace.test:8090"
+
+
+class FakeWorkspace:
+    """An httpx.MockTransport handler that counts calls and answers by cookie value."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.requests: list[httpx.Request] = []
+        self.transport = httpx.MockTransport(self._handle)
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        self.calls += 1
+        self.requests.append(request)
+        cookie = request.headers.get("cookie", "")
+        if cookie == "finaimine_session=good":
+            return httpx.Response(200, json={"user": "alex", "role": "reader"})
+        if cookie == "finaimine_session=bad":
+            return httpx.Response(401, json={"detail": "login required"})
+        if cookie == "finaimine_session=redirect":
+            return httpx.Response(302, headers={"location": "/login"})
+        if cookie == "finaimine_session=weird-role":
+            return httpx.Response(200, json={"user": "alex", "role": "superuser"})
+        if cookie == "finaimine_session=not-an-object":
+            return httpx.Response(200, json=["alex", "reader"])
+        if cookie == "finaimine_session=bad-json":
+            return httpx.Response(200, content=b"<html>not json</html>")
+        return httpx.Response(500, json={"detail": "boom"})
+
+
+@pytest.fixture
+def workspace() -> FakeWorkspace:
+    return FakeWorkspace()
+
+
+@pytest.fixture
+def checker(workspace) -> SessionChecker:
+    return SessionChecker(WORKSPACE, transport=workspace.transport)
+
+
+@pytest.fixture
+def session_client(wh_root, config_root, tmp_path, checker) -> TestClient:
+    settings = load_settings(
+        {
+            "FINAIMINE_AUTH_MODE": "session",
+            "WORKSPACE_URL": WORKSPACE,
+            "UI_ORIGINS": UI_ORIGIN,
+            "DELTA_WAREHOUSE_PATH": str(wh_root),
+            "CONFIG_STORE_PATH": str(config_root),
+            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+        }
+    )
+    return TestClient(create_app(settings, session_checker=checker))
+
+
+def test_me_with_good_cookie(session_client):
+    session_client.cookies.set("finaimine_session", "good")
+    resp = session_client.get("/api/me")
+    assert resp.status_code == 200
+    assert resp.json() == {"username": "alex", "role": "reader"}
+
+
+def test_me_without_cookie_is_401(session_client, workspace):
+    resp = session_client.get("/api/me")
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "login required"}
+    assert workspace.calls == 0
+
+
+def test_bad_cookie_is_401_and_cached(session_client, workspace):
+    session_client.cookies.set("finaimine_session", "bad")
+    assert session_client.get("/api/me").status_code == 401
+    assert session_client.get("/api/me").status_code == 401
+    assert workspace.calls == 1
+
+
+def test_workspace_down_is_503_and_not_cached(session_client, workspace):
+    session_client.cookies.set("finaimine_session", "boom")
+    for _ in range(2):
+        resp = session_client.get("/api/me")
+        assert resp.status_code == 503
+        assert resp.json() == {"detail": "Can't check your sign-in right now."}
+    assert workspace.calls == 2
+
+
+def test_dev_mode_is_admin(client):
+    resp = client.get("/api/me")
+    assert resp.status_code == 200
+    assert resp.json() == {"username": "dev", "role": "admin"}
+
+
+def test_cache_key_is_not_the_cookie(checker):
+    assert checker.check("good") == User("alex", "reader")
+    assert checker._cache
+    assert "good" not in checker._cache
+    assert all("good" not in key for key in checker._cache)
+
+
+def test_cookie_goes_only_in_the_cookie_header(checker, workspace):
+    checker.check("good")
+    request = workspace.requests[0]
+    assert str(request.url) == f"{WORKSPACE}/api/whoami"
+    assert request.headers["cookie"] == "finaimine_session=good"
+
+
+def test_missing_or_empty_cookie_makes_no_request(checker, workspace):
+    assert checker.check(None) is None
+    assert checker.check("") is None
+    assert workspace.calls == 0
+
+
+def test_valid_session_is_cached_until_ttl_expires(workspace):
+    now = [0.0]
+    checker = SessionChecker(WORKSPACE, transport=workspace.transport, ttl_s=30.0, clock=lambda: now[0])
+    assert checker.check("good") == User("alex", "reader")
+    now[0] = 29.0
+    assert checker.check("good") == User("alex", "reader")
+    assert workspace.calls == 1
+    now[0] = 31.0
+    assert checker.check("good") == User("alex", "reader")
+    assert workspace.calls == 2
+
+
+@pytest.mark.parametrize("cookie", ["boom", "redirect", "weird-role", "not-an-object", "bad-json"])
+def test_unexpected_answers_raise_and_are_not_cached(checker, workspace, cookie):
+    for _ in range(2):
+        with pytest.raises(WorkspaceUnavailable):
+            checker.check(cookie)
+    assert workspace.calls == 2
+    assert not checker._cache
+
+
+def test_transport_error_raises_workspace_unavailable():
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    checker = SessionChecker(WORKSPACE, transport=httpx.MockTransport(refuse))
+    with pytest.raises(WorkspaceUnavailable):
+        checker.check("good")
+
+
+def test_cache_is_bounded(workspace):
+    checker = SessionChecker(WORKSPACE, transport=workspace.transport, max_entries=3)
+    for i in range(10):
+        checker._store(f"cookie-{i}", None)
+    assert len(checker._cache) == 3
+
+
+def test_default_cache_cap_is_4096(workspace):
+    checker = SessionChecker(WORKSPACE, transport=workspace.transport)
+    for i in range(4096 + 50):
+        checker._store(f"cookie-{i}", None)
+    assert len(checker._cache) <= 4096
+
+
+def test_expired_entries_are_pruned_on_insert(workspace):
+    now = [0.0]
+    checker = SessionChecker(WORKSPACE, transport=workspace.transport, ttl_s=30.0, clock=lambda: now[0])
+    checker.check("good")
+    now[0] = 100.0
+    checker.check("bad")
+    assert len(checker._cache) == 1
+
+
+def test_oldest_entry_is_dropped_first(workspace):
+    checker = SessionChecker(WORKSPACE, transport=workspace.transport, max_entries=2)
+    checker.check("good")
+    checker.check("bad")
+    checker.check("good")  # cache hit, no change in order
+    checker._store("third", None)
+    assert len(checker._cache) == 2
+    calls = workspace.calls
+    checker.check("bad")
+    assert workspace.calls == calls  # "bad" survived
+    checker.check("good")
+    assert workspace.calls == calls + 1  # "good", the oldest, was dropped
+
+
+def test_session_mode_builds_a_checker_when_none_is_injected(wh_root, config_root, tmp_path):
+    settings = load_settings(
+        {
+            "FINAIMINE_AUTH_MODE": "session",
+            "WORKSPACE_URL": WORKSPACE,
+            "DELTA_WAREHOUSE_PATH": str(wh_root),
+            "CONFIG_STORE_PATH": str(config_root),
+            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+        }
+    )
+    app = create_app(settings)
+    assert isinstance(app.state.session_checker, SessionChecker)
+
+
+def test_cors_allows_ui_origin_with_credentials(session_client):
+    ok = session_client.options(
+        "/api/me", headers={"Origin": UI_ORIGIN, "Access-Control-Request-Method": "GET"}
+    )
+    assert ok.headers["access-control-allow-origin"] == UI_ORIGIN
+    assert ok.headers["access-control-allow-credentials"] == "true"
+
+    evil = session_client.options(
+        "/api/me", headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "GET"}
+    )
+    assert "access-control-allow-origin" not in evil.headers
