@@ -50,15 +50,16 @@ class Warehouse:
     def table(self, key: str) -> pd.DataFrame:
         """Return the table as a DataFrame, or an empty frame when it is missing.
 
-        Raises KeyError for a key that is not in ``TABLES``. The returned frame is a
-        lazy copy, so callers can add columns without touching the cache.
+        Raises KeyError for a key that is not in ``TABLES``. Every call returns a
+        deep copy, so callers may mutate the result freely (on any pandas version)
+        without touching the cache.
         """
         path = self.root / TABLES[key]
         with self._lock:
             now = self._clock()
             entry = self._cache.get(key)
             if entry is not None and now - entry.checked_at < self.recheck_s:
-                return entry.frame.copy(deep=False)
+                return entry.frame.copy()
 
             version: int | None = None
             table: DeltaTable | None = None
@@ -72,7 +73,7 @@ class Warehouse:
                 frame = table.to_pandas(engine="datafusion") if table is not None else pd.DataFrame()
                 entry = _Cached(frame=frame, version=version, checked_at=now)
                 self._cache[key] = entry
-            return entry.frame.copy(deep=False)
+            return entry.frame.copy()
 
     def latest_session(self) -> date | None:
         """The latest trading session: the last ^NSEI date, else the last date of any row."""

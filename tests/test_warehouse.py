@@ -69,3 +69,14 @@ def test_universe_fallback_with_empty_warehouse(tmp_path):
     uni = load_universe(tmp_path / "no_store", Warehouse(tmp_path / "no_warehouse"))
     assert uni.stocks == []
     assert uni.fund_codes == []
+
+
+def test_mutating_a_returned_frame_does_not_change_the_cache(wh_root):
+    wh = Warehouse(wh_root)
+    df = wh.table("gold_stock_features")
+    original = df["close"].iloc[0]
+    df.loc[df.index[0], "close"] = -1.0
+    df["extra"] = 1
+    again = wh.table("gold_stock_features")
+    assert again["close"].iloc[0] == original
+    assert "extra" not in again.columns
