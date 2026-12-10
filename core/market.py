@@ -25,7 +25,7 @@ from api.schemas import (
     TopEstimate,
 )
 from config.settings import Settings
-from core.calc import num
+from core.calc import num, round_price, round_value
 from core.stock_rows import (
     SENTIMENT_COUNTS,
     STOCK_SOURCE,
@@ -34,8 +34,6 @@ from core.stock_rows import (
     load_snapshot,
     model_for,
     nifty_quote,
-    round_price,
-    round_value,
     sentiment_day_rows,
     stock_views,
 )

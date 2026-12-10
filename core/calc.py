@@ -13,6 +13,10 @@ import pandas as pd
 
 _TAG_RE = re.compile(r"<[^>]*>")
 
+SPARK_LENGTH = 30
+PRICE_DP = 2  # prices, levels, money
+VALUE_DP = 4  # percents, percentage points, ratios and indicators
+
 
 def num(x: object) -> float | None:
     """``x`` as a float, or None for None, NaN, +-inf and anything not numeric."""
@@ -116,3 +120,23 @@ def symbol_of(ticker: str) -> str:
 def round_or_none(x: object, dp: int) -> float | None:
     value = num(x)
     return None if value is None else round(value, dp)
+
+
+def round_price(x: object) -> float | None:
+    return round_or_none(x, PRICE_DP)
+
+
+def round_value(x: object) -> float | None:
+    return round_or_none(x, VALUE_DP)
+
+
+def spark_30(series: pd.Series) -> list[float | None]:
+    """The last 30 points of a series, oldest first, always 30 long (None-padded on the left, None for gaps)."""
+    values = spark(series, SPARK_LENGTH)
+    return [None] * (SPARK_LENGTH - len(values)) + values
+
+
+def prev_value(series: pd.Series) -> float | None:
+    """The last known value before the series' last point (what a 1-day return compares with)."""
+    earlier = series.iloc[:-1].dropna()
+    return None if earlier.empty else num(earlier.iloc[-1])

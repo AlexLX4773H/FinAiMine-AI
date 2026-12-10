@@ -7,19 +7,28 @@ older value. Numbers are rounded here, at the response boundary: NAVs to 4 dp, p
 Missing is ``None``, never 0.
 """
 
+from dataclasses import dataclass
 from datetime import date
 
 import pandas as pd
 
 from api.schemas import FundDetail, FundNav, FundReturns, FundRow, FundsResponse, NavPoint
-from core.calc import cagr_pct, dated, iso_dates, num, round_or_none, spark, window_return_pct
-from core.stock_rows import round_value
+from core.calc import (
+    cagr_pct,
+    dated,
+    iso_dates,
+    num,
+    prev_value,
+    round_or_none,
+    round_value,
+    spark_30,
+    window_return_pct,
+)
 from core.universe import Universe
 from core.warehouse import Warehouse
 
 FUNDS_SOURCE = "silver_mutual_funds"
 
-SPARK_LENGTH = 30
 NAV_DP = 4  # NAVs
 
 _FUND_COLUMNS = ["scheme_code", "date", "nav"]
@@ -54,6 +63,20 @@ def fund_series(wh: Warehouse, code: str) -> pd.Series:
     return _series(_fund_frames(wh).get(code))
 
 
+@dataclass(frozen=True)
+class _Scheme:
+    """One scheme as the response builders need it, built once per request."""
+
+    code: str
+    name: str
+    series: pd.Series  # NAV by date
+
+
+def _scheme(frames: dict[str, pd.DataFrame], code: str) -> _Scheme:
+    frame = frames.get(code)
+    return _Scheme(code=code, name=_name(code, frame), series=_series(frame))
+
+
 def _name(code: str, frame: pd.DataFrame | None) -> str:
     """The scheme's latest ``scheme_name``, or its code when it has none."""
     if frame is not None and "scheme_name" in frame.columns:
@@ -69,16 +92,10 @@ def _latest_date(series: pd.Series) -> str | None:
     return None if series.empty else series.index[-1].isoformat()
 
 
-def _prev_nav(series: pd.Series) -> float | None:
-    """The last known NAV before the series' last point (what the 1-day return compares with)."""
-    earlier = series.iloc[:-1].dropna()
-    return None if earlier.empty else num(earlier.iloc[-1])
-
-
 def _ret_1d(series: pd.Series) -> float | None:
     """Percent change from the previous non-null NAV row to the latest NAV."""
     nav = num(series.iloc[-1]) if len(series) else None
-    prev = _prev_nav(series)
+    prev = prev_value(series)
     if nav is None or prev is None or prev <= 0:
         return None
     return num((nav / prev - 1) * 100)
@@ -96,18 +113,12 @@ def _since_start(series: pd.Series) -> float | None:
     return num((end / start - 1) * 100)
 
 
-def _spark_30(series: pd.Series) -> list[float | None]:
-    """The last 30 NAVs, oldest first, always 30 long (None-padded on the left)."""
-    values = spark(series, SPARK_LENGTH)
-    return [None] * (SPARK_LENGTH - len(values)) + values
-
-
-def _row(code: str, frame: pd.DataFrame | None) -> FundRow:
-    series = _series(frame)
+def _row(scheme: _Scheme) -> FundRow:
+    series = scheme.series
     nav = num(series.iloc[-1]) if len(series) else None
     return FundRow(
-        code=code,
-        name=_name(code, frame),
+        code=scheme.code,
+        name=scheme.name,
         nav=_round_nav(nav),
         nav_date=None if nav is None else _latest_date(series),
         ret_1d_pct=round_value(_ret_1d(series)),
@@ -115,20 +126,21 @@ def _row(code: str, frame: pd.DataFrame | None) -> FundRow:
         ret_6m_pct=round_value(window_return_pct(series, months=6)),
         ret_1y_pct=round_value(window_return_pct(series, months=12)),
         cagr_3y_pct=round_value(cagr_pct(series, 3)),
-        spark_30=[_round_nav(v) for v in _spark_30(series)],
+        spark_30=[_round_nav(v) for v in spark_30(series)],
     )
 
 
 def build_fund_row(wh: Warehouse, code: str) -> FundRow:
     """The scheme's list row. A code with no NAV rows gets its code as the name and null figures."""
-    return _row(code, _fund_frames(wh).get(code))
+    return _row(_scheme(_fund_frames(wh), code))
 
 
 def build_funds_response(wh: Warehouse, uni: Universe) -> FundsResponse:
     """The ``GET /api/funds`` body: enabled schemes sorted by name; ``as_of`` is the latest NAV date among them."""
     frames = _fund_frames(wh)
-    rows = sorted((_row(code, frames.get(code)) for code in uni.fund_codes), key=lambda r: (r.name, r.code))
-    dates = [d for d in (_latest_date(_series(frames.get(code))) for code in uni.fund_codes) if d is not None]
+    schemes = [_scheme(frames, code) for code in uni.fund_codes]
+    rows = sorted((_row(x) for x in schemes), key=lambda r: (r.name.casefold(), r.code))
+    dates = [d for d in (_latest_date(x.series) for x in schemes) if d is not None]
     return FundsResponse(as_of=max(dates, default=None), source=FUNDS_SOURCE, funds=rows)
 
 
@@ -136,12 +148,12 @@ def build_fund_detail(wh: Warehouse, uni: Universe, code: str) -> FundDetail | N
     """The scheme's row and returns table, or None when it is not an enabled fund."""
     if code not in uni.fund_codes:
         return None
-    frame = _fund_frames(wh).get(code)
-    series = _series(frame)
+    scheme = _scheme(_fund_frames(wh), code)
+    series = scheme.series
     return FundDetail(
         as_of=_latest_date(series),
         source=FUNDS_SOURCE,
-        fund=_row(code, frame),
+        fund=_row(scheme),
         returns=FundReturns(
             ret_1m_pct=round_value(window_return_pct(series, months=1)),
             ret_3m_pct=round_value(window_return_pct(series, months=3)),

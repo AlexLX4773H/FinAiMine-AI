@@ -201,6 +201,12 @@ def test_null_latest_nav_gives_null_figures_not_an_older_value(tmp_path):
     detail = client.get("/api/funds/1").json()
     assert detail["returns"]["since_start_pct"] is None
     assert detail["history_points"] == 2
+    # as_of is the date of the latest row even though its NAV is null; nav_date stays null
+    assert detail["as_of"] == "2026-12-08"
+    assert detail["fund"]["nav_date"] is None
+    listing = client.get("/api/funds").json()
+    assert listing["as_of"] == "2026-12-08"
+    assert listing["funds"][0]["nav_date"] is None
 
 
 def test_since_start_uses_first_non_null_nav(tmp_path):
@@ -258,3 +264,31 @@ def test_build_fund_row_for_a_code_with_no_rows(wh_root, config_root):
     assert load_universe(config_root, wh).fund_codes == ["119551", "120716"]
     row = build_fund_row(wh, "424242")
     assert row.name == "424242" and row.nav is None and row.spark_30 == [None] * 30
+
+
+def test_name_falls_back_to_an_older_name_when_the_latest_is_null_or_blank(tmp_path):
+    rows = [
+        nav_row("2026-12-03", 10.0, name="Real Name"),
+        nav_row("2026-12-04", 10.0, name=None),
+        nav_row("2026-12-08", 10.0, name="   "),
+    ]
+    _, wh = fund_world(tmp_path, rows, ["1"])
+    assert build_fund_row(wh, "1").name == "Real Name"
+
+
+def test_name_is_the_code_when_no_row_has_a_name(tmp_path):
+    rows = [nav_row("2026-12-04", 10.0, name=None), nav_row("2026-12-08", 10.0, name="")]
+    _, wh = fund_world(tmp_path, rows, ["1"])
+    assert build_fund_row(wh, "1").name == "1"
+
+
+def test_list_sorts_names_case_insensitively(tmp_path):
+    rows = [
+        nav_row("2026-12-08", 10.0, code="1", name="banana Fund"),
+        nav_row("2026-12-08", 10.0, code="2", name="Cherry Fund"),
+        nav_row("2026-12-08", 10.0, code="3", name="Apple Fund"),
+        nav_row("2026-12-08", 10.0, code="4", name="apple fund"),
+    ]
+    client, _ = fund_world(tmp_path, rows, ["1", "2", "3", "4"])
+    codes = [f["code"] for f in client.get("/api/funds").json()["funds"]]
+    assert codes == ["3", "4", "1", "2"]  # case-insensitive by name, then by code

@@ -32,29 +32,29 @@ from api.schemas import (
     Technicals,
 )
 from config.settings import Settings
-from core.calc import dated, excess_pts, iso_dates, num, pct, round_or_none, spark, window_return_pct
+from core.calc import (
+    dated,
+    excess_pts,
+    iso_dates,
+    num,
+    pct,
+    prev_value,
+    round_price,
+    round_value,
+    spark_30,
+    window_return_pct,
+)
 from core.universe import Universe, UniverseStock, symbol_of
 from core.warehouse import NIFTY_TICKER, Warehouse
 
 STOCK_SOURCE = "gold_stock_features,gold_sentiment_agg,gold_predictions,silver_fundamentals"
 HISTORY_SOURCE = "gold_stock_features"
 
-SPARK_LENGTH = 30
 ROW_SENTIMENT_DAYS = 7  # days of sentiment on a stock row / detail
 SENTIMENT_COUNTS = ["bullish_count", "bearish_count", "neutral_count"]
 SENTIMENT_DAY_COLUMNS = ["ticker", "date", "news_count", *SENTIMENT_COUNTS]
-PRICE_DP = 2  # prices, levels, money
-VALUE_DP = 4  # percents, percentage points, ratios and indicators
 
 _EMPTY_ROW = pd.Series(dtype=float)
-
-
-def round_price(x: object) -> float | None:
-    return round_or_none(x, PRICE_DP)
-
-
-def round_value(x: object) -> float | None:
-    return round_or_none(x, VALUE_DP)
 
 
 def _flag(x: object) -> bool | None:
@@ -125,18 +125,6 @@ def nifty_series(wh: Warehouse) -> pd.Series:
     return _nifty_close(features, _calendar(features, _latest_session(features)))
 
 
-def _spark_30(series: pd.Series) -> list[float | None]:
-    """The last 30 sessions of a calendar series, oldest first, always 30 long (None for gaps)."""
-    values = spark(series, SPARK_LENGTH)
-    return [None] * (SPARK_LENGTH - len(values)) + values
-
-
-def _prev_value(series: pd.Series) -> float | None:
-    """The last known value before the series' last point (what the 1-day return compares with)."""
-    earlier = series.iloc[:-1].dropna()
-    return None if earlier.empty else num(earlier.iloc[-1])
-
-
 # ---- tables, loaded once per request ---------------------------------------------------
 
 
@@ -196,7 +184,7 @@ def nifty_quote(t: Snapshot) -> tuple[float | None, float | None]:
     close = num(t.nifty.iloc[-1]) if len(t.nifty) else None
     if close is None:
         return None, None
-    prev = _prev_value(t.nifty)
+    prev = prev_value(t.nifty)
     return round_price(close), round_price(None if prev is None else close - prev)
 
 
@@ -232,7 +220,7 @@ def _latest(t: Snapshot, ticker: str, s: Settings) -> _Latest:
         row=row,
         closes=closes,
         close=close,
-        prev_close=_prev_value(closes) if close is not None else None,
+        prev_close=prev_value(closes) if close is not None else None,
         ret_1d=window_return_pct(closes, days=1),
         delivery_pct=delivery_pct,
         delivery_ratio=ratio,
@@ -386,7 +374,7 @@ def _view(t: Snapshot, stock: UniverseStock, s: Settings) -> StockView:
         volatility_20d_pct=round_value(pct(row.get("volatility_20d"))),
         pos_52w=round_value(latest.pos_52w),
         above_sma_200=_above_sma_200(latest.close, _field(row, "sma_200")),
-        spark_30=[round_price(v) for v in _spark_30(closes)],
+        spark_30=[round_price(v) for v in spark_30(closes)],
     )
     return StockView(row=row_out, delivery_ratio=latest.delivery_ratio)
 
@@ -402,7 +390,7 @@ def stock_views(t: Snapshot, uni: Universe, s: Settings) -> list[StockView]:
 
 def rows_for(t: Snapshot, uni: Universe, s: Settings) -> tuple[list[StockRow], list[float | None]]:
     """``build_rows`` over an already-loaded snapshot."""
-    return [v.row for v in stock_views(t, uni, s)], [round_price(v) for v in _spark_30(t.nifty)]
+    return [v.row for v in stock_views(t, uni, s)], [round_price(v) for v in spark_30(t.nifty)]
 
 
 def build_rows(wh: Warehouse, uni: Universe, s: Settings) -> tuple[list[StockRow], list[float | None]]:
