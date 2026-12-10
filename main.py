@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
 from config.settings import Settings, load_settings
+from core.warehouse import Warehouse
 from api.routes_chat import router as chat_router
 from api.routes_stocks import router as stocks_router
 from api.routes_dashboard import router as dashboard_router
@@ -22,7 +23,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     session_checker: object | None = None,  # Task 4 tightens this to SessionChecker | None
-    warehouse: object | None = None,  # Task 2 tightens this to Warehouse | None
+    warehouse: Warehouse | None = None,
 ) -> FastAPI:
     settings = settings or load_settings()
 
