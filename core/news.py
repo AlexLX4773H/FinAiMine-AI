@@ -15,18 +15,25 @@ from datetime import date, timedelta
 
 import pandas as pd
 
-from api.schemas import CoveredSymbol, DayCounts, NewsItem, NewsResponse, NewsSummary
+from api.schemas import CoveredSymbol, DayCounts, NewsItem, NewsResponse, NewsSummary, Sentiment
 from core.calc import round_value, snippet
 from core.universe import Universe
 from core.warehouse import Warehouse
 
 NEWS_SOURCE = "silver_news"
 IST = "Asia/Kolkata"
-LABELS = ("bullish", "bearish", "neutral")
+LABELS: tuple[Sentiment, ...] = ("bullish", "bearish", "neutral")
+_LABEL_BY_TEXT: dict[str, Sentiment] = {label: label for label in LABELS}
 DAILY_DAYS = 14
 MOST_COVERED_LIMIT = 5
 DEFAULT_WINDOW_DAYS = 7
-_COLUMNS = ("ticker", "headline", "source", "url", "published_at_ist", "content", "sentiment_label", "sentiment_compound")
+# Times outside this range are treated as unparseable: pandas can't sort them as nanoseconds, and before
+# 1945 the zone's offset is not +05:30. Real news is far inside it.
+_EARLIEST = pd.Timestamp("1970-01-01", tz="UTC")
+_LATEST = pd.Timestamp("2200-01-01", tz="UTC")
+_COLUMNS = (
+    "ticker", "headline", "source", "url", "published_at_ist", "content", "sentiment_label", "sentiment_compound",
+)  # fmt: skip
 
 
 class BadCursor(ValueError):
@@ -44,18 +51,15 @@ class Article:
     url: str
     snippet: str
     symbols: tuple[str, ...]
-    label: str | None
+    label: Sentiment | None
     compound: float | None
 
 
 # ---- loading ---------------------------------------------------------------------------
 
 
-def _label(raw: object) -> str | None:
-    if not isinstance(raw, str):
-        return None
-    lowered = raw.strip().lower()
-    return lowered if lowered in LABELS else None
+def _label(raw: object) -> Sentiment | None:
+    return _LABEL_BY_TEXT.get(raw.strip().lower()) if isinstance(raw, str) else None
 
 
 def _text(raw: object) -> str:
@@ -87,10 +91,14 @@ def load_articles(wh: Warehouse, uni: Universe) -> list[Article]:
     if frame.empty or any(col not in frame.columns for col in _COLUMNS):
         return []
     symbol_of = {stock.ticker: stock.symbol for stock in uni.stocks}
-    frame = frame[frame["ticker"].isin(symbol_of)]
-    frame = frame[frame["url"].map(lambda u: isinstance(u, str) and bool(u.strip()))]
+    tracked = frame["ticker"].isin(symbol_of)
+    has_url = frame["url"].map(lambda u: isinstance(u, str) and bool(u.strip())).fillna(False).astype(bool)
+    frame = frame[tracked & has_url]
+    if frame.empty:
+        return []
     parsed = pd.to_datetime(frame["published_at_ist"], utc=True, errors="coerce", format="ISO8601")
-    frame = frame.assign(when=parsed.dt.tz_convert(IST).dt.floor("s")).dropna(subset=["when"])
+    sane = parsed.between(_EARLIEST, _LATEST).fillna(False).astype(bool)  # NaT is not between
+    frame = frame[sane].assign(when=parsed[sane].dt.tz_convert(IST).dt.floor("s"))
     frame = frame.sort_values("ticker", kind="stable")
     return [
         _article(url, rows, [symbol_of[t] for t in rows["ticker"]])
@@ -120,7 +128,7 @@ def decode_cursor(cursor: str) -> tuple[int, str]:
     if not (isinstance(parts, list) and len(parts) == 2 and all(isinstance(p, str) for p in parts)):
         raise BadCursor(cursor)
     when = pd.to_datetime(parts[0], utc=True, errors="coerce", format="ISO8601")
-    if pd.isna(when):
+    if pd.isna(when) or not _EARLIEST <= when <= _LATEST:
         raise BadCursor(cursor)
     return (-when.tz_convert(IST).floor("s").value, parts[1])
 
@@ -150,7 +158,7 @@ def _item(a: Article) -> NewsItem:
         url=a.url,
         snippet=a.snippet,
         symbols=list(a.symbols),
-        sentiment_label=a.label,  # type: ignore[arg-type]
+        sentiment_label=a.label,
         sentiment_compound=a.compound,
     )
 
@@ -168,7 +176,8 @@ def query_news(
     limit: int,
     today: date,
 ) -> NewsResponse:
-    after = None if cursor is None else decode_cursor(cursor)
+    sentiment, source = sentiment or None, source or None  # an empty param means no filter
+    after = decode_cursor(cursor) if cursor else None  # an empty cursor is the first page
     articles = load_articles(wh, uni)
     newest = max((a.day for a in articles), default=None)
 

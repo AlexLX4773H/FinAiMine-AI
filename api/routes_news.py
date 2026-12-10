@@ -1,6 +1,7 @@
 """GET /api/news."""
 
 from datetime import date
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -16,7 +17,7 @@ router = APIRouter(prefix="/api/news", dependencies=[Depends(current_user)])
 @router.get("", response_model=NewsResponse)
 def news(
     symbols: str | None = None,
-    sentiment: Sentiment | None = None,
+    sentiment: Sentiment | Literal[""] | None = None,
     source: str | None = None,
     start: date | None = Query(None, alias="from"),
     end: date | None = Query(None, alias="to"),

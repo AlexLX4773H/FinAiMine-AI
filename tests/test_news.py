@@ -205,7 +205,9 @@ def test_cursor_is_base64url_json_of_time_and_id(fx):
         b64('["2026-12-09T10:30:00+05:30", 5]'),
         b64('[5, "id"]'),
         b64('["garbage", "id"]'),
-        "",
+        b64('["0001-01-01T00:00:00+05:30", "id"]'),
+        b64('["3000-01-01T00:00:00+05:30", "id"]'),
+        b64('["9999-12-31T23:59:59+05:30", "id"]'),
     ],
 )
 def test_bad_cursor_is_400(client, cursor):
@@ -213,6 +215,24 @@ def test_bad_cursor_is_400(client, cursor):
     response = client.get("/api/news", params={"cursor": cursor})
     assert response.status_code == 400
     assert response.json() == {"detail": "Bad cursor."}
+
+
+def test_empty_cursor_is_the_first_page(fx, client):
+    client.app.dependency_overrides[today_ist] = lambda: TODAY
+    first = run(*fx, limit=2)
+    assert run(*fx, limit=2, cursor="") == first
+    response = client.get("/api/news", params={"cursor": "", "limit": 2})
+    assert response.status_code == 200
+    assert response.json() == client.get("/api/news", params={"limit": 2}).json()
+    assert [i["id"] for i in response.json()["items"]] == [i.id for i in first.items]
+
+
+def test_empty_source_symbols_and_sentiment_mean_no_filter(fx, client):
+    client.app.dependency_overrides[today_ist] = lambda: TODAY
+    assert len(run(*fx, source="", sentiment="").items) == 4
+    response = client.get("/api/news", params={"source": "", "symbols": "", "sentiment": ""})
+    assert response.status_code == 200
+    assert len(response.json()["items"]) == 4
 
 
 def test_bad_cursor_raises_in_core(fx):
@@ -388,6 +408,62 @@ def test_empty_or_missing_table_gives_empty_response(tmp_path):
 
     bare = Warehouse(tmp_path / "nothing-here")
     assert run(bare, uni).as_of is None
+
+
+def assert_empty_feed(body: dict) -> None:
+    assert body["items"] == [] and body["next_cursor"] is None and body["as_of"] is None
+    assert body["source"] == "silver_news"
+    summary = body["summary"]
+    assert (summary["total"], summary["bullish"], summary["bearish"], summary["neutral"]) == (0, 0, 0, 0)
+    assert summary["most_covered"] == [] and summary["sources"] == []
+    assert len(summary["daily_14"]) == 14
+    assert all((d["bullish"], d["bearish"], d["neutral"]) == (0, 0, 0) for d in summary["daily_14"])
+
+
+def world_client(tmp_path, rows: list[dict]) -> TestClient:
+    _, _, wh_root, config_root = news_world(tmp_path, rows)
+    settings = load_settings(
+        {
+            "FINAIMINE_AUTH_MODE": "dev",
+            "DELTA_WAREHOUSE_PATH": str(wh_root),
+            "CONFIG_STORE_PATH": str(config_root),
+            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+        }
+    )
+    client = TestClient(create_app(settings))
+    client.app.dependency_overrides[today_ist] = lambda: TODAY
+    return client
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [article(ticker="WIPRO.NS", url=A), article(ticker="NOTINUNIVERSE.NS", url=B)],  # all untracked
+        [article(url=None), article(url=""), article(url="   ")],  # all blank urls
+        [article(url=A, when=None), article(url=B, when="junk")],  # no usable time
+    ],
+    ids=["all-untracked", "all-blank-url", "all-bad-time"],
+)
+def test_no_row_surviving_the_filters_is_an_empty_feed_not_a_500(tmp_path, rows):
+    response = world_client(tmp_path, rows).get("/api/news")
+    assert response.status_code == 200
+    assert_empty_feed(response.json())
+
+
+def test_times_outside_the_supported_range_are_dropped_not_a_500(tmp_path):
+    rows = [
+        article(url=A, when="0001-01-01T00:00:00+05:30"),
+        article(url=B, when="3000-01-01T00:00:00+05:30"),
+        article(url=C, when="1800-01-01T00:00:00+05:30"),  # its IST offset would not be +05:30
+        article(url=D),
+    ]
+    client = world_client(tmp_path, rows)
+    body = client.get("/api/news", params={"from": "2026-12-01"}).json()
+    assert [i["url"] for i in body["items"]] == [D]
+    assert body["as_of"] == "2026-12-09"
+    only_bad = world_client(tmp_path / "bad", rows[:3]).get("/api/news")
+    assert only_bad.status_code == 200
+    assert_empty_feed(only_bad.json())
 
 
 # ---- the route ---------------------------------------------------------------------------
