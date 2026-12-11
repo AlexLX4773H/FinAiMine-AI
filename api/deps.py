@@ -5,6 +5,7 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, Request
+from starlette.requests import HTTPConnection
 
 from config.settings import Settings
 from core.auth import SESSION_COOKIE, User, WorkspaceUnavailable
@@ -15,7 +16,7 @@ from core.warehouse import Warehouse
 logger = logging.getLogger(__name__)
 
 
-def get_settings(request: Request) -> Settings:
+def get_settings(request: HTTPConnection) -> Settings:
     return request.app.state.settings
 
 
@@ -32,8 +33,11 @@ def get_universe(request: Request) -> Universe:
     return load_universe(settings.config_store_path, get_warehouse(request))
 
 
-def current_user(request: Request) -> User:
-    """The signed-in user. A plain ``def``, so FastAPI runs the blocking check in its threadpool."""
+def current_user(request: HTTPConnection) -> User:
+    """The signed-in user. A plain ``def``, so FastAPI runs the blocking check in its threadpool.
+
+    Takes an ``HTTPConnection`` so the chat websocket can reuse the same check as the HTTP routes.
+    """
     if get_settings(request).auth_mode == "dev":
         return User("dev", "admin")
     try:
@@ -44,6 +48,22 @@ def current_user(request: Request) -> User:
     if user is None:
         raise HTTPException(401, "login required")
     return user
+
+
+def own_origin(conn: HTTPConnection) -> str:
+    """The origin this connection was made to (a websocket's ws/wss maps to http/https)."""
+    scheme = {"ws": "http", "wss": "https"}.get(conn.url.scheme, conn.url.scheme)
+    return f"{scheme}://{conn.url.netloc}"
+
+
+def origin_allowed(conn: HTTPConnection) -> bool:
+    """True when the ``Origin`` header is absent, this service's own, or one of ``UI_ORIGINS``.
+
+    Browsers always send ``Origin`` on cross-site writes and websocket handshakes, so a missing
+    header means a non-browser client, which has no ambient cookie to ride.
+    """
+    origin = conn.headers.get("origin")
+    return origin is None or origin == own_origin(conn) or origin in get_settings(conn).ui_origins
 
 
 def today_ist() -> date:

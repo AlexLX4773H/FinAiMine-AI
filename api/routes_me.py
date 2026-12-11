@@ -7,7 +7,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
-from api.deps import current_user, get_settings, get_state_store
+from api.deps import current_user, get_state_store, origin_allowed
 from api.schemas import Me, StateOut, StatePutIn, StatePutOut
 from core.auth import User
 from core.state_store import (
@@ -60,11 +60,8 @@ def _check_csrf(request: Request) -> None:
     media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
     if media_type != "application/json":
         raise HTTPException(415, "Send JSON.")
-    origin = request.headers.get("origin")
-    if origin is not None:
-        own_origin = f"{request.url.scheme}://{request.url.netloc}"
-        if origin != own_origin and origin not in get_settings(request).ui_origins:
-            raise HTTPException(403, "Origin not allowed.")
+    if not origin_allowed(request):
+        raise HTTPException(403, "Origin not allowed.")
 
 
 def _declared_length(request: Request) -> int:

@@ -9,13 +9,17 @@ import asyncio
 import datetime
 import logging
 from typing import Optional, Dict, Any
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from agent.agent import execute_chat
+from api.deps import current_user, origin_allowed
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Chat"])
+# The websocket route below can't take this router-level dependency; it checks the same things itself.
+http_auth = [Depends(current_user)]
 
 
 class ChatRequest(BaseModel):
@@ -30,7 +34,7 @@ class ChatResponse(BaseModel):
     timestamp: str
 
 
-@router.post("/api/chat", response_model=ChatResponse)
+@router.post("/api/chat", response_model=ChatResponse, dependencies=http_auth)
 async def chat_endpoint(req: ChatRequest):
     """
     Global chat endpoint communicating with the LangChain agent.
@@ -43,7 +47,7 @@ async def chat_endpoint(req: ChatRequest):
     )
 
 
-@router.post("/api/stocks/{ticker}/chat", response_model=ChatResponse)
+@router.post("/api/stocks/{ticker}/chat", response_model=ChatResponse, dependencies=http_auth)
 async def stock_chat_endpoint(ticker: str, req: ChatRequest):
     """
     Per-stock contextual chat pre-injected with the stock's current snapshot.
@@ -56,14 +60,36 @@ async def stock_chat_endpoint(ticker: str, req: ChatRequest):
     )
 
 
+async def _refusal(websocket: WebSocket) -> int | None:
+    """The close code that turns this handshake away, or None when the caller may chat.
+
+    Websockets aren't covered by CORS, so the Origin is checked as well as the session cookie.
+    """
+    if not origin_allowed(websocket):
+        return status.WS_1008_POLICY_VIOLATION
+    try:
+        await run_in_threadpool(current_user, websocket)
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            return status.WS_1011_INTERNAL_ERROR
+        return status.WS_1008_POLICY_VIOLATION
+    return None
+
+
 @router.websocket("/ws/chat")
 async def chat_websocket(websocket: WebSocket):
     """
-    Real-time WebSocket streaming chat.
+    Real-time WebSocket streaming chat. Needs a signed-in user and an allowed Origin.
     Receives JSON messages: {"message": "...", "ticker_context": "..."}
     Streams back response chunks and a final {"done": true}.
+    Closes with 1008 when not signed in or the Origin is not allowed, 1011 when sign-in can't be checked.
     """
+    # Accepted first so a browser sees the close code instead of a bare failed handshake.
     await websocket.accept()
+    refusal = await _refusal(websocket)
+    if refusal is not None:
+        await websocket.close(code=refusal)
+        return
     try:
         while True:
             data = await websocket.receive_json()

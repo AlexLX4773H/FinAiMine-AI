@@ -10,6 +10,7 @@ FinAiMine-AI — LangChain Agent Tools
 7. compare_stocks
 """
 
+import functools
 import json
 from typing import List, Optional
 import pandas as pd
@@ -20,9 +21,21 @@ except ImportError:
     yf = None
 from langchain_core.tools import tool
 
-from config.settings import read_delta_table
+from config.settings import load_settings
+from core.warehouse import Warehouse
 from models.sentiment import analyze_sentiment
 from prompts import PREDICTION_DISCLAIMER
+
+
+@functools.cache
+def _warehouse() -> Warehouse:
+    """The shared warehouse, built on first use so importing this module reads no settings."""
+    return Warehouse(load_settings().warehouse_path)
+
+
+def read_delta_table(table_key: str) -> pd.DataFrame:
+    """A warehouse table by key (e.g. 'gold_stock_features'); empty when it does not exist."""
+    return _warehouse().table(table_key)
 
 
 @tool

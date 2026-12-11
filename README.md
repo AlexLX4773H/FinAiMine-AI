@@ -1,58 +1,74 @@
 # FinAiMine-AI
 
-> **LangChain Agent + FastAPI Backend — AI-powered Stock Market Analysis & Prediction**
+> **FastAPI backend for the Fin AI Mine platform: Indian stocks and mutual funds from the shared Delta warehouse, plus a LangChain chat agent**
 
-Part of the [Fin AI Mine](../plan.md) system. Provides REST and WebSocket endpoints for AI financial chat, stock data analytics, ML price predictions, and dashboard summaries.
-
----
-
-## ⚡ Features
-
-- **LangChain Tool-Calling Agent:** Integrates local Ollama (`qwen3:8b`) with fallbacks.
-- **7 Financial Agent Tools:**
-  1. `query_stock_prices`: Delta Lake `gold_stock_features` & yfinance fallback
-  2. `query_news_sentiment`: `gold_sentiment_agg` & live headline scoring
-  3. `get_fundamentals`: `silver_fundamentals` (P/E, Margins, Market Cap)
-  4. `get_predictions`: `gold_predictions` ML forecast with confidence scores
-  5. `run_technical_analysis`: SMA, EMA, RSI, MACD, Bollinger Bands
-  6. `search_news`: Full-text news search with sentiment tags
-  7. `compare_stocks`: Side-by-side multi-ticker matrix
-- **FastAPI Endpoints:**
-  - `POST /api/chat`: Global AI financial copilot
-  - `POST /api/stocks/{ticker}/chat`: Context-aware per-stock chat
-  - `WebSocket /ws/chat`: Real-time streaming chat responses
-  - `GET /api/stocks`: List tracked stocks with live metrics
-  - `GET /api/stocks/{ticker}`: Full technical & fundamental snapshot
-  - `GET /api/stocks/{ticker}/predict`: Next-day ML prediction
-  - `GET /api/stocks/{ticker}/history`: OHLCV series for candlestick charts
-  - `GET /api/dashboard`: Aggregated market stats & AI market summary
+Part of the [Fin AI Mine](../plan.md) system. It serves the platform UI from the warehouse that FinAiMine-Data writes. Missing data is `null`, never a made-up number, and no route falls back to a live source.
 
 ---
 
-## 🚀 Getting Started
+## Endpoints
 
-### 1. Setup Virtual Environment
+Every endpoint except `GET /api/health` needs a signed-in user. The contract for the endpoints, their query parameters and response shapes lives in the UI repo: [`FinAiMine-UI/docs/superpowers/specs/2026-12-10-platform-api-contract.md`](../FinAiMine-UI/docs/superpowers/specs/2026-12-10-platform-api-contract.md).
+
+- `GET /api/health` (public)
+- `GET /api/me`
+- `GET /api/market/overview`
+- `GET /api/stocks`, `GET /api/stocks/{symbol}`, `GET /api/stocks/{symbol}/history`
+- `GET /api/index/nifty50/history`
+- `GET /api/funds`, `GET /api/funds/{code}`, `GET /api/funds/{code}/nav`
+- `GET /api/news`
+- `GET /api/search`
+- `GET /api/me/state/{key}`, `PUT /api/me/state/{key}`
+- `POST /api/chat`, `POST /api/stocks/{symbol}/chat`
+- `WebSocket /ws/chat` (needs the session cookie and an allowed `Origin`; closes with 1008 when either is missing and 1011 when sign-in can't be checked)
+
+The old dashboard routes, the `/` status payload and the US-ticker defaults are gone. No API route fetches from yfinance. The chat agent's tools still carry their own yfinance fallbacks until the Assistant plan reworks them.
+
+## Sign-in
+
+Sign-in belongs to the workspace app (FinAiMine-Data's jobrunner). It sets the `finaimine_session` cookie, and this service forwards that cookie to the workspace's `GET /api/whoami` and caches the answer for 30 seconds. A missing or rejected cookie is a 401; an unreachable workspace is a 503. `FINAIMINE_AUTH_MODE=dev` skips the check and signs everyone in as an admin, for local work only.
+
+## Configuration
+
+Set these in `.env` (see `.env.example` for placeholders):
+
+| Variable | Default | Notes |
+|---|---|---|
+| `DELTA_WAREHOUSE_PATH` | `../FinAiMine-Data/delta_warehouse` | |
+| `CONFIG_STORE_PATH` | `../FinAiMine-Data/config_store` | holds `universe.json` |
+| `FINAIMINE_AUTH_MODE` | `session` | `session` or `dev` |
+| `WORKSPACE_URL` | none | required in session mode |
+| `UI_ORIGINS` | none | comma-separated `http(s)://host[:port]` |
+| `DELIVERY_SPIKE_RATIO` | `1.5` | |
+| `STATE_DB_PATH` | `./state/user_state.db` | |
+| `HOST`, `PORT` | `0.0.0.0`, `8000` | |
+| `OLLAMA_URL`, `OLLAMA_MODEL` | `http://localhost:11434`, `qwen3:8b` | chat agent |
+| `GROQ_API_KEY`, `GEMINI_API_KEY` | empty | optional cloud LLM keys |
+
+### Deploy note: list the UI origin in `UI_ORIGINS`
+
+The deployed UI's origin must be in `UI_ORIGINS`. It drives CORS and the `Origin` check on saved-state writes and `/ws/chat`. Behind a TLS-terminating proxy the service sees its own requests as `http`, so a browser's `https://...` Origin never equals "this service's own origin" and is refused unless it is listed.
+
+## Getting started
+
 ```bash
 python -m venv .venv
 .venv\Scripts\activate   # Windows
 # source .venv/bin/activate # Linux/Mac
 pip install -r requirements.txt
+cp .env.example .env     # then fill it in
+uvicorn main:create_app --factory --port 8000
 ```
 
-### 2. Configure Environment
-```bash
-cp .env.example .env
-```
+There is no module-level `app`, so always pass `--factory`. API docs are at [http://localhost:8000/docs](http://localhost:8000/docs). For local work without a workspace, start it with `FINAIMINE_AUTH_MODE=dev`.
 
-### 3. (Optional) Run Ollama
+Run the tests with `python -m pytest -q` (install `requirements-dev.txt` first).
+
+## Chat agent
+
+A LangChain tool-calling agent on local Ollama (`qwen3:8b`), with seven tools: `query_stock_prices`, `query_news_sentiment`, `get_fundamentals`, `get_predictions`, `run_technical_analysis`, `search_news` and `compare_stocks`. The tools read the warehouse tables through the same `Warehouse` reader as the API. The agent is due for its own rework in the Assistant plan.
+
 ```bash
 ollama pull qwen3:8b
 ollama serve
 ```
-*(If Ollama is not active, FinAiMine-AI uses an intelligent tool runner fallback so all endpoints and chat features work seamlessly).*
-
-### 4. Run the API Server
-```bash
-uvicorn main:app --reload --port 8000
-```
-Visit API Documentation: [http://localhost:8000/docs](http://localhost:8000/docs)

@@ -21,7 +21,6 @@ from api.routes_news import router as news_router
 from api.routes_search import router as search_router
 from api.routes_chat import router as chat_router
 from api.routes_stocks import router as stocks_router
-from api.routes_dashboard import router as dashboard_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per whoami cache miss is noise
@@ -50,7 +49,11 @@ def create_app(
 
     app = FastAPI(
         title="Fin AI Mine API",
-        description="AI-powered Stock Market Analysis & Prediction System (LangChain, PySpark, Delta Lake, Ollama)",
+        description=(
+            "Platform API for the Fin AI Mine UI: Indian stocks, mutual funds, market, news, search "
+            "and per-user saved state, read from the shared Delta warehouse, plus the chat agent. "
+            "Every endpoint except /api/health needs a signed-in user."
+        ),
         version="1.0.0",
         lifespan=lifespan,
     )
@@ -76,21 +79,8 @@ def create_app(
     app.include_router(funds_router)
     app.include_router(news_router)
     app.include_router(search_router)
-
-    # Legacy routers: removed in Task 12.
-    app.include_router(chat_router)
     app.include_router(stocks_router)
-    app.include_router(dashboard_router)
-
-    @app.get("/")
-    def root():
-        return {
-            "service": "FinAiMine-AI",
-            "status": "online",
-            "docs_url": "/docs",
-            "version": "1.0.0",
-            "description": "Stock Market Analysis & Prediction Agent backend",
-        }
+    app.include_router(chat_router)
 
     @app.get("/api/health")
     def health_check():
