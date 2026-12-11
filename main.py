@@ -7,6 +7,8 @@ import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 import uvicorn
 
 from config.settings import Settings, load_settings
@@ -26,6 +28,32 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per whoami cache miss is noise
 logger = logging.getLogger("FinAiMine-AI")
 
+PRIVATE_PATH = "/api/me"
+DEV_MODE_WARNING = (
+    "FINAIMINE_AUTH_MODE is 'dev': everyone is signed in as admin and the API docs are served. "
+    "Never use dev mode when deployed."
+)
+
+
+class PrivateNoStore:
+    """Sets ``Cache-Control: private, no-store`` on every ``/api/me`` and ``/api/me/*`` response, errors included."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path", "")
+        if scope["type"] != "http" or not (path == PRIVATE_PATH or path.startswith(PRIVATE_PATH + "/")):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_private(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["Cache-Control"] = "private, no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_private)
+
 
 def create_app(
     settings: Settings | None = None,
@@ -35,6 +63,8 @@ def create_app(
     state_store: StateStore | None = None,
 ) -> FastAPI:
     settings = settings or load_settings()
+    if settings.auth_mode == "dev":
+        logger.warning(DEV_MODE_WARNING)
     owned_checker: SessionChecker | None = None
     if session_checker is None and settings.auth_mode == "session":
         owned_checker = session_checker = SessionChecker(settings.workspace_url)
@@ -76,6 +106,7 @@ def create_app(
         allow_methods=["GET", "PUT", "POST"],
         allow_headers=["Content-Type"],
     )
+    app.add_middleware(PrivateNoStore)
 
     app.include_router(me_router)
     app.include_router(index_router)
@@ -95,4 +126,11 @@ def create_app(
 
 if __name__ == "__main__":
     _settings = load_settings()
-    uvicorn.run("main:create_app", factory=True, host=_settings.host, port=_settings.port, reload=True)
+    # Auto-reload is a development convenience: only in dev mode.
+    uvicorn.run(
+        "main:create_app",
+        factory=True,
+        host=_settings.host,
+        port=_settings.port,
+        reload=_settings.auth_mode == "dev",
+    )
