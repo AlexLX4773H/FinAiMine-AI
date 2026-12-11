@@ -7,7 +7,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
-from api.deps import current_user, get_state_store, origin_allowed
+from api.deps import current_user, get_state_store, require_json_write
 from api.schemas import Me, StateOut, StatePutIn, StatePutOut
 from core.auth import User
 from core.state_store import (
@@ -51,19 +51,6 @@ def get_state(
     return Response(body, media_type="application/json")
 
 
-def _check_csrf(request: Request) -> None:
-    """Refuse cross-site writes before the body is read.
-
-    Other apps on the same host count as same-site, so SameSite cookies don't stop them, and a
-    ``text/plain`` request skips the CORS preflight. Requiring JSON and a known Origin closes both.
-    """
-    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
-    if media_type != "application/json":
-        raise HTTPException(415, "Send JSON.")
-    if not origin_allowed(request):
-        raise HTTPException(403, "Origin not allowed.")
-
-
 def _declared_length(request: Request) -> int:
     try:
         return int(request.headers.get("content-length", "0"))
@@ -71,14 +58,18 @@ def _declared_length(request: Request) -> int:
         raise HTTPException(400, "Bad Content-Length.") from None
 
 
-@router.put("/api/me/state/{key:path}", response_model=StatePutOut, responses={409: {"model": StateOut}})
+@router.put(
+    "/api/me/state/{key:path}",
+    response_model=StatePutOut,
+    responses={409: {"model": StateOut}},
+    dependencies=[Depends(current_user), Depends(require_json_write)],  # sign-in, then CSRF, then the body
+)
 async def put_state(
     key: str,
     request: Request,
     user: User = Depends(current_user),
     store: StateStore = Depends(get_state_store),
 ):
-    _check_csrf(request)
     _check_key(key)
     if _declared_length(request) > MAX_BODY_BYTES:
         raise HTTPException(413, TOO_LARGE)

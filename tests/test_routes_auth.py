@@ -269,3 +269,55 @@ def test_ws_chat_error_is_generic_and_logged(client, monkeypatch, caplog):
     assert frame == {"error": "Something went wrong. Try again.", "done": True}
     assert "secret detail" not in str(frame)
     assert any("secret detail" in (r.exc_text or "") for r in caplog.records)
+
+
+# ---- every cookie-authenticated write: JSON only, from an allowed Origin ------------------
+
+JSON_WRITES = [
+    ("PUT", "/api/me/state/prefs", b'{"value": ["A"], "version": 0}'),
+    ("POST", "/api/chat", b'{"message": "hi"}'),
+    ("POST", "/api/stocks/RELIANCE/chat", b'{"message": "hi"}'),
+]
+GOOD = {"Cookie": "finaimine_session=good"}
+
+
+def write(client: TestClient, method: str, path: str, body: bytes, headers: dict[str, str]) -> httpx.Response:
+    request = client.build_request(method, path, content=body, headers=headers)
+    request.headers.pop("content-type", None)
+    for name, value in headers.items():
+        request.headers[name] = value
+    return client.send(request)
+
+
+@pytest.mark.parametrize(("method", "path", "body"), JSON_WRITES)
+def test_write_without_a_content_type_is_415(session_client, stub_agent, method, path, body):
+    response = write(session_client, method, path, body, GOOD)
+    assert response.status_code == 415 and response.json() == {"detail": "Send JSON."}
+    assert stub_agent == []
+
+
+@pytest.mark.parametrize(("method", "path", "body"), JSON_WRITES)
+def test_plain_text_write_is_415(session_client, stub_agent, method, path, body):
+    response = write(session_client, method, path, body, {**GOOD, "Content-Type": "text/plain"})
+    assert response.status_code == 415 and response.json() == {"detail": "Send JSON."}
+    assert stub_agent == []
+
+
+@pytest.mark.parametrize(("method", "path", "body"), JSON_WRITES)
+def test_write_from_a_foreign_origin_is_403(session_client, stub_agent, method, path, body):
+    headers = {**GOOD, "Content-Type": "application/json", "Origin": FOREIGN_ORIGIN}
+    response = write(session_client, method, path, body, headers)
+    assert response.status_code == 403 and response.json() == {"detail": "Origin not allowed."}
+    assert stub_agent == []
+
+
+@pytest.mark.parametrize(("method", "path", "body"), JSON_WRITES)
+def test_sign_in_is_checked_before_the_write_rules(session_client, stub_agent, method, path, body):
+    headers = {"Content-Type": "text/plain", "Origin": FOREIGN_ORIGIN}
+    assert write(session_client, method, path, body, headers).status_code == 401
+
+
+@pytest.mark.parametrize(("method", "path", "body"), JSON_WRITES)
+def test_json_write_from_the_ui_origin_is_served(session_client, stub_agent, method, path, body):
+    headers = {**GOOD, "Content-Type": "application/json", "Origin": UI_ORIGIN}
+    assert write(session_client, method, path, body, headers).status_code == 200

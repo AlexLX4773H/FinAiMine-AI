@@ -66,6 +66,20 @@ def origin_allowed(conn: HTTPConnection) -> bool:
     return origin is None or origin == own_origin(conn) or origin in get_settings(conn).ui_origins
 
 
+def require_json_write(request: Request) -> None:
+    """Refuse cross-site writes before the endpoint touches the body.
+
+    Other apps on the same host count as same-site, so SameSite cookies don't stop them, and a
+    ``text/plain`` request skips the CORS preflight. Requiring JSON and a known Origin closes both.
+    Declare it after ``current_user``, so signing in is checked first.
+    """
+    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if media_type != "application/json":
+        raise HTTPException(415, "Send JSON.")
+    if not origin_allowed(request):
+        raise HTTPException(403, "Origin not allowed.")
+
+
 def today_ist() -> date:
     """Today's date in India (a dependency so tests can pin it)."""
     return datetime.now(ZoneInfo("Asia/Kolkata")).date()

@@ -14,13 +14,14 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from agent.agent import execute_chat
-from api.deps import current_user, origin_allowed
+from api.deps import current_user, origin_allowed, require_json_write
 
 logger = logging.getLogger(__name__)
 CHAT_ERROR = "Something went wrong. Try again."
 router = APIRouter(tags=["Chat"])
-# The websocket route below can't take this router-level dependency; it checks the same things itself.
-http_auth = [Depends(current_user)]
+# Sign-in, then the CSRF check, both before the body is parsed into a ChatRequest. The websocket
+# route below can't take these dependencies; it checks the same things itself.
+http_auth = [Depends(current_user), Depends(require_json_write)]
 
 
 class ChatRequest(BaseModel):
