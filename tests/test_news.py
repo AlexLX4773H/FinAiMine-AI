@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import time
 from datetime import date, timedelta
 
 import pytest
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from api.deps import today_ist
 from config.settings import load_settings
 from core.calc import snippet
+from core import news
 from core.news import NEWS_SOURCE, BadCursor, query_news
 from core.universe import load_universe
 from core.warehouse import Warehouse
@@ -539,3 +541,38 @@ def test_news_requires_login(wh_root, config_root, tmp_path):
     response = TestClient(create_app(settings, session_checker=_NobodySignedIn())).get("/api/news")
     assert response.status_code == 401
     assert response.json() == {"detail": "login required"}
+
+
+# ---- the article index is built once per table version ----------------------------------
+
+
+def test_twenty_thousand_rows_are_indexed_once_and_rebuilt_when_the_table_moves(tmp_path, monkeypatch):
+    tickers = ["RELIANCE.NS", "TCS.NS", "INFY.NS", "WIPRO.NS"]
+    rows = [
+        article(
+            tickers[k % 4],
+            url=f"https://news.example/{k // 2}",  # pairs of rows share a URL: ~10k articles
+            when=f"2026-12-{1 + k % 9:02d}T{k % 24:02d}:{k % 60:02d}:00+05:30",
+            headline=f"Headline &amp; {k}",
+            content="<p>" + "word " * 60 + "</p>",
+        )
+        for k in range(20_000)
+    ]
+    wh, uni, wh_root, _ = news_world(tmp_path, rows)
+    wh.recheck_s = 0.0
+    builds: list[int] = []
+    real = news._build_articles
+    monkeypatch.setattr(news, "_build_articles", lambda frame, symbol_of: builds.append(1) or real(frame, symbol_of))
+
+    first = run(wh, uni, limit=100)
+    assert first.summary.total > 0 and len(builds) == 1
+    started = time.perf_counter()
+    second = run(wh, uni, limit=100, symbols=["TCS"])
+    assert time.perf_counter() - started < 1.0
+    assert run(wh, uni, limit=100) == first
+    assert len(builds) == 1
+
+    _write(wh_root, "silver_news", [article(url=A)], NEWS_SCHEMA)  # a new table version
+    assert [i.url for i in run(wh, uni).items] == [A]
+    assert len(builds) == 2
+    assert second.summary.total > 0

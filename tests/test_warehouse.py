@@ -1,6 +1,6 @@
 import logging
-from datetime import date
 
+import pandas as pd
 import pyarrow as pa
 from deltalake import write_deltalake
 
@@ -21,7 +21,6 @@ def test_missing_table_is_empty_frame(tmp_path):
     wh = Warehouse(tmp_path / "nowhere")
     df = wh.table("gold_stock_features")
     assert df.empty
-    assert wh.latest_session() is None
 
 
 def test_table_cached_until_version_changes(wh_root):
@@ -38,11 +37,6 @@ def test_table_cached_until_version_changes(wh_root):
     assert len(wh.table("gold_stock_features")) == rows  # inside recheck_s: no version check
     clock.now += 61.0
     assert len(wh.table("gold_stock_features")) == rows + 1
-    assert wh.latest_session() == date(2026, 12, 9)  # the appended row is not a ^NSEI row
-
-
-def test_latest_session_is_last_nifty_date(wh_root):
-    assert Warehouse(wh_root).latest_session() == date(2026, 12, 9)
 
 
 def test_universe_lists_enabled_stocks_without_index(wh_root, config_root):
@@ -80,3 +74,66 @@ def test_mutating_a_returned_frame_does_not_change_the_cache(wh_root):
     again = wh.table("gold_stock_features")
     assert again["close"].iloc[0] == original
     assert "extra" not in again.columns
+
+
+def _append_reliance_row(wh_root, day: str) -> None:
+    path = wh_root / TABLES["gold_stock_features"]
+    frame = pd.DataFrame([{"ticker": "RELIANCE.NS", "date": day, "close": 1.0}], columns=STOCK_FEATURES_SCHEMA.names)
+    write_deltalake(str(path), pa.Table.from_pandas(frame, schema=STOCK_FEATURES_SCHEMA, preserve_index=False), mode="append")
+
+
+def test_memo_builds_once_per_token_and_keeps_one_entry_per_name(tmp_path):
+    wh = Warehouse(tmp_path)
+    calls: list[str] = []
+
+    def build(value: str):
+        calls.append(value)
+        return [value]
+
+    first = wh.memo("thing", 1, lambda: build("a"))
+    assert wh.memo("thing", 1, lambda: build("b")) is first  # same token: no rebuild
+    assert wh.memo("thing", 2, lambda: build("c")) == ["c"]  # new token: rebuilt
+    assert wh.memo("thing", 1, lambda: build("d")) == ["d"]  # the old entry was replaced, not kept
+    assert calls == ["a", "c", "d"]
+    assert len(wh._memos) == 1
+
+
+def test_derived_rebuilds_only_when_the_table_version_moves(wh_root):
+    wh = Warehouse(wh_root, recheck_s=0.0)
+    calls: list[int] = []
+
+    def rows(frame: pd.DataFrame) -> int:
+        calls.append(len(frame))
+        return len(frame)
+
+    before = wh.derived(("gold_stock_features",), "rows", rows)
+    assert wh.derived(("gold_stock_features",), "rows", rows) == before
+    assert len(calls) == 1
+
+    _append_reliance_row(wh_root, "2026-12-10")
+    assert wh.derived(("gold_stock_features",), "rows", rows) == before + 1
+    assert len(calls) == 2
+
+
+def test_derived_keys_on_extra_and_gives_the_builder_a_copy(wh_root):
+    wh = Warehouse(wh_root)
+
+    def vandal(frame: pd.DataFrame) -> int:
+        frame.loc[frame.index[0], "close"] = -1.0
+        frame["extra"] = 1
+        return len(frame)
+
+    wh.derived(("gold_stock_features",), "vandal", vandal, extra="x")
+    table = wh.table("gold_stock_features")
+    assert table["close"].iloc[0] != -1.0 and "extra" not in table.columns
+    calls: list[str] = []
+    wh.derived(("gold_stock_features",), "vandal", lambda f: calls.append("built"), extra="y")
+    assert calls == ["built"]  # a different extra is a different token
+
+
+def test_no_lock_is_held_while_building(wh_root):
+    """A builder may read the warehouse itself; with the (non-reentrant) lock held this would deadlock."""
+    wh = Warehouse(wh_root)
+    value = wh.memo("nested", 1, lambda: len(wh.table("gold_predictions")))
+    assert value == 3
+    assert wh.derived(("silver_news",), "nested", lambda f: len(f) + len(wh.table("gold_predictions"))) == 8

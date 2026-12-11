@@ -34,6 +34,7 @@ _LATEST = pd.Timestamp("2200-01-01", tz="UTC")
 _COLUMNS = (
     "ticker", "headline", "source", "url", "published_at_ist", "content", "sentiment_label", "sentiment_compound",
 )  # fmt: skip
+_FIELDS = ("url", "when", "source", "headline", "content", "sentiment_label", "sentiment_compound")
 
 
 class BadCursor(ValueError):
@@ -66,44 +67,58 @@ def _text(raw: object) -> str:
     return raw if isinstance(raw, str) else ""
 
 
-def _article(url: str, rows: pd.DataFrame, symbols: list[str]) -> Article:
-    """One article from its rows, which are ordered by ticker; the first row supplies the fields."""
-    first = rows.iloc[0]
-    when: pd.Timestamp = first["when"]
+def _article(url: str, when: pd.Timestamp, source: object, headline: object, content: object,
+             label: object, compound: object, symbols: tuple[str, ...]) -> Article:
+    """One article from the fields of its first row (by ticker) and the sorted symbols of all its rows."""
     return Article(
         id=hashlib.sha1(url.encode("utf-8")).hexdigest(),
         when=when,
         published=when.isoformat(timespec="seconds"),
         day=when.date(),
-        source=_text(first["source"]),
-        headline=" ".join(html.unescape(_text(first["headline"])).split()),
+        source=_text(source),
+        headline=" ".join(html.unescape(_text(headline)).split()),
         url=url,
-        snippet=snippet(_text(first["content"])),
-        symbols=tuple(sorted(set(symbols))),
-        label=_label(first["sentiment_label"]),
-        compound=round_value(first["sentiment_compound"]),
+        snippet=snippet(_text(content)),
+        symbols=symbols,
+        label=_label(label),
+        compound=round_value(compound),
     )
 
 
-def load_articles(wh: Warehouse, uni: Universe) -> list[Article]:
-    """Every tracked article, one per URL, in no particular order. Reads the table once."""
-    frame = wh.table("silver_news")
+def _build_articles(frame: pd.DataFrame, symbol_of: dict[str, str]) -> tuple[Article, ...]:
+    """Every tracked article, one per URL, from a copy of ``silver_news``. Built once per table version."""
     if frame.empty or any(col not in frame.columns for col in _COLUMNS):
-        return []
-    symbol_of = {stock.ticker: stock.symbol for stock in uni.stocks}
+        return ()
     tracked = frame["ticker"].isin(symbol_of)
     has_url = frame["url"].map(lambda u: isinstance(u, str) and bool(u.strip())).fillna(False).astype(bool)
     frame = frame[tracked & has_url]
     if frame.empty:
-        return []
+        return ()
     parsed = pd.to_datetime(frame["published_at_ist"], utc=True, errors="coerce", format="ISO8601")
     sane = parsed.between(_EARLIEST, _LATEST, inclusive="left").fillna(False).astype(bool)  # NaT is not between
     frame = frame[sane].assign(when=parsed[sane].dt.tz_convert(IST).dt.floor("s"))
     frame = frame.sort_values("ticker", kind="stable")
-    return [
-        _article(url, rows, [symbol_of[t] for t in rows["ticker"]])
-        for url, rows in frame.groupby("url", sort=False)
-    ]
+
+    symbols: dict[str, set[str]] = {}
+    for url, ticker in zip(frame["url"], frame["ticker"]):
+        symbols.setdefault(url, set()).add(symbol_of[ticker])
+    first = frame.drop_duplicates("url")  # an article's fields come from its first row by ticker
+    return tuple(
+        _article(r.url, r.when, r.source, r.headline, r.content, r.sentiment_label, r.sentiment_compound,
+                 tuple(sorted(symbols[r.url])))
+        for r in first[list(_FIELDS)].itertuples(index=False)
+    )  # fmt: skip
+
+
+def load_articles(wh: Warehouse, uni: Universe) -> tuple[Article, ...]:
+    """Every tracked article, one per URL, in no particular order.
+
+    Memoised per ``silver_news`` version and set of tracked tickers; the tuple is shared, never mutate it.
+    """
+    symbol_of = {stock.ticker: stock.symbol for stock in uni.stocks}
+    return wh.derived(
+        ("silver_news",), "articles", lambda frame: _build_articles(frame, symbol_of), extra=tuple(sorted(symbol_of.items()))
+    )
 
 
 # ---- cursor ----------------------------------------------------------------------------

@@ -2,10 +2,10 @@
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass
-from datetime import date
 from pathlib import Path
+from typing import Any, TypeVar
 
 import pandas as pd
 from deltalake import DeltaTable
@@ -21,6 +21,8 @@ TABLES: dict[str, str] = {
 
 NIFTY_TICKER = "^NSEI"
 
+T = TypeVar("T")
+
 
 @dataclass
 class _Cached:
@@ -29,10 +31,19 @@ class _Cached:
     checked_at: float
 
 
+@dataclass(frozen=True)
+class _Memo:
+    token: Hashable
+    value: Any
+
+
 class Warehouse:
     """Caches each table as a DataFrame and re-reads it only when its Delta version moves.
 
-    The Delta log is consulted at most once per ``recheck_s`` seconds per table.
+    The Delta log is consulted at most once per ``recheck_s`` seconds per table. Values derived
+    from the tables (``derived``, ``memo``) are cached beside them, one entry per name, and rebuilt
+    when what they were built from changes. A cached value is shared by every caller: treat it as
+    immutable.
     """
 
     def __init__(
@@ -45,6 +56,7 @@ class Warehouse:
         self.recheck_s = recheck_s
         self._clock = clock
         self._cache: dict[str, _Cached] = {}
+        self._memos: dict[Hashable, _Memo] = {}
         self._lock = threading.Lock()
 
     def table(self, key: str) -> pd.DataFrame:
@@ -54,12 +66,16 @@ class Warehouse:
         deep copy, so callers may mutate the result freely (on any pandas version)
         without touching the cache.
         """
+        return self._entry(key).frame.copy()
+
+    def _entry(self, key: str) -> _Cached:
+        """The table's cache entry, re-read if its Delta version moved. The entry's frame is shared: never mutate it."""
         path = self.root / TABLES[key]
         with self._lock:
             now = self._clock()
             entry = self._cache.get(key)
             if entry is not None and now - entry.checked_at < self.recheck_s:
-                return entry.frame.copy()
+                return entry
 
             version: int | None = None
             table: DeltaTable | None = None
@@ -73,15 +89,32 @@ class Warehouse:
                 frame = table.to_pandas(engine="datafusion") if table is not None else pd.DataFrame()
                 entry = _Cached(frame=frame, version=version, checked_at=now)
                 self._cache[key] = entry
-            return entry.frame.copy()
+            return entry
 
-    def latest_session(self) -> date | None:
-        """The latest trading session: the last ^NSEI date, else the last date of any row."""
-        df = self.table("gold_stock_features")
-        if df.empty or "date" not in df.columns:
-            return None
-        nifty = df[df["ticker"] == NIFTY_TICKER]
-        dates = (nifty if not nifty.empty else df)["date"].dropna()
-        if dates.empty:
-            return None
-        return date.fromisoformat(dates.max())
+    def memo(self, name: Hashable, token: Hashable, build: Callable[[], T]) -> T:
+        """``build()``, cached under ``name`` until it is asked for with a different ``token``.
+
+        One entry per name: a new token replaces the old value. The lock is never held while
+        building, so two first callers may both build; the last write wins and both are correct.
+        The value is shared by every caller and must not be mutated.
+        """
+        with self._lock:
+            hit = self._memos.get(name)
+        if hit is not None and hit.token == token:
+            return hit.value
+        value = build()
+        with self._lock:
+            self._memos[name] = _Memo(token=token, value=value)
+        return value
+
+    def derived(
+        self, keys: tuple[str, ...], name: str, builder: Callable[..., T], extra: Hashable = ()
+    ) -> T:
+        """``builder(*frames)`` over the tables ``keys``, cached until any of their versions (or ``extra``) changes.
+
+        The builder gets copies of the tables, so it may mutate them; what it returns is shared.
+        The versions in the token are those of the very frames the builder is given.
+        """
+        entries = [self._entry(key) for key in keys]
+        token = (tuple(entry.version for entry in entries), extra)
+        return self.memo((keys, name), token, lambda: builder(*(entry.frame.copy() for entry in entries)))
