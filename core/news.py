@@ -97,7 +97,7 @@ def load_articles(wh: Warehouse, uni: Universe) -> list[Article]:
     if frame.empty:
         return []
     parsed = pd.to_datetime(frame["published_at_ist"], utc=True, errors="coerce", format="ISO8601")
-    sane = parsed.between(_EARLIEST, _LATEST).fillna(False).astype(bool)  # NaT is not between
+    sane = parsed.between(_EARLIEST, _LATEST, inclusive="left").fillna(False).astype(bool)  # NaT is not between
     frame = frame[sane].assign(when=parsed[sane].dt.tz_convert(IST).dt.floor("s"))
     frame = frame.sort_values("ticker", kind="stable")
     return [
@@ -128,7 +128,7 @@ def decode_cursor(cursor: str) -> tuple[int, str]:
     if not (isinstance(parts, list) and len(parts) == 2 and all(isinstance(p, str) for p in parts)):
         raise BadCursor(cursor)
     when = pd.to_datetime(parts[0], utc=True, errors="coerce", format="ISO8601")
-    if pd.isna(when) or not _EARLIEST <= when <= _LATEST:
+    if pd.isna(when) or not _EARLIEST <= when < _LATEST:
         raise BadCursor(cursor)
     return (-when.tz_convert(IST).floor("s").value, parts[1])
 

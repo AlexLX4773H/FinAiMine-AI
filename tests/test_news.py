@@ -245,8 +245,29 @@ def test_limit_out_of_range_is_422(client, limit):
     assert client.get("/api/news", params={"limit": limit}).status_code == 422
 
 
-def test_bad_sentiment_is_422(client):
-    assert client.get("/api/news", params={"sentiment": "mixed"}).status_code == 422
+@pytest.mark.parametrize("sentiment", ["mixed", "BULLISH", "x"])
+def test_bad_sentiment_is_422(client, sentiment):
+    assert client.get("/api/news", params={"sentiment": sentiment}).status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("when", "accepted"),
+    [
+        ("1969-12-31T23:59:59Z", False),
+        ("1970-01-01T00:00:00Z", True),
+        ("2199-12-31T23:59:59Z", True),
+        ("2200-01-01T00:00:00Z", False),
+    ],
+)
+def test_supported_time_range_is_1970_inclusive_to_2200_exclusive(tmp_path, when, accepted):
+    # As a cursor: a bad one is a 400, a good one is a normal request.
+    client = world_client(tmp_path, [article(url=A)])
+    response = client.get("/api/news", params={"cursor": b64(json.dumps([when, "id"]))})
+    assert response.status_code == (200 if accepted else 400)
+    # As a data row: the article is kept or dropped.
+    wh, uni, *_ = news_world(tmp_path / "row", [article(url=B, when=when)])
+    kept = run(wh, uni, start=date(1900, 1, 1), end=date(2300, 1, 1)).items
+    assert [i.url for i in kept] == ([B] if accepted else [])
 
 
 def test_daily_14_ignores_window_but_honours_symbol_and_source(tmp_path):
