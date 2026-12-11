@@ -22,7 +22,7 @@ Every endpoint except `GET /api/health` needs a signed-in user. The contract for
 - `POST /api/chat`, `POST /api/stocks/{symbol}/chat`
 - `WebSocket /ws/chat` (needs the session cookie and an allowed `Origin`; closes with 1008 when either is missing and 1011 when sign-in can't be checked)
 
-The old dashboard routes, the `/` status payload and the US-ticker defaults are gone. No API route fetches from yfinance. The chat agent's tools still carry their own yfinance fallbacks until the Assistant plan reworks them.
+The old dashboard routes and the `/` status payload are gone, and no API route fetches from yfinance or invents a value. The chat agent is not part of that clean-up yet: its tools still default to US tickers (`AAPL`, `MSFT`) and keep their own yfinance fallbacks and placeholder values until the Assistant plan reworks them.
 
 ## Sign-in
 
@@ -41,13 +41,13 @@ Set these in `.env` (see `.env.example` for placeholders):
 | `UI_ORIGINS` | none | comma-separated `http(s)://host[:port]` |
 | `DELIVERY_SPIKE_RATIO` | `1.5` | |
 | `STATE_DB_PATH` | `./state/user_state.db` | |
-| `HOST`, `PORT` | `0.0.0.0`, `8000` | |
+| `HOST`, `PORT` | `0.0.0.0`, `8000` | only used by `python main.py`; pass `--host` and `--port` to uvicorn |
 | `OLLAMA_URL`, `OLLAMA_MODEL` | `http://localhost:11434`, `qwen3:8b` | chat agent |
 | `GROQ_API_KEY`, `GEMINI_API_KEY` | empty | optional cloud LLM keys |
 
 ### Deploy note: list the UI origin in `UI_ORIGINS`
 
-The deployed UI's origin must be in `UI_ORIGINS`. It drives CORS and the `Origin` check on saved-state writes and `/ws/chat`. Behind a TLS-terminating proxy the service sees its own requests as `http`, so a browser's `https://...` Origin never equals "this service's own origin" and is refused unless it is listed.
+The deployed UI's origin must be in `UI_ORIGINS`. It drives CORS and the `Origin` check on saved-state writes and `/ws/chat`. Behind a TLS-terminating proxy the service sees its own requests as `http`, so a browser's `https://...` Origin never equals "this service's own origin" and is refused unless it is listed. Also start uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy ip>` so it trusts the proxy's `X-Forwarded-Proto` and sees the real scheme.
 
 ## Getting started
 
@@ -57,10 +57,10 @@ python -m venv .venv
 # source .venv/bin/activate # Linux/Mac
 pip install -r requirements.txt
 cp .env.example .env     # then fill it in
-uvicorn main:create_app --factory --port 8000
+uvicorn main:create_app --factory --host 0.0.0.0 --port 8000
 ```
 
-There is no module-level `app`, so always pass `--factory`. API docs are at [http://localhost:8000/docs](http://localhost:8000/docs). For local work without a workspace, start it with `FINAIMINE_AUTH_MODE=dev`.
+There is no module-level `app`, so always pass `--factory`. `HOST` and `PORT` from `.env` are only read by `python main.py`, so give uvicorn `--host` and `--port`. For local work without a workspace, start it with `FINAIMINE_AUTH_MODE=dev`; only then are the interactive API docs served at [http://localhost:8000/docs](http://localhost:8000/docs), because in session mode `/docs`, `/redoc` and `/openapi.json` would be public.
 
 Run the tests with `python -m pytest -q` (install `requirements-dev.txt` first).
 

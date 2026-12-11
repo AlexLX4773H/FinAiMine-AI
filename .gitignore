@@ -35,8 +35,9 @@ build/
 *.log
 logs/
 
-# Ollama models (too large for git)
-models/
+# Model weights (too large for git); the Python modules in models/ are source
+/models/*
+!/models/*.py
 
 # LangChain artifacts
 .langchain/

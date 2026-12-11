@@ -47,6 +47,9 @@ def create_app(
             owned_checker.close()
         logger.info("FinAiMine-AI service is shutting down...")
 
+    # Every endpoint except /api/health needs a signed-in user, and the interactive docs can't, so
+    # they are served in dev mode only.
+    docs = {} if settings.auth_mode == "dev" else {"docs_url": None, "redoc_url": None, "openapi_url": None}
     app = FastAPI(
         title="Fin AI Mine API",
         description=(
@@ -56,6 +59,7 @@ def create_app(
         ),
         version="1.0.0",
         lifespan=lifespan,
+        **docs,
     )
     app.state.settings = settings
     app.state.session_checker = session_checker

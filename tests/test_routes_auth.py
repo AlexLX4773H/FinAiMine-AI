@@ -2,7 +2,6 @@ import re
 
 import httpx
 import pytest
-from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -57,37 +56,78 @@ def fill_path(path: str) -> str:
     return re.sub(r"\{(\w+)(?::\w+)?\}", value, path)
 
 
-def api_routes(routes) -> list[APIRoute]:
-    """Every APIRoute, looking inside included routers (newer FastAPI keeps them as lazy wrappers)."""
+def all_routes(routes) -> list:
+    """Every route with a path, looking inside included routers (newer FastAPI keeps them as lazy wrappers)."""
     found = []
     for route in routes:
         inner = getattr(route, "original_router", None)
         if inner is not None:
-            found.extend(api_routes(inner.routes))
-        elif isinstance(route, APIRoute):
+            found.extend(all_routes(inner.routes))
+        elif hasattr(route, "path"):
             found.append(route)
     return found
 
 
-def test_every_api_route_requires_sign_in(session_client):
-    routes = [
-        route
-        for route in api_routes(session_client.app.routes)
-        if route.path.startswith("/api") and route.path != "/api/health"
-    ]
-    paths = {route.path for route in routes}
-    assert len(routes) >= 15
-    assert "/api/dashboard" not in paths
-    assert any(route.path.startswith("/api/me/state/") and "PUT" in route.methods for route in routes)
-    assert {"/api/me", "/api/stocks", "/api/chat", "/api/stocks/{ticker}/chat"} <= paths
+def normalise(path: str) -> str:
+    return re.sub(r"\{(\w+):\w+\}", r"{\1}", path)
+
+
+def walked_endpoints(app) -> set[tuple[str, str]]:
+    """(method, path) of every HTTP endpoint the app mounts, whatever it is mounted by."""
+    return {
+        (method, normalise(route.path))
+        for route in all_routes(app.routes)
+        for method in (getattr(route, "methods", None) or ())
+        if method != "HEAD"
+    }
+
+
+def documented_endpoints(app) -> set[tuple[str, str]]:
+    """(method, path) pairs from the public OpenAPI document."""
+    return {
+        (method.upper(), path)
+        for path, operations in app.openapi()["paths"].items()
+        for method in operations
+    }
+
+
+def request_endpoint(client: TestClient, method: str, path: str):
+    body = {"json": {}} if method in WRITE_METHODS else {}
+    return client.request(method, fill_path(path), **body)
+
+
+def test_every_api_route_requires_sign_in(session_client, client):
+    # `client` is the dev-mode app: only dev mode serves /openapi.json, the public list of routes.
+    documented = documented_endpoints(client.app) - {("GET", "/api/health")}
+    walked = walked_endpoints(session_client.app) - {("GET", "/api/health")}
+    # A route hidden from the schema, or mounted with an include-time prefix, must not escape this test.
+    assert walked == documented
+    assert len(documented) >= 15
+    assert not any(path.startswith("/api/dashboard") for _, path in documented)
+    assert ("PUT", "/api/me/state/{key}") in documented
 
     session_client.cookies.set("finaimine_session", "stale")  # a cookie the workspace answers 401 for
-    for route in routes:
-        method = sorted(route.methods)[0]
-        body = {"json": {}} if method in WRITE_METHODS else {}
-        resp = session_client.request(method, fill_path(route.path), **body)
-        assert resp.status_code == 401, f"{method} {route.path} answered {resp.status_code}"
+    for method, path in sorted(documented):
+        resp = request_endpoint(session_client, method, path)
+        assert resp.status_code == 401, f"{method} {path} answered {resp.status_code}"
         assert resp.json() == {"detail": "login required"}
+
+
+def test_only_the_health_check_answers_without_sign_in(session_client):
+    session_client.cookies.set("finaimine_session", "stale")
+    answering = set()
+    for method, path in sorted(walked_endpoints(session_client.app)):
+        if request_endpoint(session_client, method, path).status_code != 401:
+            answering.add(path)
+    assert answering == {"/api/health"}
+    for path in ("/docs", "/redoc", "/openapi.json", "/"):
+        assert session_client.get(path).status_code == 404, path
+
+
+def test_docs_are_served_in_dev_mode_only(client, session_client):
+    assert client.get("/docs").status_code == 200
+    assert client.get("/openapi.json").status_code == 200
+    assert session_client.get("/docs").status_code == 404
 
 
 def test_the_old_surface_is_gone(session_client):
@@ -97,11 +137,16 @@ def test_the_old_surface_is_gone(session_client):
 
 
 @pytest.fixture
-def stub_agent(monkeypatch):
+def stub_agent(monkeypatch) -> list[str]:
+    """Replaces the agent with an echo and returns the list of messages it was asked about."""
+    calls: list[str] = []
+
     async def fake_execute_chat(message, ticker, snapshot):
+        calls.append(message)
         return f"echo: {message}"
 
     monkeypatch.setattr(routes_chat, "execute_chat", fake_execute_chat)
+    return calls
 
 
 def ws_headers(cookie: str | None = None, origin: str | None = None) -> dict[str, str]:
@@ -113,11 +158,13 @@ def ws_headers(cookie: str | None = None, origin: str | None = None) -> dict[str
     return headers
 
 
-def close_code(client: TestClient, headers: dict[str, str]) -> int:
-    """Connect and wait for the server to hang up; the close code says why."""
+def close_code(client: TestClient, headers: dict[str, str], agent_calls: list[str]) -> int:
+    """Connect, try to chat and wait for the server to hang up; the close code says why."""
     with pytest.raises(WebSocketDisconnect) as closed:
         with client.websocket_connect("/ws/chat", headers=headers) as ws:
+            ws.send_json({"message": "hi"})
             ws.receive_json()
+    assert agent_calls == []
     return closed.value.code
 
 
@@ -131,15 +178,15 @@ def chat_once(client: TestClient, headers: dict[str, str]) -> dict:
 
 
 def test_ws_chat_requires_sign_in(session_client, stub_agent):
-    assert close_code(session_client, ws_headers()) == 1008
+    assert close_code(session_client, ws_headers(), stub_agent) == 1008
 
 
 def test_ws_chat_bad_cookie_is_1008(session_client, stub_agent):
-    assert close_code(session_client, ws_headers(cookie="bad")) == 1008
+    assert close_code(session_client, ws_headers(cookie="bad"), stub_agent) == 1008
 
 
 def test_ws_chat_foreign_origin_is_1008_even_with_a_good_cookie(session_client, stub_agent):
-    assert close_code(session_client, ws_headers(cookie="good", origin=FOREIGN_ORIGIN)) == 1008
+    assert close_code(session_client, ws_headers(cookie="good", origin=FOREIGN_ORIGIN), stub_agent) == 1008
 
 
 def test_ws_chat_good_cookie_and_ui_origin_is_accepted(session_client, stub_agent):
@@ -159,7 +206,7 @@ def test_ws_chat_without_an_origin_header_is_accepted(session_client, stub_agent
 
 
 def test_ws_chat_workspace_down_is_1011(session_client, stub_agent):
-    assert close_code(session_client, ws_headers(cookie="boom", origin=UI_ORIGIN)) == 1011
+    assert close_code(session_client, ws_headers(cookie="boom", origin=UI_ORIGIN), stub_agent) == 1011
 
 
 def test_ws_chat_dev_mode_is_accepted(client, stub_agent):
@@ -168,4 +215,57 @@ def test_ws_chat_dev_mode_is_accepted(client, stub_agent):
 
 
 def test_ws_chat_dev_mode_still_checks_the_origin(client, stub_agent):
-    assert close_code(client, ws_headers(origin=FOREIGN_ORIGIN)) == 1008
+    assert close_code(client, ws_headers(origin=FOREIGN_ORIGIN), stub_agent) == 1008
+
+
+def test_ws_chat_checks_the_sign_in_again_for_every_message(wh_root, config_root, tmp_path, stub_agent):
+    workspace = {"answers": [200]}  # whoami answers in order; the last one repeats
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        status = workspace["answers"].pop(0) if len(workspace["answers"]) > 1 else workspace["answers"][0]
+        if status == 200:
+            return httpx.Response(200, json={"user": "alex", "role": "reader"})
+        return httpx.Response(status, json={"detail": "no"})
+
+    # ttl_s=0 so every check asks the workspace instead of the 30 s cache
+    checker = SessionChecker(WORKSPACE, transport=httpx.MockTransport(handler), ttl_s=0)
+    settings = load_settings(
+        {
+            "FINAIMINE_AUTH_MODE": "session",
+            "WORKSPACE_URL": WORKSPACE,
+            "UI_ORIGINS": UI_ORIGIN,
+            "DELTA_WAREHOUSE_PATH": str(wh_root),
+            "CONFIG_STORE_PATH": str(config_root),
+            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+        }
+    )
+    client = TestClient(create_app(settings, session_checker=checker))
+    headers = ws_headers(cookie="good", origin=UI_ORIGIN)
+
+    for later_answer, code in ((401, 1008), (500, 1011)):
+        stub_agent.clear()
+        workspace["answers"] = [200, 200, later_answer]  # handshake, first message, second message
+        with client.websocket_connect("/ws/chat", headers=headers) as ws:
+            ws.send_json({"message": "first"})
+            frame = ws.receive_json()
+            while not frame["done"]:
+                frame = ws.receive_json()
+            assert frame["full_response"] == "echo: first"
+            ws.send_json({"message": "second"})
+            with pytest.raises(WebSocketDisconnect) as closed:
+                ws.receive_json()
+        assert closed.value.code == code
+        assert stub_agent == ["first"]
+
+
+def test_ws_chat_error_is_generic_and_logged(client, monkeypatch, caplog):
+    async def failing_execute_chat(message, ticker, snapshot):
+        raise RuntimeError("secret detail: C:/internal/path")
+
+    monkeypatch.setattr(routes_chat, "execute_chat", failing_execute_chat)
+    with client.websocket_connect("/ws/chat") as ws:
+        ws.send_json({"message": "hi"})
+        frame = ws.receive_json()
+    assert frame == {"error": "Something went wrong. Try again.", "done": True}
+    assert "secret detail" not in str(frame)
+    assert any("secret detail" in (r.exc_text or "") for r in caplog.records)

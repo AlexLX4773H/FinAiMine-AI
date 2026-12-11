@@ -17,6 +17,7 @@ from agent.agent import execute_chat
 from api.deps import current_user, origin_allowed
 
 logger = logging.getLogger(__name__)
+CHAT_ERROR = "Something went wrong. Try again."
 router = APIRouter(tags=["Chat"])
 # The websocket route below can't take this router-level dependency; it checks the same things itself.
 http_auth = [Depends(current_user)]
@@ -101,6 +102,13 @@ async def chat_websocket(websocket: WebSocket):
                 await websocket.send_json({"error": "Empty message"})
                 continue
 
+            # The sign-in is re-checked per message (the workspace answer is cached for 30 s), so a
+            # session that ends mid-conversation stops being served.
+            refusal = await _refusal(websocket)
+            if refusal is not None:
+                await websocket.close(code=refusal)
+                return
+
             # Generate response
             response = await execute_chat(message, ticker, snapshot)
 
@@ -132,9 +140,9 @@ async def chat_websocket(websocket: WebSocket):
 
     except WebSocketDisconnect:
         logger.info("WebSocket client disconnected.")
-    except Exception as e:
-        logger.error("WebSocket error: %s", e)
+    except Exception:
+        logger.exception("WebSocket chat failed")
         try:
-            await websocket.send_json({"error": str(e), "done": True})
+            await websocket.send_json({"error": CHAT_ERROR, "done": True})
         except Exception:
             pass
