@@ -14,6 +14,7 @@ from typing import Any
 
 KEY_RE = re.compile(r"^(watchlist|layouts|formulas|prefs|drawings:[A-Z0-9&-]{1,20})$")
 MAX_VALUE_BYTES = 256 * 1024
+MAX_VALUE_DEPTH = 64
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS user_state (
@@ -44,6 +45,24 @@ def serialise(value: Any) -> bytes:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 
+def nesting_depth(value: Any) -> int:
+    """How many containers deep ``value`` goes (a scalar is 0, ``[[1]]`` is 2). Iterative, so it can't overflow."""
+    deepest = 0
+    stack = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            children = node.values()
+        elif isinstance(node, list):
+            children = node
+        else:
+            continue
+        depth += 1
+        deepest = max(deepest, depth)
+        stack.extend((child, depth) for child in children)
+    return deepest
+
+
 class StateStore:
     def __init__(self, path: Path) -> None:
         self._path = Path(path)
@@ -57,8 +76,16 @@ class StateStore:
 
     def get(self, username: str, key: str) -> tuple[Any | None, int]:
         """The stored ``(value, version)``, or ``(None, 0)`` when nothing is saved."""
+        value_json, version = self.get_json(username, key)
+        return json.loads(value_json), version
+
+    def get_json(self, username: str, key: str) -> tuple[str, int]:
+        """The stored value as JSON text and its version; ``("null", 0)`` when nothing is saved.
+
+        Lets a route send the value on without parsing and re-serialising it.
+        """
         with closing(self._connect()) as conn:
-            return self._read(conn, username, key)
+            return self._read_json(conn, username, key)
 
     def put(self, username: str, key: str, value: Any, expected_version: int) -> int:
         """Save ``value`` and return the new version, or raise ``VersionConflict``."""
@@ -84,10 +111,13 @@ class StateStore:
             return new_version
 
     @staticmethod
-    def _read(conn: sqlite3.Connection, username: str, key: str) -> tuple[Any | None, int]:
+    def _read_json(conn: sqlite3.Connection, username: str, key: str) -> tuple[str, int]:
         row = conn.execute(
             "SELECT value_json, version FROM user_state WHERE username = ? AND key = ?", (username, key)
         ).fetchone()
-        if row is None:
-            return None, 0
-        return json.loads(row[0]), row[1]
+        return ("null", 0) if row is None else (row[0], row[1])
+
+    @classmethod
+    def _read(cls, conn: sqlite3.Connection, username: str, key: str) -> tuple[Any | None, int]:
+        value_json, version = cls._read_json(conn, username, key)
+        return json.loads(value_json), version

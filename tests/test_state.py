@@ -1,4 +1,7 @@
+import asyncio
 import json
+import sqlite3
+import threading
 from urllib.parse import quote
 
 import httpx
@@ -83,6 +86,36 @@ def test_stale_put_on_a_second_store_raises_with_the_stored_value(state_path):
     assert exc.value.version == 1
     assert second.get("alice", "watchlist") == (["RELIANCE"], 1)
     assert second.put("alice", "watchlist", ["TCS"], 1) == 2
+
+
+def test_concurrent_first_puts_have_exactly_one_winner(state_path):
+    state_path.parent.mkdir(parents=True)
+    threads = 8
+    stores = [StateStore(state_path) for _ in range(threads)]
+    barrier = threading.Barrier(threads)
+    outcomes: list[object] = [None] * threads
+
+    def worker(i: int) -> None:
+        barrier.wait()
+        try:
+            outcomes[i] = stores[i].put("alice", "watchlist", [f"T{i}"], 0)
+        except VersionConflict as conflict:
+            outcomes[i] = conflict
+        except BaseException as exc:  # a lock timeout or the like must fail the test, not vanish in a thread
+            outcomes[i] = exc
+
+    workers = [threading.Thread(target=worker, args=(i,)) for i in range(threads)]
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join()
+
+    wins = [o for o in outcomes if o == 1]
+    conflicts = [o for o in outcomes if isinstance(o, VersionConflict)]
+    assert len(wins) == 1 and len(conflicts) == threads - 1
+    winner = outcomes.index(1)
+    assert stores[0].get("alice", "watchlist") == ([f"T{winner}"], 1)
+    assert all(c.version == 1 and c.value == [f"T{winner}"] for c in conflicts)
 
 
 def test_store_get_absent_and_stored_null(state_path):
@@ -274,3 +307,82 @@ def test_csrf_checks_run_before_the_body_is_read(state_client):
 def test_get_is_not_origin_checked(state_client):
     resp = state_client.get(_url("watchlist"), headers={"Origin": "http://evil.example"})
     assert resp.status_code == 200
+
+
+# ---- unbounded bodies and deep values --------------------------------------------------
+
+
+def test_chunked_body_over_the_limit_is_413_without_reading_it_all(state_client):
+    chunk = b"x" * (64 * 1024)
+    total_chunks = 1000  # 64 MiB if it were all read
+    yielded = 0
+
+    async def body():
+        nonlocal yielded
+        for _ in range(total_chunks):
+            yielded += 1
+            yield chunk
+
+    async def send():
+        transport = httpx.ASGITransport(app=state_client.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.put(
+                _url("watchlist"), content=body(), headers={**JSON, "Cookie": "finaimine_session=alice"}
+            )
+
+    resp = asyncio.run(send())
+    assert resp.status_code == 413
+    assert resp.json() == {"detail": "Saved state is too large."}
+    assert yielded < 20  # 512 KiB is 8 chunks; the stream is dropped soon after
+
+
+def _nested(levels: int):
+    value: object = 1
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def test_value_nested_64_levels_is_accepted_and_65_is_422(state_client):
+    ok = _put(state_client, "layouts", _nested(64), 0)
+    assert ok.status_code == 200
+    assert state_client.get(_url("layouts")).json()["value"] == _nested(64)
+    deep = _put(state_client, "formulas", _nested(65), 0)
+    assert deep.status_code == 422
+    assert deep.json() == {"detail": "Saved state is nested too deeply."}
+    assert state_client.get(_url("formulas")).json()["version"] == 0
+
+
+def test_nesting_counts_objects_and_lists_alike(state_client):
+    value: object = 1
+    for i in range(65):
+        value = {"k": value} if i % 2 else [value]
+    assert _put(state_client, "layouts", value, 0).status_code == 422
+
+
+def test_absurd_nesting_is_422_not_500(state_client):
+    body = b'{"value":' + b"[" * 100_000 + b"]" * 100_000 + b',"version":0}'
+    resp = state_client.put(_url("watchlist"), content=body, headers=JSON)
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": "Saved state is nested too deeply."}
+
+
+def _insert_row(path, username, key, value_json, version):
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO user_state (username, key, value_json, version, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (username, key, value_json, version, "2026-12-11T00:00:00+00:00"),
+        )
+
+
+def test_get_survives_a_stored_row_nested_deeper_than_put_allows(state_client, state_path):
+    _insert_row(state_path, "alice", "layouts", "[" * 200 + "]" * 200, 3)
+    resp = state_client.get(_url("layouts"))
+    assert resp.status_code == 200
+    body = resp.json()
+    assert (body["key"], body["version"]) == ("layouts", 3)
+    assert list(body) == ["key", "value", "version"]
+    assert body["value"] == json.loads("[" * 200 + "]" * 200)
+    stale = _put(state_client, "layouts", [1], 0)
+    assert stale.status_code == 409
+    assert stale.json()["version"] == 3

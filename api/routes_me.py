@@ -4,19 +4,28 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
 from api.deps import current_user, get_settings, get_state_store
 from api.schemas import Me, StateOut, StatePutIn, StatePutOut
 from core.auth import User
-from core.state_store import KEY_RE, MAX_VALUE_BYTES, StateStore, VersionConflict, serialise
+from core.state_store import (
+    KEY_RE,
+    MAX_VALUE_BYTES,
+    MAX_VALUE_DEPTH,
+    StateStore,
+    VersionConflict,
+    nesting_depth,
+    serialise,
+)
 
 router = APIRouter()
 
 MAX_BODY_BYTES = 512 * 1024
 TOO_LARGE = "Saved state is too large."
 BAD_BODY = "Send {value, version} with an integer version."
+TOO_DEEP = "Saved state is nested too deeply."
 
 
 @router.get("/api/me", response_model=Me)
@@ -29,15 +38,17 @@ def _check_key(key: str) -> None:
         raise HTTPException(400, "Unknown state key.")
 
 
-@router.get("/api/me/state/{key:path}", response_model=StateOut)
+@router.get("/api/me/state/{key:path}", responses={200: {"model": StateOut}})
 def get_state(
     key: str,
     user: User = Depends(current_user),
     store: StateStore = Depends(get_state_store),
-) -> StateOut:
+) -> Response:
     _check_key(key)
-    value, version = store.get(user.username, key)
-    return StateOut(key=key, value=value, version=version)
+    value_json, version = store.get_json(user.username, key)
+    # The stored text goes out as it is: pydantic would re-serialise the value and give up on deep nesting.
+    body = f'{{"key":{json.dumps(key)},"value":{value_json},"version":{version}}}'
+    return Response(body, media_type="application/json")
 
 
 def _check_csrf(request: Request) -> None:
@@ -74,19 +85,28 @@ async def put_state(
     _check_key(key)
     if _declared_length(request) > MAX_BODY_BYTES:
         raise HTTPException(413, TOO_LARGE)
-    raw = await request.body()
-    if len(raw) > MAX_BODY_BYTES:  # no Content-Length, e.g. a chunked upload
-        raise HTTPException(413, TOO_LARGE)
+    chunks: list[bytes] = []
+    received = 0
+    async for chunk in request.stream():  # no Content-Length, e.g. a chunked upload: stop at the limit
+        received += len(chunk)
+        if received > MAX_BODY_BYTES:
+            raise HTTPException(413, TOO_LARGE)
+        chunks.append(chunk)
+    raw = b"".join(chunks)
 
     try:
         body = StatePutIn.model_validate(json.loads(raw), strict=True)
-    except (ValueError, RecursionError, ValidationError):
+    except RecursionError:  # the JSON parser's own nesting limit
+        raise HTTPException(422, TOO_DEEP) from None
+    except (ValueError, ValidationError):
         raise HTTPException(422, BAD_BODY) from None
     if body.version < 0:
         raise HTTPException(422, BAD_BODY)
+    if nesting_depth(body.value) > MAX_VALUE_DEPTH:
+        raise HTTPException(422, TOO_DEEP)
     try:
         serialised = serialise(body.value)
-    except (ValueError, RecursionError):  # NaN or infinity, or nesting too deep
+    except ValueError:  # NaN or infinity
         raise HTTPException(422, BAD_BODY) from None
     if len(serialised) > MAX_VALUE_BYTES:
         raise HTTPException(413, TOO_LARGE)
@@ -94,6 +114,5 @@ async def put_state(
     try:
         version = await run_in_threadpool(store.put, user.username, key, body.value, body.version)
     except VersionConflict as conflict:
-        stored = StateOut(key=key, value=conflict.value, version=conflict.version)
-        return JSONResponse(stored.model_dump(), status_code=409)
+        return JSONResponse({"key": key, "value": conflict.value, "version": conflict.version}, status_code=409)
     return StatePutOut(key=key, version=version)

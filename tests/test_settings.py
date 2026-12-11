@@ -34,8 +34,8 @@ def test_bad_auth_mode_rejected():
         load_settings({"FINAIMINE_AUTH_MODE": "open"})
 
 
-def test_health_is_public():
-    client = TestClient(create_app(load_settings(DEV)))
+def test_health_is_public(tmp_path):
+    client = TestClient(create_app(load_settings({**DEV, "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db")})))
     response = client.get("/api/health")
     assert response.status_code == 200
     assert response.json() == {"status": "healthy"}
