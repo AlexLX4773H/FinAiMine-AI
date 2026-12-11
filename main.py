@@ -11,6 +11,7 @@ import uvicorn
 
 from config.settings import Settings, load_settings
 from core.auth import SessionChecker
+from core.state_store import StateStore
 from core.warehouse import Warehouse
 from api.routes_me import router as me_router
 from api.routes_index import router as index_router
@@ -32,6 +33,7 @@ def create_app(
     *,
     session_checker: SessionChecker | None = None,
     warehouse: Warehouse | None = None,
+    state_store: StateStore | None = None,
 ) -> FastAPI:
     settings = settings or load_settings()
     owned_checker: SessionChecker | None = None
@@ -55,6 +57,10 @@ def create_app(
     app.state.settings = settings
     app.state.session_checker = session_checker
     app.state.warehouse = warehouse if warehouse is not None else Warehouse(settings.warehouse_path)
+    if state_store is None:
+        settings.state_db_path.parent.mkdir(parents=True, exist_ok=True)
+        state_store = StateStore(settings.state_db_path)
+    app.state.state_store = state_store
 
     app.add_middleware(
         CORSMiddleware,

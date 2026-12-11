@@ -54,3 +54,6 @@ coverage.xml
 # mypy / type checking
 .mypy_cache/
 .dmypy.json
+
+# Saved UI state (SQLite)
+state/

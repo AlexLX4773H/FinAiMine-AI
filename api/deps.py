@@ -8,6 +8,7 @@ from fastapi import HTTPException, Request
 
 from config.settings import Settings
 from core.auth import SESSION_COOKIE, User, WorkspaceUnavailable
+from core.state_store import StateStore
 from core.universe import Universe, load_universe
 from core.warehouse import Warehouse
 
@@ -20,6 +21,10 @@ def get_settings(request: Request) -> Settings:
 
 def get_warehouse(request: Request) -> Warehouse:
     return request.app.state.warehouse
+
+
+def get_state_store(request: Request) -> StateStore:
+    return request.app.state.state_store
 
 
 def get_universe(request: Request) -> Universe:
