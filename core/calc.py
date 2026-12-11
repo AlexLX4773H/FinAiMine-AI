@@ -42,12 +42,14 @@ def dated(df: pd.DataFrame, value_col: str) -> pd.Series:
     return series.sort_index()
 
 
-def iso_dates(frame: pd.DataFrame) -> pd.DataFrame:
-    """``frame`` with its ``date`` column as canonical ``YYYY-MM-DD`` strings (unparseable -> null)."""
-    if frame.empty or "date" not in frame.columns:
+def iso_dates(frame: pd.DataFrame, columns: tuple[str, ...] = ("date",)) -> pd.DataFrame:
+    """``frame`` with each of ``columns`` it has as canonical ``YYYY-MM-DD`` strings (unparseable -> null)."""
+    present = [c for c in columns if c in frame.columns]
+    if frame.empty or not present:
         return frame
-    parsed = pd.to_datetime(frame["date"], format="ISO8601", errors="coerce")  # per element, so mixed formats survive
-    return frame.assign(date=parsed.dt.strftime("%Y-%m-%d"))
+    # per element, so mixed formats (strings, dates, timestamps) survive
+    parsed = {c: pd.to_datetime(frame[c], format="ISO8601", errors="coerce") for c in present}
+    return frame.assign(**{c: p.dt.strftime("%Y-%m-%d") for c, p in parsed.items()})
 
 
 def _window_ends(s: pd.Series, days: int, months: int) -> tuple[float, float] | None:
@@ -110,11 +112,6 @@ def snippet(text: str | None, limit: int = 200) -> str:
         return plain
     cut = plain.rfind(" ", 0, limit + 1)
     return (plain[:cut] if cut > 0 else plain[:limit]) + "…"
-
-
-def symbol_of(ticker: str) -> str:
-    """The NSE symbol of a warehouse ticker (``RELIANCE.NS`` -> ``RELIANCE``)."""
-    return ticker.removesuffix(".NS")
 
 
 def round_or_none(x: object, dp: int) -> float | None:

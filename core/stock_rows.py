@@ -2,15 +2,20 @@
 
 Every per-stock series is put on the market's session calendar (the ^NSEI dates, or the union
 of all dates when ^NSEI is absent) ending at the latest session of the same snapshot (the max
-of those dates, the same as ``Warehouse.latest_session()``) before anything is calculated. A stock with no row, or a null close, on the latest session therefore has no close,
-change or return: it never borrows an older value. Numbers are rounded here, at the response
-boundary; ``core.calc`` stays unrounded. Missing is ``None``, never 0.
+of those dates) before anything is calculated. A stock with no row, or a null close, on the
+latest session therefore has no close, change or return: it never borrows an older value.
+Numbers are rounded here, at the response boundary; ``core.calc`` stays unrounded. Missing is
+``None``, never 0.
 
-Pure functions over ``Warehouse``, ``Universe`` and ``Settings``: Tasks 6-9 reuse them.
+The snapshot is built once per set of table versions and the stock views once per snapshot,
+universe and spike ratio (``Warehouse.derived`` / ``Warehouse.memo``). Both are shared between
+requests: nothing here or in a caller may mutate them.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -49,6 +54,8 @@ from core.warehouse import NIFTY_TICKER, Warehouse
 
 STOCK_SOURCE = "gold_stock_features,gold_sentiment_agg,gold_predictions,silver_fundamentals"
 HISTORY_SOURCE = "gold_stock_features"
+SNAPSHOT_TABLES = ("gold_stock_features", "gold_sentiment_agg", "gold_predictions", "silver_fundamentals")
+PREDICTION_DATES = ("as_of_date", "train_end_date")
 
 ROW_SENTIMENT_DAYS = 7  # days of sentiment on a stock row / detail
 SENTIMENT_COUNTS = ["bullish_count", "bearish_count", "neutral_count"]
@@ -93,7 +100,7 @@ def _session_dates(features: pd.DataFrame) -> pd.Series:
 
 
 def _latest_session(features: pd.DataFrame) -> str | None:
-    """What ``Warehouse.latest_session`` gives, from the already-normalised table."""
+    """The latest session (ISO): the last ^NSEI date, else the last date of any row."""
     dates = _session_dates(features)
     return None if dates.empty else str(dates.max())
 
@@ -119,24 +126,21 @@ def _nifty_close(features: pd.DataFrame, calendar: pd.Index) -> pd.Series:
     return _on_calendar(nifty_rows, "close", calendar)
 
 
-def nifty_series(wh: Warehouse) -> pd.Series:
-    """The Nifty 50 close on the market calendar, indexed by ``datetime.date`` (all NaN if there is no ^NSEI)."""
-    features = iso_dates(wh.table("gold_stock_features"))
-    return _nifty_close(features, _calendar(features, _latest_session(features)))
+# ---- tables, loaded once per table version -------------------------------------------
 
 
-# ---- tables, loaded once per request ---------------------------------------------------
-
-
-def _by_ticker(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
+def _by_ticker(frame: pd.DataFrame) -> Mapping[str, pd.DataFrame]:
     if frame.empty or "ticker" not in frame.columns:
-        return {}
-    return {ticker: group for ticker, group in frame.groupby("ticker")}
+        return MappingProxyType({})
+    return MappingProxyType({ticker: group for ticker, group in frame.groupby("ticker")})
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)  # compared by identity: it keys the stock-view memo
 class Snapshot:
-    """Every table read once, with dates normalised; ``as_of`` is the latest session of this same snapshot."""
+    """Every table read once, with dates normalised; ``as_of`` is the latest session of this same snapshot.
+
+    Shared between requests: never mutate it or anything it holds.
+    """
 
     as_of: str | None
     calendar: pd.Index
@@ -144,10 +148,10 @@ class Snapshot:
     has_nifty: bool
     nifty_ret_1d: float | None
     nifty_ret_1m: float | None
-    features: dict[str, pd.DataFrame]
-    sentiment: dict[str, pd.DataFrame]
-    predictions: dict[str, pd.DataFrame]
-    fundamentals: dict[str, pd.DataFrame]
+    features: Mapping[str, pd.DataFrame]
+    sentiment: Mapping[str, pd.DataFrame]
+    predictions: Mapping[str, pd.DataFrame]
+    fundamentals: Mapping[str, pd.DataFrame]
 
 
 def _up_to(frame: pd.DataFrame, latest: str | None) -> pd.DataFrame:
@@ -158,9 +162,15 @@ def _up_to(frame: pd.DataFrame, latest: str | None) -> pd.DataFrame:
 
 
 def load_snapshot(wh: Warehouse) -> Snapshot:
-    """Read every table once and normalise its dates; ``as_of`` comes from this same snapshot.
-    """
-    features = iso_dates(wh.table("gold_stock_features"))
+    """Every table read once with its dates normalised; built again only when a table's version moves."""
+    return wh.derived(SNAPSHOT_TABLES, "snapshot", _build_snapshot)
+
+
+def _build_snapshot(
+    features: pd.DataFrame, sentiment: pd.DataFrame, predictions: pd.DataFrame, fundamentals: pd.DataFrame
+) -> Snapshot:
+    """The snapshot of these tables; ``as_of`` comes from this same snapshot."""
+    features = iso_dates(features)
     latest = _latest_session(features)
     calendar = _calendar(features, latest)
     nifty = _nifty_close(features, calendar)
@@ -173,9 +183,9 @@ def load_snapshot(wh: Warehouse) -> Snapshot:
         nifty_ret_1d=window_return_pct(nifty, days=1),
         nifty_ret_1m=window_return_pct(nifty, months=1),
         features=by_ticker,
-        sentiment=_by_ticker(_up_to(iso_dates(wh.table("gold_sentiment_agg")), latest)),
-        predictions=_by_ticker(wh.table("gold_predictions")),
-        fundamentals=_by_ticker(wh.table("silver_fundamentals")),
+        sentiment=_by_ticker(_up_to(iso_dates(sentiment), latest)),
+        predictions=_by_ticker(iso_dates(predictions, PREDICTION_DATES)),
+        fundamentals=_by_ticker(fundamentals),
     )
 
 
@@ -383,25 +393,26 @@ def _above_sma_200(close: float | None, sma_200: float | None) -> bool | None:
     return None if close is None or sma_200 is None else close > sma_200
 
 
-def stock_views(t: Snapshot, uni: Universe, s: Settings) -> list[StockView]:
+def stock_views(t: Snapshot, uni: Universe, s: Settings) -> tuple[StockView, ...]:
     """One view per enabled stock, sorted by symbol."""
-    return [_view(t, stock, s) for stock in sorted(uni.stocks, key=lambda x: x.symbol)]
+    return tuple(_view(t, stock, s) for stock in sorted(uni.stocks, key=lambda x: x.symbol))
 
 
-def rows_for(t: Snapshot, uni: Universe, s: Settings) -> tuple[list[StockRow], list[float | None]]:
-    """``build_rows`` over an already-loaded snapshot."""
-    return [v.row for v in stock_views(t, uni, s)], [round_price(v) for v in spark_30(t.nifty)]
+def views_for(wh: Warehouse, t: Snapshot, uni: Universe, s: Settings) -> tuple[StockView, ...]:
+    """``stock_views``, memoised per (snapshot, universe, spike ratio). Shared: never mutate a view or its row."""
+    token = (t, tuple(uni.stocks), s.delivery_spike_ratio)
+    return wh.memo("stock_views", token, lambda: stock_views(t, uni, s))
 
 
-def build_rows(wh: Warehouse, uni: Universe, s: Settings) -> tuple[list[StockRow], list[float | None]]:
-    """One row per enabled stock, sorted by symbol, plus the Nifty's last 30 sessions."""
-    return rows_for(load_snapshot(wh), uni, s)
+def rows_for(wh: Warehouse, t: Snapshot, uni: Universe, s: Settings) -> tuple[list[StockRow], list[float | None]]:
+    """One row per enabled stock, sorted by symbol, plus the Nifty's last 30 sessions, from ``t``."""
+    return [v.row for v in views_for(wh, t, uni, s)], [round_price(v) for v in spark_30(t.nifty)]
 
 
 def build_stocks_response(wh: Warehouse, uni: Universe, s: Settings) -> StocksResponse:
     """The ``GET /api/stocks`` body; ``as_of`` comes from the same snapshot as the rows."""
     t = load_snapshot(wh)
-    rows, nifty_spark_30 = rows_for(t, uni, s)
+    rows, nifty_spark_30 = rows_for(wh, t, uni, s)
     return StocksResponse(as_of=t.as_of, source=STOCK_SOURCE, nifty_spark_30=nifty_spark_30, stocks=rows)
 
 
@@ -491,19 +502,19 @@ def build_detail(wh: Warehouse, uni: Universe, s: Settings, symbol: str) -> Stoc
 # ---- history ---------------------------------------------------------------------------
 
 
-def _own_rows(features: pd.DataFrame, ticker: str, start: date | None, end: date | None) -> pd.DataFrame:
+def _own_rows(t: Snapshot, ticker: str, start: date | None, end: date | None) -> pd.DataFrame:
     """The ticker's own dated rows, one per date (the last wins), oldest first, within ``start..end`` inclusive.
 
     No row, no bar: sessions the ticker has no row on are never filled in. Nothing after the
     snapshot's latest session (``as_of``) is returned either, so history never outruns the rows.
     """
-    if features.empty or "ticker" not in features.columns or "date" not in features.columns:
-        return features.iloc[0:0]
-    rows = features[features["ticker"] == ticker].dropna(subset=["date"])
+    frame = t.features.get(ticker)
+    if frame is None or "date" not in frame.columns:
+        return pd.DataFrame()
+    rows = frame.dropna(subset=["date"])
     rows = rows.drop_duplicates("date", keep="last").sort_values("date")
-    latest = _latest_session(features)
-    if latest is not None:
-        rows = rows[rows["date"] <= latest]
+    if t.as_of is not None:
+        rows = rows[rows["date"] <= t.as_of]
     if start is not None:
         rows = rows[rows["date"] >= start.isoformat()]
     if end is not None:
@@ -537,10 +548,10 @@ def build_stock_history(
     stock = next((x for x in uni.stocks if x.symbol == wanted), None)
     if stock is None:
         return None
-    features = iso_dates(wh.table("gold_stock_features"))
-    rows = _own_rows(features, stock.ticker, start, end)
+    t = load_snapshot(wh)
+    rows = _own_rows(t, stock.ticker, start, end)
     return StockHistory(
-        as_of=_latest_session(features),
+        as_of=t.as_of,
         source=HISTORY_SOURCE,
         symbol=stock.symbol,
         bars=[_history_bar(row, s) for _, row in rows.iterrows()],
@@ -549,10 +560,10 @@ def build_stock_history(
 
 def build_nifty_history(wh: Warehouse, start: date | None, end: date | None) -> IndexHistory:
     """The Nifty 50's own daily closes (``start..end`` inclusive); a null close stays null."""
-    features = iso_dates(wh.table("gold_stock_features"))
-    rows = _own_rows(features, NIFTY_TICKER, start, end)
+    t = load_snapshot(wh)
+    rows = _own_rows(t, NIFTY_TICKER, start, end)
     return IndexHistory(
-        as_of=_latest_session(features),
+        as_of=t.as_of,
         source=HISTORY_SOURCE,
         bars=[CloseBar(date=str(row["date"]), close=round_price(_field(row, "close"))) for _, row in rows.iterrows()],
     )

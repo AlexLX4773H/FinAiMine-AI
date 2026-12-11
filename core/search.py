@@ -36,7 +36,7 @@ def search(wh: Warehouse, uni: Universe, s: Settings, q: str | None) -> SearchRe
         results.append(
             SearchResult(kind="index", id="nifty50", name="NIFTY 50", last=close, ret_1d_pct=round_value(t.nifty_ret_1d))
         )
-    rows, _ = rows_for(t, uni, s)
+    rows, _ = rows_for(wh, t, uni, s)
     stocks = [r for r in rows if r.symbol.lower().startswith(q) or _word_prefix(r.name, q)]
     results += [
         SearchResult(kind="stock", id=r.symbol, name=r.name, last=r.close, ret_1d_pct=r.ret_1d_pct)

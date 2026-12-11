@@ -13,9 +13,9 @@ from core.calc import (
     round_or_none,
     snippet,
     spark,
-    symbol_of,
     window_return_pct,
 )
+from core.universe import symbol_of
 from core.warehouse import Warehouse
 
 

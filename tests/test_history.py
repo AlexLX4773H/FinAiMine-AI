@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from config.settings import load_settings
 from core.calc import iso_dates
-from core.stock_rows import _own_rows, build_nifty_history, build_rows, build_stock_history
+from core.stock_rows import _own_rows, build_nifty_history, build_stock_history, build_stocks_response, load_snapshot
 from core.universe import Universe, UniverseStock, load_universe
 from core.warehouse import Warehouse
 from main import create_app
@@ -146,7 +146,7 @@ def test_history_has_no_bar_after_the_last_session(tmp_path):
     assert body.as_of == "2026-12-09"
     assert [b.date for b in body.bars] == ["2026-12-08", "2026-12-09"]  # nothing dated after as_of
     assert [b.date for b in build_stock_history(wh, uni, settings, "RELIANCE", date(2026, 12, 10), None).bars] == []
-    row = build_rows(wh, uni, settings)[0][0]
+    row = build_stocks_response(wh, uni, settings).stocks[0]
     assert row.date == body.bars[-1].date == "2026-12-09" and row.close == body.bars[-1].close == 51.0
 
 
@@ -159,7 +159,7 @@ def test_history_without_a_date_column_is_empty_not_an_error(tmp_path, settings)
     body = build_stock_history(wh, uni, settings, "RELIANCE", None, None)
     assert body.bars == [] and body.as_of is None
     assert build_nifty_history(wh, None, None).bars == []
-    assert _own_rows(wh.table("gold_stock_features"), "RELIANCE.NS", None, None).empty
+    assert _own_rows(load_snapshot(wh), "RELIANCE.NS", None, None).empty
 
 
 @pytest.mark.parametrize(("symbol", "expected"), [("RELIANCE", True), ("TCS", False)])

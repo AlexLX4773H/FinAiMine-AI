@@ -7,8 +7,10 @@ older value. Numbers are rounded here, at the response boundary: NAVs to 4 dp, p
 Missing is ``None``, never 0.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
+from types import MappingProxyType
 
 import pandas as pd
 
@@ -42,15 +44,19 @@ def _empty_series() -> pd.Series:
     return pd.Series(dtype=float, index=pd.Index([], dtype=object))
 
 
-def _fund_frames(wh: Warehouse) -> dict[str, pd.DataFrame]:
-    """The NAV rows of every scheme, by code: ISO dates, one row per date (the last wins), oldest first."""
-    frame = wh.table(FUNDS_SOURCE)
+def _fund_frames(wh: Warehouse) -> Mapping[str, pd.DataFrame]:
+    """The NAV rows of every scheme, by code; built again only when ``silver_mutual_funds`` moves. Shared: never mutate."""
+    return wh.derived((FUNDS_SOURCE,), "fund_frames", _build_fund_frames)
+
+
+def _build_fund_frames(frame: pd.DataFrame) -> Mapping[str, pd.DataFrame]:
+    """ISO dates, one row per date (the last wins), oldest first, by scheme code."""
     if frame.empty or any(c not in frame.columns for c in _FUND_COLUMNS):
-        return {}
+        return MappingProxyType({})
     frame = iso_dates(frame).dropna(subset=["scheme_code", "date"])
     frame = frame.assign(scheme_code=frame["scheme_code"].astype(str))
     frame = frame.drop_duplicates(["scheme_code", "date"], keep="last").sort_values("date", kind="stable")
-    return {code: group for code, group in frame.groupby("scheme_code")}
+    return MappingProxyType({code: group for code, group in frame.groupby("scheme_code")})
 
 
 def _series(frame: pd.DataFrame | None) -> pd.Series:
@@ -72,7 +78,7 @@ class _Scheme:
     series: pd.Series  # NAV by date
 
 
-def _scheme(frames: dict[str, pd.DataFrame], code: str) -> _Scheme:
+def _scheme(frames: Mapping[str, pd.DataFrame], code: str) -> _Scheme:
     frame = frames.get(code)
     return _Scheme(code=code, name=_name(code, frame), series=_series(frame))
 
@@ -128,11 +134,6 @@ def _row(scheme: _Scheme) -> FundRow:
         cagr_3y_pct=round_value(cagr_pct(series, 3)),
         spark_30=[_round_nav(v) for v in spark_30(series)],
     )
-
-
-def build_fund_row(wh: Warehouse, code: str) -> FundRow:
-    """The scheme's list row. A code with no NAV rows gets its code as the name and null figures."""
-    return _row(_scheme(_fund_frames(wh), code))
 
 
 def build_funds_response(wh: Warehouse, uni: Universe) -> FundsResponse:

@@ -1,13 +1,19 @@
 import dataclasses
 import json
 
+import pandas as pd
+import pyarrow as pa
 import pytest
+from deltalake import write_deltalake
 from fastapi.testclient import TestClient
 
 from config.settings import load_settings
-from core.stock_rows import build_detail, build_rows, nifty_series
+from core import stock_rows
+from core.market import build_market_overview
+from core.search import search
+from core.stock_rows import build_detail, build_stock_history, build_stocks_response, load_snapshot
 from core.universe import load_universe
-from core.warehouse import Warehouse
+from core.warehouse import TABLES, Warehouse
 from main import create_app
 from tests.factories import (
     FUNDAMENTALS_SCHEMA,
@@ -209,18 +215,18 @@ def test_nifty_is_never_a_stock(client):
 def test_delivery_spike_ratio_comes_from_settings(settings, wh_root, config_root):
     wh = Warehouse(wh_root)
     uni = load_universe(config_root, wh)
-    rows, _ = build_rows(wh, uni, settings)
+    rows = build_stocks_response(wh, uni, settings).stocks
     assert {r.symbol: r.delivery_spike for r in rows}["TCS"] is False
 
     lowered = dataclasses.replace(settings, delivery_spike_ratio=1.1)
-    rows, _ = build_rows(wh, uni, lowered)
+    rows = build_stocks_response(wh, uni, lowered).stocks
     assert {r.symbol: r.delivery_spike for r in rows}["TCS"] is True
 
 
 def test_missing_ratio_is_false_never_none(settings, wh_root, config_root):
     wh = Warehouse(wh_root)
     uni = load_universe(config_root, wh)
-    rows, _ = build_rows(wh, uni, settings)
+    rows = build_stocks_response(wh, uni, settings).stocks
     infy = next(r for r in rows if r.symbol == "INFY")
     assert infy.delivery_spike is False
     assert infy.delivery_avg_20_pct is None
@@ -236,7 +242,7 @@ def test_build_detail_returns_none_for_unknown(settings, wh_root, config_root):
 
 
 def test_nifty_series_is_indexed_by_session_dates(wh_root):
-    series = nifty_series(Warehouse(wh_root))
+    series = load_snapshot(Warehouse(wh_root)).nifty
     assert series.index[-1].isoformat() == "2026-12-09"
     assert series.iloc[-1] == 20100.0
     assert series.iloc[-2] == 20000.0
@@ -254,7 +260,8 @@ def test_calendar_is_the_union_of_dates_when_nifty_is_absent(settings, wh_root, 
     wh = Warehouse(wh_root)
     uni = load_universe(config_root, wh)
 
-    stocks, nifty_spark = build_rows(wh, uni, settings)
+    response = build_stocks_response(wh, uni, settings)
+    stocks, nifty_spark = response.stocks, response.nifty_spark_30
     by_symbol = {r.symbol: r for r in stocks}
 
     assert nifty_spark == [None] * 30
@@ -318,7 +325,7 @@ def test_model_is_null_in_row_and_detail_when_a_required_field_is_missing(tmp_pa
         two_sessions("RELIANCE.NS"),
         gold_predictions=([prediction(**{missing: None})], PREDICTIONS_SCHEMA),
     )
-    rows, _ = build_rows(wh, uni, settings)
+    rows = build_stocks_response(wh, uni, settings).stocks
     detail = build_detail(wh, uni, settings, "RELIANCE")
     assert rows[0].model is None
     assert detail is not None and detail.model is None
@@ -331,7 +338,7 @@ def test_model_is_the_same_in_row_and_detail(tmp_path):
         two_sessions("RELIANCE.NS"),
         gold_predictions=([prediction()], PREDICTIONS_SCHEMA),
     )
-    rows, _ = build_rows(wh, uni, settings)
+    rows = build_stocks_response(wh, uni, settings).stocks
     detail = build_detail(wh, uni, settings, "RELIANCE")
     assert rows[0].model is not None and detail is not None and detail.model is not None
     assert rows[0].model.model_dump() == {
@@ -346,7 +353,8 @@ def test_non_canonical_date_strings_are_normalised_once(tmp_path):
         {**r, "date": r["date"] + " 00:00:00"} for r in two_sessions("RELIANCE.NS")
     ]
     settings, wh, uni = custom_world(tmp_path, ["RELIANCE.NS"], features)
-    stocks, nifty_spark = build_rows(wh, uni, settings)
+    response = build_stocks_response(wh, uni, settings)
+    stocks, nifty_spark = response.stocks, response.nifty_spark_30
     row = stocks[0]
     assert row.date == "2026-12-09"
     assert row.close == 51.0
@@ -383,7 +391,7 @@ def test_sentiment_skips_days_with_a_null_count(tmp_path):
     settings, wh, uni = custom_world(
         tmp_path, ["RELIANCE.NS"], two_sessions("RELIANCE.NS"), gold_sentiment_agg=(days, SENTIMENT_AGG_SCHEMA)
     )
-    row = build_rows(wh, uni, settings)[0][0]
+    row = build_stocks_response(wh, uni, settings).stocks[0]
     assert row.sentiment_7d.model_dump() == {"bullish": 4, "bearish": 1, "neutral": 0, "avg": 0.3}
     detail = build_detail(wh, uni, settings, "RELIANCE")
     assert detail is not None
@@ -398,7 +406,7 @@ def test_fundamentals_use_the_latest_period_whatever_the_row_order(tmp_path):
     settings, wh, uni = custom_world(
         tmp_path, ["RELIANCE.NS"], two_sessions("RELIANCE.NS"), silver_fundamentals=(rows, FUNDAMENTALS_SCHEMA)
     )
-    assert build_rows(wh, uni, settings)[0][0].pe == 30.0
+    assert build_stocks_response(wh, uni, settings).stocks[0].pe == 30.0
     detail = build_detail(wh, uni, settings, "RELIANCE")
     assert detail is not None and detail.fundamentals is not None
     assert (detail.fundamentals.period, detail.fundamentals.pe) == ("FY2027", 30.0)
@@ -413,3 +421,57 @@ def test_symbols_with_ampersand_and_hyphen(tmp_path):
     assert client.get("/api/stocks/M%26M").json()["ticker"] == "M&M.NS"
     assert client.get("/api/stocks/bajaj-auto").json()["ticker"] == "BAJAJ-AUTO.NS"
     assert client.get("/api/stocks/M%26X").json() == {"detail": "FinAiMine doesn't track M&X."}
+
+
+def test_prediction_dates_that_are_timestamps_come_out_as_iso_dates(tmp_path):
+    schema = PREDICTIONS_SCHEMA
+    for name in ("as_of_date", "train_end_date"):
+        schema = schema.set(schema.get_field_index(name), pa.field(name, pa.timestamp("us")))
+    row = prediction(as_of_date=pd.Timestamp("2026-12-09"), train_end_date=pd.Timestamp("2026-06-30 00:00"))
+    settings, wh, uni = custom_world(
+        tmp_path, ["RELIANCE.NS"], two_sessions("RELIANCE.NS"), gold_predictions=([row], schema)
+    )
+    detail = build_detail(wh, uni, settings, "RELIANCE")
+    assert detail is not None and detail.model is not None
+    assert detail.model.as_of_date == "2026-12-09"
+    assert detail.model.train_end_date == "2026-06-30"
+    assert build_market_overview(wh, uni, settings).model.as_of_date == "2026-12-09"
+
+
+def _count_calls(monkeypatch, module, name: str) -> list[int]:
+    calls: list[int] = []
+    real = getattr(module, name)
+
+    def counted(*args):
+        calls.append(1)
+        return real(*args)
+
+    monkeypatch.setattr(module, name, counted)
+    return calls
+
+
+def test_snapshot_and_views_are_built_once_per_table_version(monkeypatch, settings, wh_root, config_root):
+    wh = Warehouse(wh_root, recheck_s=0.0)
+    uni = load_universe(config_root, wh)
+    snapshots = _count_calls(monkeypatch, stock_rows, "_build_snapshot")
+    views = _count_calls(monkeypatch, stock_rows, "stock_views")
+
+    first = build_stocks_response(wh, uni, settings)
+    build_market_overview(wh, uni, settings)
+    search(wh, uni, settings, "r")
+    build_detail(wh, uni, settings, "RELIANCE")
+    build_stock_history(wh, uni, settings, "RELIANCE", None, None)
+    assert build_stocks_response(wh, uni, settings) == first
+    assert (len(snapshots), len(views)) == (1, 1)  # every stock-backed call after the first is a cache hit
+
+    build_stocks_response(wh, uni, dataclasses.replace(settings, delivery_spike_ratio=1.1))
+    assert (len(snapshots), len(views)) == (1, 2)  # a different spike ratio: new views, same snapshot
+
+    extra = pd.DataFrame([{"ticker": "^NSEI", "date": "2026-12-10", "close": 20200.0}], columns=STOCK_FEATURES_SCHEMA.names)
+    write_deltalake(
+        str(wh_root / TABLES["gold_stock_features"]),
+        pa.Table.from_pandas(extra, schema=STOCK_FEATURES_SCHEMA, preserve_index=False),
+        mode="append",
+    )
+    assert build_stocks_response(wh, uni, settings).as_of == "2026-12-10"
+    assert (len(snapshots), len(views)) == (2, 3)  # the table moved: both rebuilt

@@ -35,7 +35,7 @@ from core.stock_rows import (
     model_for,
     nifty_quote,
     sentiment_day_rows,
-    stock_views,
+    views_for,
 )
 from core.universe import Universe
 from core.warehouse import Warehouse
@@ -91,7 +91,7 @@ def _breadth(rows: list[StockRow]) -> Breadth:
     )
 
 
-def _delivery_spikes(views: list[StockView]) -> list[StockRow]:
+def _delivery_spikes(views: tuple[StockView, ...]) -> list[StockRow]:
     """Spiking rows, highest warehouse ratio first (not a rounded figure), ties by symbol.
 
     A row is only flagged when it has a ratio, so every spiking view carries one.
@@ -181,7 +181,7 @@ def _model_block(t: Snapshot, uni: Universe) -> OverviewModel:
 
 def build_market_overview(wh: Warehouse, uni: Universe, s: Settings) -> MarketOverview:
     t = load_snapshot(wh)
-    views = stock_views(t, uni, s)
+    views = views_for(wh, t, uni, s)
     rows = [v.row for v in views]
     days = sentiment_day_rows(t, [st.ticker for st in uni.stocks])
     ranked = _ranked_by_news(_news_counts(days, t, uni))

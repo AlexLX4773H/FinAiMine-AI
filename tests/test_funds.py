@@ -5,8 +5,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from config.settings import load_settings
-from core.funds import FUNDS_SOURCE, build_fund_row, fund_series
-from core.universe import load_universe
+from api.schemas import FundRow
+from core import funds
+from core.funds import FUNDS_SOURCE, build_fund_detail, build_fund_nav, build_funds_response, fund_series
+from core.universe import Universe, load_universe
 from core.warehouse import Warehouse
 from main import create_app
 from tests.factories import MUTUAL_FUNDS_SCHEMA, _write
@@ -33,6 +35,11 @@ def fund_world(tmp_path, fund_rows: list[dict], codes: list[str]):
         }
     )
     return TestClient(create_app(settings)), Warehouse(wh_root)
+
+
+def fund_row(wh: Warehouse, code: str) -> FundRow:
+    """The scheme's ``/api/funds`` row, with only ``code`` enabled."""
+    return build_funds_response(wh, Universe(stocks=[], fund_codes=[code])).funds[0]
 
 
 def nav_row(day: str, nav: float | None, code: str = "1", name: str = "Fund One") -> dict:
@@ -185,7 +192,7 @@ def test_no_fund_rows_at_all(tmp_path):
 def test_ret_1d_compares_with_previous_non_null_nav(tmp_path):
     rows = [nav_row("2026-12-04", 100.0), nav_row("2026-12-05", None), nav_row("2026-12-08", 110.0)]
     _, wh = fund_world(tmp_path, rows, ["1"])
-    row = build_fund_row(wh, "1")
+    row = fund_row(wh, "1")
     assert row.ret_1d_pct == 10.0
     assert row.nav == 110.0 and row.nav_date == "2026-12-08"
     assert row.spark_30[-3:] == [100.0, None, 110.0]
@@ -195,7 +202,7 @@ def test_ret_1d_compares_with_previous_non_null_nav(tmp_path):
 def test_null_latest_nav_gives_null_figures_not_an_older_value(tmp_path):
     rows = [nav_row("2026-12-04", 100.0), nav_row("2026-12-08", None)]
     client, wh = fund_world(tmp_path, rows, ["1"])
-    row = build_fund_row(wh, "1")
+    row = fund_row(wh, "1")
     assert row.nav is None and row.nav_date is None
     assert row.ret_1d_pct is None and row.ret_1m_pct is None
     detail = client.get("/api/funds/1").json()
@@ -259,10 +266,10 @@ def test_fund_series_is_indexed_by_date(wh_root):
     assert fund_series(Warehouse(wh_root), "nope").empty
 
 
-def test_build_fund_row_for_a_code_with_no_rows(wh_root, config_root):
+def test_fund_row_for_a_code_with_no_rows(wh_root, config_root):
     wh = Warehouse(wh_root)
     assert load_universe(config_root, wh).fund_codes == ["119551", "120716"]
-    row = build_fund_row(wh, "424242")
+    row = fund_row(wh, "424242")
     assert row.name == "424242" and row.nav is None and row.spark_30 == [None] * 30
 
 
@@ -273,13 +280,13 @@ def test_name_falls_back_to_an_older_name_when_the_latest_is_null_or_blank(tmp_p
         nav_row("2026-12-08", 10.0, name="   "),
     ]
     _, wh = fund_world(tmp_path, rows, ["1"])
-    assert build_fund_row(wh, "1").name == "Real Name"
+    assert fund_row(wh, "1").name == "Real Name"
 
 
 def test_name_is_the_code_when_no_row_has_a_name(tmp_path):
     rows = [nav_row("2026-12-04", 10.0, name=None), nav_row("2026-12-08", 10.0, name="")]
     _, wh = fund_world(tmp_path, rows, ["1"])
-    assert build_fund_row(wh, "1").name == "1"
+    assert fund_row(wh, "1").name == "1"
 
 
 def test_list_sorts_names_case_insensitively(tmp_path):
@@ -292,3 +299,22 @@ def test_list_sorts_names_case_insensitively(tmp_path):
     client, _ = fund_world(tmp_path, rows, ["1", "2", "3", "4"])
     codes = [f["code"] for f in client.get("/api/funds").json()["funds"]]
     assert codes == ["3", "4", "1", "2"]  # case-insensitive by name, then by code
+
+
+def test_fund_frames_are_built_once_per_table_version(monkeypatch, tmp_path):
+    _, _ = fund_world(tmp_path, [nav_row("2026-12-04", 100.0), nav_row("2026-12-08", 110.0)], ["1"])
+    wh = Warehouse(tmp_path / "wh", recheck_s=0.0)
+    uni = Universe(stocks=[], fund_codes=["1"])
+    calls: list[int] = []
+    real = funds._build_fund_frames
+    monkeypatch.setattr(funds, "_build_fund_frames", lambda frame: calls.append(1) or real(frame))
+
+    first = build_funds_response(wh, uni)
+    build_fund_detail(wh, uni, "1")
+    build_fund_nav(wh, uni, "1", None, None)
+    assert build_funds_response(wh, uni) == first
+    assert len(calls) == 1
+
+    _write(tmp_path / "wh", "silver_mutual_funds", [nav_row("2026-12-09", 121.0)], MUTUAL_FUNDS_SCHEMA)  # a new version
+    assert build_funds_response(wh, uni).funds[0].nav == 121.0
+    assert len(calls) == 2
