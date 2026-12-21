@@ -1,0 +1,587 @@
+"""Turn runner: queue wait, model execution, stream mapping, timeouts, stop, and persistence."""
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
+import logging
+import time
+from typing import Any, Literal
+from uuid import uuid4
+
+import httpx
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages.tool import tool_call
+from langchain_core.tools import BaseTool
+import ollama
+
+from agent.gate import RunGate, Ticket
+from agent.graph import MAX_TOOL_ROUNDS, build_graph
+from agent.llm import ModelStatus
+from agent.tools import ToolContext, make_tools, result_provenance, step_label
+from config.settings import Settings
+from core.chat_store import ChatStore, MessageRecord
+from core.chat_wire import message_wire
+from core.stock_rows import normalise_symbol
+from prompts import system_prompt
+
+logger = logging.getLogger(__name__)
+
+HISTORY_LIMIT = 10
+HISTORY_TEXT_CHARS = 2000
+TITLE_LIMIT = 60
+
+MODEL_UNAVAILABLE_MESSAGE = (
+    "The assistant's model isn't reachable right now. Try again once Ollama is running."
+)
+TIMEOUT_MESSAGE = "The answer took too long and was stopped."
+INTERNAL_MESSAGE = "Something went wrong. Try again."
+
+_OPEN_THINK = "<think>"
+_CLOSE_THINK = "</think>"
+
+
+@dataclass(frozen=True)
+class ChatEvent:
+    """Typed stream event emitted by ``TurnRunner.run``."""
+
+    name: Literal["accepted", "status", "step", "reasoning", "token", "title", "done", "error"]
+    data: dict
+
+
+@dataclass(frozen=True)
+class TurnRequest:
+    """Inputs for one user question inside a chat session."""
+
+    username: str
+    session_id: str
+    text: str
+    context: dict | None
+
+
+ToolObserver = Callable[[str, dict, str], None]
+
+
+@dataclass
+class _TurnState:
+    tokens: list[str] = field(default_factory=list)
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    sources: list[dict[str, Any]] = field(default_factory=list)
+    seen_sources: set[tuple[str, str | None]] = field(default_factory=set)
+    pending_calls: dict[str, tuple[str, dict[str, Any], int]] = field(default_factory=dict)
+    rounds_after_human: int = 0
+    writing_emitted: bool = False
+    think_filter: "_ThinkFilter" = field(default_factory=lambda: _ThinkFilter())
+
+
+class _ThinkFilter:
+    """Stateful filter stripping ``<think>...</think>`` spans, including tags split across chunks."""
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+
+    def feed(self, chunk: str) -> str:
+        """Consume ``chunk`` and return text known to sit outside ``<think>...</think>``."""
+        self._buf += chunk
+        out: list[str] = []
+        while self._buf:
+            if not self._in_think:
+                idx = self._buf.find(_OPEN_THINK)
+                if idx != -1:
+                    if idx > 0:
+                        out.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len(_OPEN_THINK) :]
+                    self._in_think = True
+                    continue
+                tail_idx = self._buf.rfind("<")
+                if tail_idx != -1 and _OPEN_THINK.startswith(self._buf[tail_idx:]):
+                    if tail_idx > 0:
+                        out.append(self._buf[:tail_idx])
+                    self._buf = self._buf[tail_idx:]
+                    break
+                out.append(self._buf)
+                self._buf = ""
+                break
+
+            idx = self._buf.find(_CLOSE_THINK)
+            if idx != -1:
+                self._buf = self._buf[idx + len(_CLOSE_THINK) :]
+                self._in_think = False
+                continue
+            tail_idx = self._buf.rfind("<")
+            if tail_idx != -1 and _CLOSE_THINK.startswith(self._buf[tail_idx:]):
+                self._buf = self._buf[tail_idx:]
+                break
+            self._buf = ""
+            break
+        return "".join(out)
+
+    def flush(self) -> str:
+        """Flush buffered text at a round/stream boundary, discarding any unclosed ``<think>``."""
+        if self._in_think:
+            self._buf = ""
+            self._in_think = False
+            return ""
+        text = self._buf
+        self._buf = ""
+        return text
+
+
+def make_title(text: str) -> str:
+    """Collapse whitespace and cut at a word boundary to 60 characters plus ``…``."""
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= TITLE_LIMIT:
+        return collapsed
+    cut = collapsed.rfind(" ", 0, TITLE_LIMIT + 1)
+    return (collapsed[:cut] if cut > 0 else collapsed[:TITLE_LIMIT]) + "…"
+
+
+def _step_dict(
+    *,
+    step_id: str,
+    tool: str,
+    label: str,
+    state: Literal["running", "done", "failed"],
+    source: str | None = None,
+    as_of: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": step_id,
+        "tool": tool,
+        "label": label,
+        "state": state,
+        "source": source,
+        "as_of": as_of,
+    }
+
+
+def _record_sources(
+    sources: list[dict[str, Any]],
+    seen: set[tuple[str, str | None]],
+    source: str | None,
+    as_of: str | None,
+) -> None:
+    if not source:
+        return
+    for part in source.split(","):
+        table = part.strip()
+        if not table:
+            continue
+        key = (table, as_of)
+        if key not in seen:
+            seen.add(key)
+            sources.append({"table": table, "as_of": as_of})
+
+
+def _stock_context_symbol(context: dict | None) -> str | None:
+    if not isinstance(context, dict) or context.get("kind") != "stock":
+        return None
+    raw = context.get("symbol")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return normalise_symbol(raw)
+
+
+def _build_history(
+    store: ChatStore, username: str, session_id: str, exclude_message_id: str
+) -> list[BaseMessage]:
+    prior = [m for m in store.messages(username, session_id) if m.id != exclude_message_id][-HISTORY_LIMIT:]
+    messages: list[BaseMessage] = []
+    for msg in prior:
+        body = msg.text[:HISTORY_TEXT_CHARS]
+        if msg.role == "user":
+            messages.append(HumanMessage(content=body))
+            continue
+        labels = [step["label"] for step in msg.steps if isinstance(step, dict) and step.get("label")]
+        if labels:
+            steps_line = f"Steps: {'; '.join(labels)}"
+            content = f"{body}\n{steps_line}" if body else steps_line
+        else:
+            content = body
+        messages.append(AIMessage(content=content))
+    return messages
+
+
+def _finalize_unfinished_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{**s, "state": "failed"} if s.get("state") == "running" else dict(s) for s in steps]
+
+
+def _error_for(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, (httpx.ConnectError, ollama.ResponseError, ConnectionError)):
+        return "model_unavailable", MODEL_UNAVAILABLE_MESSAGE
+    if isinstance(exc, TimeoutError):
+        return "timeout", TIMEOUT_MESSAGE
+    return "internal", INTERNAL_MESSAGE
+
+
+class TurnRunner:
+    """Orchestrates one queued, time-bounded, cancellable assistant turn."""
+
+    def __init__(
+        self,
+        *,
+        store: ChatStore,
+        gate: RunGate,
+        settings: Settings,
+        model_factory: Callable[[], BaseChatModel],
+        tool_context: Callable[[str], ToolContext],
+        status_probe: Callable[[], Awaitable[ModelStatus]],
+        clock: Callable[[], float] = time.monotonic,
+        tool_observer: ToolObserver | None = None,
+    ) -> None:
+        self._store = store
+        self._gate = gate
+        self._settings = settings
+        self._model_factory = model_factory
+        self._tool_context = tool_context
+        self._status_probe = status_probe
+        self._clock = clock
+        self._tool_observer = tool_observer
+
+    async def run(self, req: TurnRequest, ticket: Ticket) -> AsyncIterator[ChatEvent]:
+        """Execute one turn, yielding wire-ready ``ChatEvent``s and releasing claim/ticket on exit."""
+        assistant_id = uuid4().hex
+        accepted_at = self._clock()
+        accepted_emitted = False
+        state = _TurnState()
+
+        try:
+            user_msg = self._store.add_message(
+                req.username,
+                req.session_id,
+                role="user",
+                text=req.text,
+                status="complete",
+                context=req.context,
+            )
+            accepted_at = self._clock()
+            accepted_emitted = True
+            yield ChatEvent(
+                "accepted",
+                {"user_message": message_wire(user_msg), "assistant_message_id": assistant_id},
+            )
+
+            async for ahead in ticket.wait():
+                yield ChatEvent("status", {"phase": "queued", "ahead": ahead})
+
+            async for event in self._execute_admitted(req, user_msg.id, state):
+                yield event
+
+            title = make_title(req.text)
+            if title and self._store.set_title_if_default(req.username, req.session_id, title):
+                yield ChatEvent("title", {"title": title})
+
+            assistant_msg = self._save_assistant(
+                req,
+                assistant_id=assistant_id,
+                text="".join(state.tokens),
+                status="complete",
+                steps=state.steps,
+                sources=state.sources,
+                accepted_at=accepted_at,
+            )
+            yield ChatEvent("done", {"message": message_wire(assistant_msg)})
+
+        except (asyncio.CancelledError, GeneratorExit):
+            if accepted_emitted:
+                try:
+                    self._save_assistant(
+                        req,
+                        assistant_id=assistant_id,
+                        text="".join(state.tokens),
+                        status="stopped",
+                        steps=_finalize_unfinished_steps(state.steps),
+                        sources=state.sources,
+                        accepted_at=accepted_at,
+                    )
+                except Exception:
+                    logger.exception("Failed to save stopped partial message for session %s", req.session_id)
+            raise
+
+        except Exception as exc:
+            code, err_message = _error_for(exc)
+            if code == "internal":
+                logger.exception("Turn failed for session %s", req.session_id)
+            partial_wire: dict[str, Any] | None = None
+            if accepted_emitted:
+                try:
+                    failed_msg = self._save_assistant(
+                        req,
+                        assistant_id=assistant_id,
+                        text="".join(state.tokens),
+                        status="failed",
+                        steps=_finalize_unfinished_steps(state.steps),
+                        sources=state.sources,
+                        accepted_at=accepted_at,
+                    )
+                    partial_wire = message_wire(failed_msg)
+                except Exception:
+                    logger.exception("Failed to save failed partial message for session %s", req.session_id)
+                    partial_wire = None
+            yield ChatEvent("error", {"code": code, "message": err_message, "partial": partial_wire})
+
+        finally:
+            ticket.release()
+            self._gate.release_session(req.session_id)
+
+    async def _execute_admitted(
+        self, req: TurnRequest, user_msg_id: str, state: _TurnState
+    ) -> AsyncIterator[ChatEvent]:
+        loop = asyncio.get_running_loop()
+        idle_s = self._settings.chat_idle_timeout_s
+
+        async with asyncio.timeout(self._settings.chat_run_timeout_s):
+            async with asyncio.timeout(idle_s) as idle_cm:
+                def reset_idle() -> None:
+                    idle_cm.reschedule(loop.time() + idle_s)
+
+                status = await self._status_probe()
+                reset_idle()
+                if not status.loaded:
+                    yield ChatEvent("status", {"phase": "loading_model"})
+
+                ctx = self._tool_context(req.username)
+                tools = make_tools(ctx)
+                history = _build_history(self._store, req.username, req.session_id, user_msg_id)
+                messages: list[BaseMessage] = [
+                    SystemMessage(content=system_prompt(req.context, ctx.universe, ctx.today)),
+                    *history,
+                    HumanMessage(content=req.text),
+                ]
+
+                prefetch_symbol = _stock_context_symbol(req.context)
+                if prefetch_symbol is not None:
+                    async for event in self._run_prefetch(prefetch_symbol, tools, messages, state):
+                        yield event
+                    reset_idle()
+
+                graph = build_graph(self._model_factory(), tools)
+                yield ChatEvent("status", {"phase": "thinking"})
+
+                async for mode, data in graph.astream(
+                    {"messages": messages},
+                    stream_mode=["messages", "updates"],
+                ):
+                    if mode == "messages":
+                        events, active = self._handle_message_chunk(data, state)
+                    elif mode == "updates":
+                        events, active = self._handle_updates(data, state)
+                    else:
+                        continue
+                    if active:
+                        reset_idle()
+                    for event in events:
+                        yield event
+
+                for event in self._flush_tokens(state):
+                    yield event
+
+    async def _run_prefetch(
+        self,
+        symbol: str,
+        tools: list[BaseTool],
+        messages: list[BaseMessage],
+        state: _TurnState,
+    ) -> AsyncIterator[ChatEvent]:
+        prefetch_id = uuid4().hex
+        prefetch_args = {"symbol": symbol}
+        label = step_label("get_stock", prefetch_args)
+        running_step = _step_dict(step_id=prefetch_id, tool="get_stock", label=label, state="running")
+        state.steps.append(dict(running_step))
+        yield ChatEvent("step", dict(running_step))
+
+        get_stock_tool = next(t for t in tools if t.name == "get_stock")
+        raw_output = await asyncio.to_thread(get_stock_tool.invoke, prefetch_args)
+        if self._tool_observer is not None:
+            self._tool_observer("get_stock", dict(prefetch_args), raw_output)
+
+        source, as_of = result_provenance(raw_output)
+        done_step = _step_dict(
+            step_id=prefetch_id,
+            tool="get_stock",
+            label=label,
+            state="done",
+            source=source,
+            as_of=as_of,
+        )
+        state.steps[-1] = dict(done_step)
+        _record_sources(state.sources, state.seen_sources, source, as_of)
+        yield ChatEvent("step", dict(done_step))
+
+        messages.append(
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_stock", args=prefetch_args, id=prefetch_id)],
+            )
+        )
+        messages.append(
+            ToolMessage(
+                content=raw_output,
+                name="get_stock",
+                tool_call_id=prefetch_id,
+                status="success",
+            )
+        )
+        state.rounds_after_human += 1
+
+    def _emit_token_text(self, text: str, state: _TurnState) -> list[ChatEvent]:
+        if not text:
+            return []
+        events: list[ChatEvent] = []
+        if not state.writing_emitted:
+            state.writing_emitted = True
+            events.append(ChatEvent("status", {"phase": "writing"}))
+        state.tokens.append(text)
+        events.append(ChatEvent("token", {"text": text}))
+        return events
+
+    def _flush_tokens(self, state: _TurnState) -> list[ChatEvent]:
+        if self._settings.ollama_think:
+            return []
+        return self._emit_token_text(state.think_filter.flush(), state)
+
+    def _handle_message_chunk(
+        self, data: tuple[Any, dict[str, Any]], state: _TurnState
+    ) -> tuple[list[ChatEvent], bool]:
+        msg, meta = data
+        if meta.get("langgraph_node") != "agent" or not isinstance(msg, AIMessage):
+            return [], False
+
+        events: list[ChatEvent] = []
+        active = False
+
+        reasoning = msg.additional_kwargs.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            active = True
+            if self._settings.ollama_think:
+                events.append(ChatEvent("reasoning", {"text": reasoning}))
+
+        content = msg.content if isinstance(msg.content, str) else ""
+        if content:
+            active = True
+            piece = content if self._settings.ollama_think else state.think_filter.feed(content)
+            events.extend(self._emit_token_text(piece, state))
+
+        if getattr(msg, "tool_call_chunks", None):
+            active = True
+
+        return events, active
+
+    def _handle_updates(
+        self, data: dict[str, Any], state: _TurnState
+    ) -> tuple[list[ChatEvent], bool]:
+        events: list[ChatEvent] = []
+        active = False
+        for node_name, node_update in data.items():
+            if not isinstance(node_update, dict):
+                continue
+            node_msgs = node_update.get("messages") or []
+            if node_name == "agent":
+                events.extend(self._handle_agent_update(node_msgs, state))
+            elif node_name == "tools":
+                tool_events, has_results = self._handle_tools_update(node_msgs, state)
+                events.extend(tool_events)
+                active = active or has_results
+        return events, active
+
+    def _handle_agent_update(
+        self, node_msgs: list[Any], state: _TurnState
+    ) -> list[ChatEvent]:
+        events = self._flush_tokens(state)
+        for ai_msg in node_msgs:
+            if not isinstance(ai_msg, AIMessage) or not ai_msg.tool_calls:
+                continue
+            state.rounds_after_human += 1
+            if state.rounds_after_human > MAX_TOOL_ROUNDS:
+                continue
+            for tc in ai_msg.tool_calls:
+                tc_id = tc.get("id") or uuid4().hex
+                tc_name = tc.get("name", "")
+                tc_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                step = _step_dict(
+                    step_id=tc_id,
+                    tool=tc_name,
+                    label=step_label(tc_name, tc_args),
+                    state="running",
+                )
+                idx = len(state.steps)
+                state.steps.append(dict(step))
+                state.pending_calls[tc_id] = (tc_name, dict(tc_args), idx)
+                events.append(ChatEvent("step", dict(step)))
+        return events
+
+    def _handle_tools_update(
+        self, node_msgs: list[Any], state: _TurnState
+    ) -> tuple[list[ChatEvent], bool]:
+        events: list[ChatEvent] = []
+        has_results = False
+        for tool_msg in node_msgs:
+            if not isinstance(tool_msg, ToolMessage):
+                continue
+            has_results = True
+            tc_id = tool_msg.tool_call_id
+            raw_out = tool_msg.content if isinstance(tool_msg.content, str) else str(tool_msg.content)
+            call_info = state.pending_calls.pop(tc_id, None)
+            if call_info is not None:
+                tc_name, tc_args, step_idx = call_info
+            else:
+                tc_name = tool_msg.name or ""
+                tc_args = {}
+                step_idx = -1
+
+            if self._tool_observer is not None:
+                self._tool_observer(tc_name, dict(tc_args), raw_out)
+
+            is_err = getattr(tool_msg, "status", None) == "error"
+            if is_err:
+                step_state: Literal["done", "failed"] = "failed"
+                source, as_of = None, None
+            else:
+                step_state = "done"
+                source, as_of = result_provenance(raw_out)
+                _record_sources(state.sources, state.seen_sources, source, as_of)
+
+            label = state.steps[step_idx]["label"] if step_idx >= 0 else step_label(tc_name, tc_args)
+            done_step = _step_dict(
+                step_id=tc_id,
+                tool=tc_name,
+                label=label,
+                state=step_state,
+                source=source,
+                as_of=as_of,
+            )
+            if step_idx >= 0:
+                state.steps[step_idx] = dict(done_step)
+            else:
+                state.steps.append(dict(done_step))
+            events.append(ChatEvent("step", dict(done_step)))
+
+        if has_results:
+            state.writing_emitted = False
+            events.append(ChatEvent("status", {"phase": "thinking"}))
+        return events, has_results
+
+    def _save_assistant(
+        self,
+        req: TurnRequest,
+        *,
+        assistant_id: str,
+        text: str,
+        status: Literal["complete", "stopped", "failed"],
+        steps: list[dict[str, Any]],
+        sources: list[dict[str, Any]],
+        accepted_at: float,
+    ) -> MessageRecord:
+        elapsed_ms = max(0, round((self._clock() - accepted_at) * 1000))
+        return self._store.add_message(
+            req.username,
+            req.session_id,
+            role="assistant",
+            text=text,
+            status=status,
+            steps=steps,
+            sources=sources,
+            elapsed_ms=elapsed_ms,
+            message_id=assistant_id,
+        )

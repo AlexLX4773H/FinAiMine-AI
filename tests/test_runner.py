@@ -1,0 +1,885 @@
+import asyncio
+from collections.abc import Callable
+from contextlib import aclosing
+from dataclasses import replace
+from datetime import date
+import json
+import logging
+
+import httpx
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.messages.tool import tool_call
+from langchain_core.outputs import ChatGenerationChunk
+import ollama
+import pytest
+
+from agent.gate import RunGate
+from agent.llm import ModelStatus
+from agent.runner import ChatEvent, TurnRequest, TurnRunner, make_title
+from agent.tools import ToolContext
+from core.chat_store import DEFAULT_TITLE, ChatStore
+from core.state_store import StateStore
+from core.universe import load_universe
+from core.warehouse import Warehouse
+from tests.fakes import ScriptedChatModel, ScriptedStep
+
+TODAY = date(2026, 12, 9)
+
+
+def _make_clock(start: float = 100.0):
+    current = start
+
+    def now() -> float:
+        return current
+
+    def advance(seconds: float) -> float:
+        nonlocal current
+        current += seconds
+        return current
+
+    return now, advance
+
+
+def _make_runner(
+    tmp_path,
+    settings,
+    wh_root,
+    config_root,
+    model_factory: Callable[[], ScriptedChatModel],
+    *,
+    loaded: bool = True,
+    available: bool = True,
+    clock: Callable[[], float] | None = None,
+    tool_observer=None,
+    gate: RunGate | None = None,
+):
+    store = ChatStore(tmp_path / "chat.db")
+    state_store = StateStore(tmp_path / "user_state.db")
+    wh = Warehouse(wh_root)
+    uni = load_universe(config_root, wh)
+    run_gate = gate or RunGate(
+        max_concurrent=settings.chat_max_concurrent_runs,
+        max_queue=settings.chat_max_queue,
+    )
+
+    def build_ctx(username: str) -> ToolContext:
+        return ToolContext(
+            warehouse=wh,
+            universe=uni,
+            settings=settings,
+            state_store=state_store,
+            username=username,
+            today=TODAY,
+        )
+
+    async def probe() -> ModelStatus:
+        return ModelStatus(
+            provider=settings.llm_provider,
+            model=settings.ollama_model,
+            available=available,
+            loaded=loaded,
+        )
+
+    runner = TurnRunner(
+        store=store,
+        gate=run_gate,
+        settings=settings,
+        model_factory=model_factory,
+        tool_context=build_ctx,
+        status_probe=probe,
+        clock=clock if clock is not None else _make_clock()[0],
+        tool_observer=tool_observer,
+    )
+    return runner, store, run_gate
+
+
+async def _collect_turn(
+    runner: TurnRunner,
+    gate: RunGate,
+    username: str,
+    session_id: str,
+    text: str,
+    context: dict | None = None,
+) -> list[ChatEvent]:
+    assert gate.claim_session(session_id) is True
+    ticket = gate.try_join()
+    assert ticket is not None
+    req = TurnRequest(username=username, session_id=session_id, text=text, context=context)
+    return [ev async for ev in runner.run(req, ticket)]
+
+
+def _assert_ends_with_single_done_or_error(events: list[ChatEvent]) -> None:
+    terminal = [ev for ev in events if ev.name in ("done", "error")]
+    assert len(terminal) == 1
+    assert events[-1].name in ("done", "error")
+
+
+def test_event_order_for_a_tool_answer(tmp_path, settings, wh_root, config_root):
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="call_rel")],
+            ),
+            AIMessage(content="RELIANCE closed at ₹2,936.25."),
+        ]
+    )
+    clock, advance = _make_clock()
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake, clock=clock)
+    sess = store.create_session("alice", None)
+
+    async def run() -> list[ChatEvent]:
+        assert gate.claim_session(sess.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+        out: list[ChatEvent] = []
+        async for ev in runner.run(TurnRequest("alice", sess.id, "How did RELIANCE close?", None), ticket):
+            if ev.name == "accepted":
+                advance(1.25)
+            out.append(ev)
+        return out
+
+    events = asyncio.run(run())
+    _assert_ends_with_single_done_or_error(events)
+
+    summary = [
+        (ev.name, ev.data.get("phase") or ev.data.get("state"))
+        if ev.name in ("status", "step")
+        else ev.name
+        for ev in events
+    ]
+    first_token = summary.index("token")
+    last_token = len(summary) - 1 - summary[::-1].index("token")
+    assert summary[:first_token] == [
+        "accepted",
+        ("status", "thinking"),
+        ("step", "running"),
+        ("step", "done"),
+        ("status", "thinking"),
+        ("status", "writing"),
+    ]
+    assert all(item == "token" for item in summary[first_token : last_token + 1])
+    assert summary[last_token + 1 :] == ["title", "done"]
+
+    step_running = next(ev.data for ev in events if ev.name == "step" and ev.data["state"] == "running")
+    step_done = next(ev.data for ev in events if ev.name == "step" and ev.data["state"] == "done")
+    assert step_running == {
+        "id": "call_rel",
+        "tool": "get_stock",
+        "label": "Reading RELIANCE",
+        "state": "running",
+        "source": None,
+        "as_of": None,
+    }
+    assert step_done["id"] == "call_rel"
+    assert step_done["state"] == "done"
+    assert step_done["source"] == "gold_stock_features,gold_sentiment_agg,gold_predictions,silver_fundamentals"
+    assert step_done["as_of"] == "2026-12-09"
+
+    done_msg = events[-1].data["message"]
+    assert done_msg["elapsed_ms"] == 1250
+    assert done_msg["created_at"].endswith("+05:30")
+    assert events[0].data["user_message"]["created_at"].endswith("+05:30")
+    assert events[0].data["assistant_message_id"] == done_msg["id"]
+
+
+def test_stored_text_equals_streamed_tokens(tmp_path, settings, wh_root, config_root):
+    fake = ScriptedChatModel([AIMessage(content="First line.\n\nSecond line with ₹1,234.50.")])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Say hello"))
+    _assert_ends_with_single_done_or_error(events)
+
+    token_text = "".join(ev.data["text"] for ev in events if ev.name == "token")
+    stored = store.messages("alice", sess.id)
+    assert len(stored) == 2
+    assert stored[1].role == "assistant"
+    assert stored[1].status == "complete"
+    assert stored[1].text == token_text == "First line.\n\nSecond line with ₹1,234.50."
+    assert events[-1].data["message"]["text"] == token_text
+
+
+def test_sources_are_deduplicated_in_first_seen_order(tmp_path, settings, wh_root, config_root):
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="c1")],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    tool_call(name="get_price_history", args={"symbol": "RELIANCE", "period": "1y"}, id="c2"),
+                    tool_call(name="get_news", args={"symbols": ["RELIANCE"]}, id="c3"),
+                    tool_call(name="get_stock", args={"symbol": "AAPL"}, id="c4"),  # untracked -> source None
+                    tool_call(name="missing_tool", args={}, id="c5"),  # failed step -> ignored
+                ],
+            ),
+            AIMessage(content="Summary complete."),
+        ]
+    )
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Full check"))
+    _assert_ends_with_single_done_or_error(events)
+
+    expected_sources = [
+        {"table": "gold_stock_features", "as_of": "2026-12-09"},
+        {"table": "gold_sentiment_agg", "as_of": "2026-12-09"},
+        {"table": "gold_predictions", "as_of": "2026-12-09"},
+        {"table": "silver_fundamentals", "as_of": "2026-12-09"},
+        {"table": "silver_news", "as_of": "2026-12-09"},
+    ]
+    done_msg = events[-1].data["message"]
+    assert done_msg["sources"] == expected_sources
+    stored = store.messages("alice", sess.id)[1]
+    assert stored.sources == expected_sources
+
+    step_states = {s["id"]: s["state"] for s in stored.steps}
+    assert step_states == {"c1": "done", "c2": "done", "c3": "done", "c4": "done", "c5": "failed"}
+
+
+def test_loading_model_status_when_not_loaded(tmp_path, settings, wh_root, config_root):
+    fake = ScriptedChatModel([AIMessage(content="Loaded now.")])
+    runner, store, gate = _make_runner(
+        tmp_path, settings, wh_root, config_root, lambda: fake, loaded=False, available=True
+    )
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Ping"))
+    _assert_ends_with_single_done_or_error(events)
+
+    phases = [ev.data["phase"] for ev in events if ev.name == "status"]
+    assert phases == ["loading_model", "thinking", "writing"]
+
+
+def test_stock_context_is_prefetched_as_a_step_and_seen_by_the_model(tmp_path, settings, wh_root, config_root):
+    fake = ScriptedChatModel([AIMessage(content="RELIANCE is at ₹2,936.25.")])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    ctx = {"kind": "stock", "symbol": "reliance.ns"}
+    sess = store.create_session("alice", ctx)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "How is it?", context=ctx))
+    _assert_ends_with_single_done_or_error(events)
+
+    # First step events come from the server prefetch before status(thinking).
+    step_events = [ev for ev in events if ev.name == "step"]
+    assert len(step_events) == 2
+    assert step_events[0].data["state"] == "running"
+    assert step_events[1].data["state"] == "done"
+    assert step_events[0].data["id"] == step_events[1].data["id"]
+    assert len(step_events[0].data["id"]) == 32
+    assert step_events[1].data["tool"] == "get_stock"
+    assert step_events[1].data["label"] == "Reading RELIANCE"
+    assert step_events[1].data["as_of"] == "2026-12-09"
+
+    first_thinking_idx = next(i for i, ev in enumerate(events) if ev.name == "status" and ev.data["phase"] == "thinking")
+    second_step_idx = next(i for i, ev in enumerate(events) if ev.name == "step" and ev.data["state"] == "done")
+    assert second_step_idx < first_thinking_idx
+
+    # Model's first call already contains the matching AIMessage(tool_calls) + get_stock ToolMessage.
+    recorded_msgs = fake.calls[0].messages
+    tool_msgs = [m for m in recorded_msgs if isinstance(m, ToolMessage)]
+    assert len(tool_msgs) == 1
+    assert tool_msgs[0].name == "get_stock"
+    assert tool_msgs[0].tool_call_id == step_events[0].data["id"]
+    payload = json.loads(tool_msgs[0].content)
+    assert payload["symbol"] == "RELIANCE"
+    assert payload["close"] == 2936.25
+
+    ai_prefetch = [m for m in recorded_msgs if isinstance(m, AIMessage) and m.tool_calls]
+    assert len(ai_prefetch) == 1
+    assert ai_prefetch[0].tool_calls[0]["id"] == step_events[0].data["id"]
+
+
+def test_history_is_last_10_messages_cut_to_2000_with_steps_lines(tmp_path, settings, wh_root, config_root):
+    fake = ScriptedChatModel([AIMessage(content="Follow-up answer.")])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    # Seed 12 prior messages (6 turns); only the last 10 should reach the model.
+    long_text = "X" * 2500
+    for idx in range(6):
+        store.add_message("alice", sess.id, role="user", text=f"user-{idx}-{long_text}")
+        steps = (
+            [
+                {
+                    "id": f"s_{idx}",
+                    "tool": "get_stock",
+                    "label": "Reading RELIANCE",
+                    "state": "done",
+                    "source": "gold_stock_features",
+                    "as_of": "2026-12-09",
+                }
+            ]
+            if idx == 5
+            else []
+        )
+        store.add_message("alice", sess.id, role="assistant", text=f"assistant-{idx}-{long_text}", steps=steps)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Latest question?"))
+    _assert_ends_with_single_done_or_error(events)
+
+    sent = fake.calls[0].messages
+    # System + 10 prior messages + current HumanMessage = 12 messages
+    assert len(sent) == 12
+    history = sent[1:-1]
+    assert len(history) == 10
+    assert isinstance(history[0], HumanMessage)
+    assert history[0].content.startswith("user-1-")
+    assert len(history[0].content) == 2000
+
+    last_hist_assistant = history[-1]
+    assert isinstance(last_hist_assistant, AIMessage)
+    assert last_hist_assistant.content.startswith("assistant-5-")
+    assert last_hist_assistant.content.endswith("\nSteps: Reading RELIANCE")
+    body_before_steps, steps_line = last_hist_assistant.content.rsplit("\n", 1)
+    assert len(body_before_steps) == 2000
+    assert steps_line == "Steps: Reading RELIANCE"
+
+    assert isinstance(sent[-1], HumanMessage)
+    assert sent[-1].content == "Latest question?"
+
+
+def test_think_tags_never_reach_tokens_or_the_store(tmp_path, settings, wh_root, config_root):
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="<thi nk>plan</th ink>Answer",
+                additional_kwargs={"reasoning_content": "Hidden reasoning"},
+            )
+        ]
+    )
+    # Wait: ScriptedChatModel splits on whitespace; send the exact split chunks via a custom subclass
+    # or spaces? No: build a small subclass that returns the exact three split chunks:
+    # "<thi", "nk>plan</th", "ink>Answer".
+    class _SplitThinkFake(ScriptedChatModel):
+        def _chunks_for(self, msg, call_num):
+            return [
+                ChatGenerationChunk(message=AIMessageChunk(content="<thi", additional_kwargs={"reasoning_content": "secret"})),
+                ChatGenerationChunk(message=AIMessageChunk(content="nk>plan</th")),
+                ChatGenerationChunk(message=AIMessageChunk(content="ink>Answer")),
+                ChatGenerationChunk(message=AIMessageChunk(content="")),
+            ]
+
+    split_fake = _SplitThinkFake([AIMessage(content="")])
+    assert settings.ollama_think is False
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: split_fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Question?"))
+    _assert_ends_with_single_done_or_error(events)
+
+    assert not any(ev.name == "reasoning" for ev in events)
+    tokens = [ev.data["text"] for ev in events if ev.name == "token"]
+    assert "".join(tokens) == "Answer"
+    assert store.messages("alice", sess.id)[1].text == "Answer"
+
+
+def test_reasoning_events_only_when_ollama_think_is_true(tmp_path, settings, wh_root, config_root):
+    think_settings = replace(settings, ollama_think=True)
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="Final answer.",
+                additional_kwargs={"reasoning_content": "Step one thinking."},
+            )
+        ]
+    )
+    runner, store, gate = _make_runner(tmp_path, think_settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Think about it"))
+    _assert_ends_with_single_done_or_error(events)
+
+    reasoning = "".join(ev.data["text"] for ev in events if ev.name == "reasoning")
+    tokens = "".join(ev.data["text"] for ev in events if ev.name == "token")
+    assert reasoning == "Step one thinking."
+    assert tokens == "Final answer."
+
+
+def test_idle_timeout_fires_without_progress_but_not_while_tokens_flow(tmp_path, settings, wh_root, config_root):
+    idle_settings = replace(settings, chat_idle_timeout_s=0.3, chat_run_timeout_s=5.0)
+
+    # 1. Streaming a token every 0.1 s for ~2.0 s completes despite idle=0.3 s.
+    slow_ok_fake = ScriptedChatModel(
+        [AIMessage(content=" ".join(f"t{i}" for i in range(20)))],
+        chunk_delay_s=0.1,
+    )
+    runner1, store1, gate1 = _make_runner(
+        tmp_path / "ok", idle_settings, wh_root, config_root, lambda: slow_ok_fake
+    )
+    sess1 = store1.create_session("alice", None)
+    events1 = asyncio.run(_collect_turn(runner1, gate1, "alice", sess1.id, "Slow stream"))
+    _assert_ends_with_single_done_or_error(events1)
+    assert events1[-1].name == "done"
+    assert len([ev for ev in events1 if ev.name == "token"]) == 20
+
+    # 2. Silent for 1.0 s triggers idle timeout after 0.3 s.
+    silent_fake = ScriptedChatModel([AIMessage(content="Never arrives")], chunk_delay_s=1.0)
+    runner2, store2, gate2 = _make_runner(
+        tmp_path / "silent", idle_settings, wh_root, config_root, lambda: silent_fake
+    )
+    sess2 = store2.create_session("alice", None)
+    events2 = asyncio.run(_collect_turn(runner2, gate2, "alice", sess2.id, "Silent turn"))
+    _assert_ends_with_single_done_or_error(events2)
+    assert events2[-1].name == "error"
+    assert events2[-1].data["code"] == "timeout"
+    assert events2[-1].data["message"] == "The answer took too long and was stopped."
+    assert events2[-1].data["partial"]["status"] == "failed"
+    assert events2[-1].data["partial"]["text"] == ""
+
+
+def test_tool_observer_sees_every_tool_result(tmp_path, settings, wh_root, config_root):
+    observed: list[tuple[str, dict, str]] = []
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_market_overview", args={}, id="ov_1")],
+            ),
+            AIMessage(content="Market overview checked."),
+        ]
+    )
+    runner, store, gate = _make_runner(
+        tmp_path,
+        settings,
+        wh_root,
+        config_root,
+        lambda: fake,
+        tool_observer=lambda name, args, out: observed.append((name, args, out)),
+    )
+    ctx = {"kind": "stock", "symbol": "RELIANCE"}
+    sess = store.create_session("alice", ctx)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Market & RELIANCE", context=ctx))
+    _assert_ends_with_single_done_or_error(events)
+
+    assert [name for name, _, _ in observed] == ["get_stock", "get_market_overview"]
+    assert observed[0][1] == {"symbol": "RELIANCE"}
+    assert json.loads(observed[0][2])["close"] == 2936.25
+    assert observed[1][1] == {}
+    assert "nifty" in json.loads(observed[1][2])
+
+
+def test_title_only_on_the_first_message(tmp_path, settings, wh_root, config_root):
+    calls = 0
+
+    def factory():
+        nonlocal calls
+        calls += 1
+        return ScriptedChatModel([AIMessage(content=f"Answer {calls}.")])
+
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, factory)
+    sess = store.create_session("alice", None)
+    long_q = "How   did Reliance Industries perform   against Nifty 50 over the past twelve months in detail?"
+
+    events1 = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, long_q))
+    _assert_ends_with_single_done_or_error(events1)
+    title_events1 = [ev for ev in events1 if ev.name == "title"]
+    assert len(title_events1) == 1
+    expected_title = make_title(long_q)
+    assert len(expected_title) <= 61
+    assert expected_title.endswith("…")
+    assert "  " not in expected_title
+    assert title_events1[0].data == {"title": expected_title}
+    assert store.get_session("alice", sess.id).title == expected_title
+
+    events2 = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Second question"))
+    _assert_ends_with_single_done_or_error(events2)
+    assert [ev for ev in events2 if ev.name == "title"] == []
+    assert store.get_session("alice", sess.id).title == expected_title
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: httpx.ConnectError("connection refused", request=httpx.Request("POST", "http://ollama.local")),
+        lambda: ollama.ResponseError("model not found", status_code=404),
+        lambda: ConnectionRefusedError("refused"),
+    ],
+)
+def test_model_unreachable_ends_with_model_unavailable_and_keeps_the_chat_usable(
+    tmp_path, settings, wh_root, config_root, exc_factory
+):
+    bad_fake = ScriptedChatModel(
+        [
+            ScriptedStep(
+                message=AIMessage(content="Partial before"),
+                error=exc_factory(),
+                error_after_chunks=1,
+            )
+        ]
+    )
+    good_fake = ScriptedChatModel([AIMessage(content="Recovered answer.")])
+    models = iter([bad_fake, good_fake])
+
+    runner, store, gate = _make_runner(
+        tmp_path, settings, wh_root, config_root, lambda: next(models), available=False, loaded=False
+    )
+    sess = store.create_session("alice", None)
+
+    events1 = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "First try"))
+    _assert_ends_with_single_done_or_error(events1)
+    err = events1[-1]
+    assert err.name == "error"
+    assert err.data["code"] == "model_unavailable"
+    assert err.data["message"] == "The assistant's model isn't reachable right now. Try again once Ollama is running."
+    assert err.data["partial"]["status"] == "failed"
+    assert err.data["partial"]["text"] == "Partial "
+
+    stored_after_err = store.messages("alice", sess.id)
+    assert [m.role for m in stored_after_err] == ["user", "assistant"]
+    assert stored_after_err[0].text == "First try"
+    assert stored_after_err[1].status == "failed"
+    assert stored_after_err[1].text == "Partial "
+    assert store.get_session("alice", sess.id).title == DEFAULT_TITLE
+
+    # Session lock and queue slot are free, so a second turn succeeds.
+    events2 = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Second try"))
+    _assert_ends_with_single_done_or_error(events2)
+    assert events2[-1].name == "done"
+    assert events2[-1].data["message"]["text"] == "Recovered answer."
+    assert len(store.messages("alice", sess.id)) == 4
+
+
+def test_overall_timeout_stores_partial_as_failed(tmp_path, settings, wh_root, config_root):
+    run_settings = replace(settings, chat_run_timeout_s=0.5, chat_idle_timeout_s=2.0)
+    infinite_fake = ScriptedChatModel(
+        [AIMessage(content=" ".join(f"w{i}" for i in range(60)))],
+        chunk_delay_s=0.1,
+    )
+    runner, store, gate = _make_runner(
+        tmp_path, run_settings, wh_root, config_root, lambda: infinite_fake
+    )
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Stream forever"))
+    _assert_ends_with_single_done_or_error(events)
+
+    err = events[-1]
+    assert err.name == "error"
+    assert err.data["code"] == "timeout"
+    assert err.data["message"] == "The answer took too long and was stopped."
+    streamed = "".join(ev.data["text"] for ev in events if ev.name == "token")
+    assert streamed != ""
+    assert err.data["partial"]["status"] == "failed"
+    assert err.data["partial"]["text"] == streamed
+
+    stored = store.messages("alice", sess.id)
+    assert stored[1].status == "failed"
+    assert stored[1].text == streamed
+
+
+def test_consumer_cancel_stores_stopped_partial_and_releases_everything(tmp_path, settings, wh_root, config_root):
+    gate_event = asyncio.Event()
+    three_sent = asyncio.Event()
+    fake1 = ScriptedChatModel(
+        [AIMessage(content="one two three four five")],
+        gate=gate_event,
+        started=three_sent,
+        hold_after_chunks=3,
+    )
+    fake2 = ScriptedChatModel([AIMessage(content="Fresh turn.")])
+    models = iter([fake1, fake2])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: next(models))
+    sess = store.create_session("alice", None)
+
+    async def scenario() -> None:
+        assert gate.claim_session(sess.id) is True
+        ticket1 = gate.try_join()
+        assert ticket1 is not None
+        seen_tokens: list[str] = []
+
+        async def consume() -> None:
+            req = TurnRequest("alice", sess.id, "Cancel me", None)
+            async for ev in runner.run(req, ticket1):
+                if ev.name == "token":
+                    seen_tokens.append(ev.data["text"])
+
+        task = asyncio.create_task(consume())
+        await three_sent.wait()
+        # Allow the consumer task to receive the 3rd yielded token and enter the 4th chunk wait.
+        while len(seen_tokens) < 3:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert seen_tokens == ["one ", "two ", "three "]
+        msgs = store.messages("alice", sess.id)
+        assert len(msgs) == 2
+        assert msgs[1].role == "assistant"
+        assert msgs[1].status == "stopped"
+        assert msgs[1].text == "one two three "
+
+        # Session claim and gate slot are both immediately free.
+        assert gate.claim_session(sess.id) is True
+        ticket2 = gate.try_join()
+        assert ticket2 is not None
+        assert [a async for a in ticket2.wait()] == []
+        events2 = [ev async for ev in runner.run(TurnRequest("alice", sess.id, "After cancel", None), ticket2)]
+        _assert_ends_with_single_done_or_error(events2)
+        assert events2[-1].name == "done"
+
+    asyncio.run(scenario())
+
+
+def test_last_event_is_exactly_one_done_or_error(tmp_path, settings, wh_root, config_root, caplog):
+    req = httpx.Request("POST", "http://ollama.local")
+    scenarios = [
+        ("direct", settings, [AIMessage(content="Direct answer.")], "done", None),
+        (
+            "tool",
+            settings,
+            [
+                AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="t1")]),
+                AIMessage(content="With tool."),
+            ],
+            "done",
+            None,
+        ),
+        ("unavailable", settings, [httpx.ConnectError("down", request=req)], "error", "model_unavailable"),
+        ("timeout", replace(settings, chat_idle_timeout_s=0.1, chat_run_timeout_s=2.0), None, "error", "timeout"),
+        ("internal", settings, [RuntimeError("unexpected failure")], "error", "internal"),
+    ]
+
+    with caplog.at_level(logging.ERROR):
+        for idx, (label, cfg, responses, expected_event, expected_code) in enumerate(scenarios):
+            fake = (
+                ScriptedChatModel([AIMessage(content="slow")], chunk_delay_s=0.4)
+                if responses is None
+                else ScriptedChatModel(responses)
+            )
+            runner, store, gate = _make_runner(tmp_path / f"sc_{idx}", cfg, wh_root, config_root, lambda f=fake: f)
+            sess = store.create_session("alice", None)
+            events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, f"Scenario {label}"))
+            _assert_ends_with_single_done_or_error(events)
+            assert events[-1].name == expected_event, label
+            if expected_code is not None:
+                assert events[-1].data["code"] == expected_code, label
+                assert events[-1].data["partial"]["status"] == "failed", label
+                if expected_code == "internal":
+                    assert events[-1].data["message"] == "Something went wrong. Try again."
+
+    assert any(rec.exc_info is not None for rec in caplog.records)
+
+
+def test_queued_status_emits_dropping_ahead_and_make_title_rules(tmp_path, settings, wh_root, config_root):
+    assert make_title("   hello   world  ") == "hello world"
+    assert make_title("a" * 65) == ("a" * 60) + "…"
+    assert make_title("word " * 15) == ("word " * 12).rstrip() + "…"
+
+    gate1 = asyncio.Event()
+    started1 = asyncio.Event()
+    gate2 = asyncio.Event()
+    started2 = asyncio.Event()
+    fake1 = ScriptedChatModel([AIMessage(content="First done.")], gate=gate1, started=started1)
+    fake2 = ScriptedChatModel([AIMessage(content="Second done.")], gate=gate2, started=started2)
+    fake3 = ScriptedChatModel([AIMessage(content="Third done.")])
+    models = iter([fake1, fake2, fake3])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: next(models))
+    sess1 = store.create_session("alice", None)
+    sess2 = store.create_session("alice", None)
+    sess3 = store.create_session("alice", None)
+
+    async def scenario() -> None:
+        q2 = asyncio.Event()
+        q3_two = asyncio.Event()
+        q3_one = asyncio.Event()
+
+        async def drive(sess_id: str, text: str, ticket, on_event=None) -> list[ChatEvent]:
+            out: list[ChatEvent] = []
+            async for ev in runner.run(TurnRequest("alice", sess_id, text, None), ticket):
+                out.append(ev)
+                if on_event is not None:
+                    on_event(ev)
+            return out
+
+        assert gate.claim_session(sess1.id) is True
+        t1 = gate.try_join()
+        assert t1 is not None
+        task1 = asyncio.create_task(drive(sess1.id, "First", t1))
+        await started1.wait()
+
+        assert gate.claim_session(sess2.id) is True
+        t2 = gate.try_join()
+        assert t2 is not None
+        task2 = asyncio.create_task(
+            drive(
+                sess2.id,
+                "Second",
+                t2,
+                lambda ev: q2.set() if ev.name == "status" and ev.data.get("phase") == "queued" else None,
+            )
+        )
+        await q2.wait()
+
+        assert gate.claim_session(sess3.id) is True
+        t3 = gate.try_join()
+        assert t3 is not None
+
+        def on_t3(ev: ChatEvent) -> None:
+            if ev.name == "status" and ev.data.get("phase") == "queued":
+                if ev.data.get("ahead") == 2:
+                    q3_two.set()
+                elif ev.data.get("ahead") == 1:
+                    q3_one.set()
+
+        task3 = asyncio.create_task(drive(sess3.id, "Third", t3, on_t3))
+        await q3_two.wait()
+
+        gate1.set()
+        ev1 = await task1
+        await started2.wait()
+        await q3_one.wait()
+        gate2.set()
+        ev2, ev3 = await asyncio.gather(task2, task3)
+
+        _assert_ends_with_single_done_or_error(ev1)
+        _assert_ends_with_single_done_or_error(ev2)
+        _assert_ends_with_single_done_or_error(ev3)
+
+        queued2 = [ev.data for ev in ev2 if ev.name == "status" and ev.data["phase"] == "queued"]
+        queued3 = [ev.data for ev in ev3 if ev.name == "status" and ev.data["phase"] == "queued"]
+        assert queued2 == [{"phase": "queued", "ahead": 1}]
+        assert queued3 == [{"phase": "queued", "ahead": 2}, {"phase": "queued", "ahead": 1}]
+
+    asyncio.run(scenario())
+
+
+def test_generator_exit_on_aclose_stores_stopped_partial_and_releases_everything(
+    tmp_path, settings, wh_root, config_root
+):
+    fake = ScriptedChatModel([AIMessage(content="alpha beta gamma delta")])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    async def scenario() -> None:
+        assert gate.claim_session(sess.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+        seen_tokens: list[str] = []
+        async with aclosing(runner.run(TurnRequest("alice", sess.id, "Close early", None), ticket)) as stream:
+            async for ev in stream:
+                if ev.name == "token":
+                    seen_tokens.append(ev.data["text"])
+                    if len(seen_tokens) == 2:
+                        break
+
+        assert seen_tokens == ["alpha ", "beta "]
+        msgs = store.messages("alice", sess.id)
+        assert len(msgs) == 2
+        assert msgs[1].status == "stopped"
+        assert msgs[1].text == "alpha beta "
+        assert gate.claim_session(sess.id) is True
+        gate.release_session(sess.id)
+        next_ticket = gate.try_join()
+        assert next_ticket is not None
+        assert [a async for a in next_ticket.wait()] == []
+        next_ticket.release()
+
+    asyncio.run(scenario())
+
+
+def test_error_when_partial_store_fails_sends_null_partial(tmp_path, settings, wh_root, config_root):
+    gate_event = asyncio.Event()
+    started = asyncio.Event()
+    fake = ScriptedChatModel(
+        [ScriptedStep(message=AIMessage(content="part"), error=RuntimeError("boom"), gate=gate_event, started=started)]
+    )
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    async def scenario() -> None:
+        assert gate.claim_session(sess.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+
+        async def drive() -> list[ChatEvent]:
+            return [ev async for ev in runner.run(TurnRequest("alice", sess.id, "Delete mid-run", None), ticket)]
+
+        task = asyncio.create_task(drive())
+        await started.wait()
+        store.delete_session("alice", sess.id)
+        gate_event.set()
+        events = await task
+
+        _assert_ends_with_single_done_or_error(events)
+        assert events[-1].name == "error"
+        assert events[-1].data["code"] == "internal"
+        assert events[-1].data["partial"] is None
+        assert gate.claim_session(sess.id) is True
+        gate.release_session(sess.id)
+
+    asyncio.run(scenario())
+
+
+def test_think_filter_handles_literal_less_than_multiple_blocks_and_unclosed_think(
+    tmp_path, settings, wh_root, config_root
+):
+    class _ChunkedThinkFake(ScriptedChatModel):
+        def _chunks_for(self, msg, call_num):
+            parts = [
+                "5 <",
+                " 10 and <think>h1</think>mid",
+                "<thi",
+                "nk>h2</think>end<think>unclosed",
+            ]
+            return [ChatGenerationChunk(message=AIMessageChunk(content=p)) for p in parts]
+
+    fake = _ChunkedThinkFake([AIMessage(content="")])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Compare numbers"))
+    _assert_ends_with_single_done_or_error(events)
+    tokens = "".join(ev.data["text"] for ev in events if ev.name == "token")
+    assert tokens == "5 < 10 and midend"
+    assert store.messages("alice", sess.id)[1].text == "5 < 10 and midend"
+
+
+def test_bad_tool_call_ends_step_failed_and_untracked_tool_ends_done(
+    tmp_path, settings, wh_root, config_root
+):
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    tool_call(name="does_not_exist", args={"symbol": "RELIANCE"}, id="bad_1"),
+                    tool_call(name="get_stock", args={"symbol": "AAPL"}, id="untracked_1"),
+                ],
+            ),
+            AIMessage(content="FinAiMine doesn't track AAPL."),
+        ]
+    )
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Check AAPL"))
+    _assert_ends_with_single_done_or_error(events)
+
+    done_steps = [ev.data for ev in events if ev.name == "step" and ev.data["state"] != "running"]
+    assert done_steps == [
+        {
+            "id": "bad_1",
+            "tool": "does_not_exist",
+            "label": "Running does_not_exist",
+            "state": "failed",
+            "source": None,
+            "as_of": None,
+        },
+        {
+            "id": "untracked_1",
+            "tool": "get_stock",
+            "label": "Reading AAPL",
+            "state": "done",
+            "source": None,
+            "as_of": None,
+        },
+    ]
+    assert events[-1].data["message"]["steps"] == done_steps
+    assert events[-1].data["message"]["sources"] == []

@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Iterator, Sequence
+from dataclasses import dataclass
 import json
 import re
 import time
@@ -25,6 +26,18 @@ class RecordedCall(NamedTuple):
 
     messages: list[BaseMessage]
     tools: list[str]
+
+
+@dataclass(frozen=True)
+class ScriptedStep:
+    """Optional per-step controls for ``ScriptedChatModel``: mid-stream raise or gate hold."""
+
+    message: AIMessage
+    error: BaseException | None = None
+    error_after_chunks: int | None = None
+    gate: asyncio.Event | None = None
+    started: asyncio.Event | None = None
+    hold_after_chunks: int | None = None
 
 
 class _ScriptState:
@@ -57,12 +70,18 @@ class ScriptedChatModel(BaseChatModel):
     _state: _ScriptState = PrivateAttr()
     _bound_tools: tuple[str, ...] = PrivateAttr(default=())
     _chunk_delay_s: float = PrivateAttr(default=0.0)
+    _gate: asyncio.Event | None = PrivateAttr(default=None)
+    _started: asyncio.Event | None = PrivateAttr(default=None)
+    _hold_after_chunks: int | None = PrivateAttr(default=None)
 
     def __init__(
         self,
         responses: Sequence[Any] = (),
         *,
         chunk_delay_s: float = 0.0,
+        gate: asyncio.Event | None = None,
+        started: asyncio.Event | None = None,
+        hold_after_chunks: int | None = None,
         _state: _ScriptState | None = None,
         _bound_tools: tuple[str, ...] = (),
         **kwargs: Any,
@@ -71,6 +90,9 @@ class ScriptedChatModel(BaseChatModel):
         self._state = _state if _state is not None else _ScriptState(responses)
         self._bound_tools = tuple(_bound_tools)
         self._chunk_delay_s = chunk_delay_s
+        self._gate = gate
+        self._started = started
+        self._hold_after_chunks = hold_after_chunks
 
     @property
     def calls(self) -> list[RecordedCall]:
@@ -91,6 +113,9 @@ class ScriptedChatModel(BaseChatModel):
         names = tuple(_tool_name(tool) for tool in tools)
         return type(self)(
             chunk_delay_s=self._chunk_delay_s,
+            gate=self._gate,
+            started=self._started,
+            hold_after_chunks=self._hold_after_chunks,
             _state=self._state,
             _bound_tools=names,
         )
@@ -105,6 +130,20 @@ class ScriptedChatModel(BaseChatModel):
         step = self._state.responses[self._state.index]
         self._state.index += 1
         return step
+
+    def _unpack_step(
+        self, step: Any
+    ) -> tuple[AIMessage, BaseException | None, int | None, asyncio.Event | None, asyncio.Event | None, int | None]:
+        if isinstance(step, ScriptedStep):
+            return (
+                step.message,
+                step.error,
+                step.error_after_chunks,
+                step.gate if step.gate is not None else self._gate,
+                step.started if step.started is not None else self._started,
+                step.hold_after_chunks if step.hold_after_chunks is not None else self._hold_after_chunks,
+            )
+        return step, None, None, self._gate, self._started, self._hold_after_chunks
 
     def _chunks_for(self, msg: AIMessage, call_num: int) -> list[ChatGenerationChunk]:
         chunks: list[ChatGenerationChunk] = []
@@ -155,11 +194,17 @@ class ScriptedChatModel(BaseChatModel):
         step = self._next_step(messages)
         if isinstance(step, BaseException):
             raise step
+        msg, step_error, error_after, _, _, _ = self._unpack_step(step)
         call_num = len(self._state.calls)
-        for chunk in self._chunks_for(step, call_num):
+        chunks = self._chunks_for(msg, call_num)
+        for idx, chunk in enumerate(chunks, start=1):
             if self._chunk_delay_s > 0:
                 time.sleep(self._chunk_delay_s)
             yield chunk
+            if step_error is not None and error_after is not None and idx == error_after:
+                raise step_error
+        if step_error is not None and (error_after is None or error_after >= len(chunks)):
+            raise step_error
 
     async def _astream(
         self,
@@ -171,10 +216,24 @@ class ScriptedChatModel(BaseChatModel):
         step = self._next_step(messages)
         if isinstance(step, BaseException):
             raise step
+        msg, step_error, error_after, step_gate, step_started, hold_after = self._unpack_step(step)
+        if step_gate is not None and (hold_after is None or hold_after <= 0):
+            if step_started is not None:
+                step_started.set()
+            await step_gate.wait()
         call_num = len(self._state.calls)
-        for chunk in self._chunks_for(step, call_num):
+        chunks = self._chunks_for(msg, call_num)
+        for idx, chunk in enumerate(chunks, start=1):
             await asyncio.sleep(self._chunk_delay_s)
             yield chunk
+            if step_gate is not None and hold_after is not None and idx == hold_after:
+                if step_started is not None:
+                    step_started.set()
+                await step_gate.wait()
+            if step_error is not None and error_after is not None and idx == error_after:
+                raise step_error
+        if step_error is not None and (error_after is None or error_after >= len(chunks)):
+            raise step_error
 
     def _generate(
         self,
@@ -183,7 +242,7 @@ class ScriptedChatModel(BaseChatModel):
         run_manager: CallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
-        return generate_from_stream(self._stream(messages, stop=stop, **kwargs))
+        return generate_from_stream(self._stream(messages, stop=stop, run_manager=run_manager, **kwargs))
 
     async def _agenerate(
         self,
@@ -192,5 +251,5 @@ class ScriptedChatModel(BaseChatModel):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
-        chunks = [chunk async for chunk in self._astream(messages, stop=stop, **kwargs)]
+        chunks = [chunk async for chunk in self._astream(messages, stop=stop, run_manager=run_manager, **kwargs)]
         return generate_from_stream(iter(chunks))
