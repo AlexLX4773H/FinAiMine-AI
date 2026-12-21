@@ -110,6 +110,56 @@ def test_model_status_never_raises():
     )
 
 
+def test_model_status_mixed_endpoint_failures_force_both_false():
+    settings = load_settings(DEV)
+    listed = {"models": [{"name": "qwen3.8:latest"}]}
+    expected_down = ModelStatus(provider="ollama", model="qwen3.8:latest", available=False, loaded=False)
+
+    async def probe(handler) -> ModelStatus:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await model_status(settings, client)
+
+    def tags_ok_ps_500(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json=listed)
+        return httpx.Response(500, text="ps error")
+
+    def tags_ok_ps_connect_error(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json=listed)
+        raise httpx.ConnectError("ps refused", request=request)
+
+    def tags_ok_ps_bad_json(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json=listed)
+        return httpx.Response(200, content=b"{not-json")
+
+    def ps_ok_tags_500(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json=listed)
+        return httpx.Response(500, text="tags error")
+
+    def ps_ok_tags_connect_error(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json=listed)
+        raise httpx.ConnectError("tags refused", request=request)
+
+    def ps_ok_tags_bad_json(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json=listed)
+        return httpx.Response(200, content=b"{not-json")
+
+    for handler in (
+        tags_ok_ps_500,
+        tags_ok_ps_connect_error,
+        tags_ok_ps_bad_json,
+        ps_ok_tags_500,
+        ps_ok_tags_connect_error,
+        ps_ok_tags_bad_json,
+    ):
+        assert asyncio.run(probe(handler)) == expected_down, handler.__name__
+
+
 def test_warm_up_posts_generate_and_swallows_errors(caplog):
     settings = load_settings(DEV)
     recorded: list[tuple[str, bytes]] = []

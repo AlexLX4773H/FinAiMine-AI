@@ -34,22 +34,27 @@ def _normalise_model_name(name: str) -> str:
     return cleaned if ":" in tail else f"{cleaned}:latest"
 
 
-async def _model_in_endpoint(client: httpx.AsyncClient, endpoint: str, target_model: str) -> bool:
-    """Return True if ``target_model`` appears in Ollama's ``models`` list at ``endpoint``."""
-    if not target_model:
-        return False
+async def _fetch_endpoint_models(client: httpx.AsyncClient, endpoint: str) -> list[object] | None:
+    """Fetch Ollama's ``models`` list at ``endpoint``, or ``None`` on any request or payload error."""
     try:
         response = await client.get(endpoint, timeout=STATUS_TIMEOUT_S)
         response.raise_for_status()
         payload = response.json()
     except Exception as exc:
         logger.debug("Ollama status check failed at %s: %s", endpoint, exc)
-        return False
+        return None
 
     if not isinstance(payload, dict):
-        return False
+        return None
     models = payload.get("models")
     if not isinstance(models, list):
+        return None
+    return models
+
+
+def _contains_model(models: list[object], target_model: str) -> bool:
+    """Return True if ``target_model`` appears in a valid Ollama ``models`` list."""
+    if not target_model:
         return False
     for entry in models:
         if not isinstance(entry, dict):
@@ -86,12 +91,19 @@ async def model_status(settings: Settings, client: httpx.AsyncClient) -> ModelSt
         )
     base = settings.ollama_url.rstrip("/")
     target = _normalise_model_name(settings.ollama_model)
-    available, loaded = await asyncio.gather(
-        _model_in_endpoint(client, f"{base}/api/tags", target),
-        _model_in_endpoint(client, f"{base}/api/ps", target),
+    tags_models, ps_models = await asyncio.gather(
+        _fetch_endpoint_models(client, f"{base}/api/tags"),
+        _fetch_endpoint_models(client, f"{base}/api/ps"),
     )
-    if not available:
-        loaded = False
+    if tags_models is None or ps_models is None:
+        return ModelStatus(
+            provider=settings.llm_provider,
+            model=settings.ollama_model,
+            available=False,
+            loaded=False,
+        )
+    available = _contains_model(tags_models, target)
+    loaded = available and _contains_model(ps_models, target)
     return ModelStatus(
         provider=settings.llm_provider,
         model=settings.ollama_model,
