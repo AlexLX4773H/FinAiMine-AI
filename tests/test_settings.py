@@ -3,7 +3,7 @@ import logging
 import pytest
 from fastapi.testclient import TestClient
 
-from config.settings import load_settings
+from config.settings import BASE_DIR, load_settings
 from main import create_app
 
 DEV = {"FINAIMINE_AUTH_MODE": "dev"}
@@ -120,3 +120,127 @@ def test_me_responses_are_private_and_never_stored(client, method, path, status)
 def test_other_responses_keep_their_caching(client):
     assert "cache-control" not in client.get("/api/stocks").headers
     assert "cache-control" not in client.get("/api/media").headers  # a lookalike prefix is not /api/me
+
+
+def test_chat_defaults():
+    settings = load_settings(DEV)
+    assert settings.llm_provider == "ollama"
+    assert settings.ollama_url == "http://localhost:11434"
+    assert settings.ollama_model == "qwen3.8:latest"
+    assert settings.ollama_keep_alive == "30m"
+    assert settings.ollama_num_ctx == 16384
+    assert settings.ollama_think is False
+    assert settings.chat_db_path.name == "chat.db"
+    assert settings.chat_db_path == (BASE_DIR / "state" / "chat.db").resolve()
+    assert settings.chat_idle_timeout_s == 180
+    assert settings.chat_run_timeout_s == 600
+    assert settings.chat_max_concurrent_runs == 1
+    assert settings.chat_max_queue == 8
+    assert settings.chat_warmup is True
+    assert settings.openai_api_key == ""
+    assert settings.openai_model == ""
+
+
+def test_openai_provider_is_reserved():
+    with pytest.raises(ValueError, match=r"^LLM_PROVIDER=openai is not implemented yet$"):
+        load_settings({**DEV, "LLM_PROVIDER": "openai"})
+
+
+@pytest.mark.parametrize("provider", ["groq", "", "anthropic"])
+def test_unknown_provider_is_refused(provider):
+    with pytest.raises(ValueError, match="ollama"):
+        load_settings({**DEV, "LLM_PROVIDER": provider})
+
+
+def test_openai_key_is_read_but_unused():
+    settings = load_settings({**DEV, "OPENAI_API_KEY": "sk-test", "OPENAI_MODEL": "gpt-5"})
+    assert settings.openai_api_key == "sk-test"
+    assert settings.openai_model == "gpt-5"
+    for folder in ("agent", "api"):
+        for py_file in (BASE_DIR / folder).rglob("*.py"):
+            source = py_file.read_text(encoding="utf-8")
+            assert "openai_api_key" not in source, f"{py_file} references openai_api_key"
+            assert "OPENAI_API_KEY" not in source, f"{py_file} references OPENAI_API_KEY"
+
+
+@pytest.mark.parametrize(
+    ("var", "raw"),
+    [
+        ("CHAT_MAX_CONCURRENT_RUNS", "0"),
+        ("CHAT_MAX_CONCURRENT_RUNS", "-2"),
+        ("CHAT_MAX_CONCURRENT_RUNS", "1.5"),
+        ("CHAT_MAX_QUEUE", "-1"),
+        ("CHAT_MAX_QUEUE", "abc"),
+        ("CHAT_RUN_TIMEOUT_S", "abc"),
+        ("CHAT_RUN_TIMEOUT_S", "0"),
+        ("CHAT_RUN_TIMEOUT_S", "nan"),
+        ("CHAT_IDLE_TIMEOUT_S", "0"),
+        ("CHAT_IDLE_TIMEOUT_S", "-5"),
+        ("CHAT_IDLE_TIMEOUT_S", "inf"),
+        ("OLLAMA_NUM_CTX", "0"),
+        ("OLLAMA_NUM_CTX", "-10"),
+        ("OLLAMA_NUM_CTX", "abc"),
+    ],
+)
+def test_bad_chat_numbers_are_refused(var, raw):
+    with pytest.raises(ValueError, match=var):
+        load_settings({**DEV, var: raw})
+
+
+def test_chat_max_queue_allows_zero():
+    assert load_settings({**DEV, "CHAT_MAX_QUEUE": "0"}).chat_max_queue == 0
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("true", True),
+        ("TRUE", True),
+        ("1", True),
+        ("yes", True),
+        (" Yes ", True),
+        ("false", False),
+        ("FALSE", False),
+        ("0", False),
+        ("no", False),
+        ("", False),
+        ("   ", False),
+    ],
+)
+def test_think_flag_parses_true_false(raw, expected):
+    assert load_settings({**DEV, "OLLAMA_THINK": raw}).ollama_think is expected
+
+
+@pytest.mark.parametrize("raw", ["maybe", "2", "on", "off"])
+def test_think_flag_rejects_invalid_values(raw):
+    with pytest.raises(ValueError, match="OLLAMA_THINK"):
+        load_settings({**DEV, "OLLAMA_THINK": raw})
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("true", True),
+        ("1", True),
+        ("yes", True),
+        ("false", False),
+        ("0", False),
+        ("no", False),
+        ("", False),
+    ],
+)
+def test_warmup_flag_parses_true_false(raw, expected):
+    assert load_settings({**DEV, "CHAT_WARMUP": raw}).chat_warmup is expected
+
+
+def test_warmup_flag_rejects_invalid_values():
+    with pytest.raises(ValueError, match="CHAT_WARMUP"):
+        load_settings({**DEV, "CHAT_WARMUP": "maybe"})
+
+
+def test_chat_db_path_resolves_like_state_db_path(tmp_path):
+    custom = tmp_path / "custom" / "chat.db"
+    assert load_settings({**DEV, "CHAT_DB_PATH": str(custom)}).chat_db_path == custom
+    relative = load_settings({**DEV, "CHAT_DB_PATH": "data/chat.db"}).chat_db_path
+    assert relative == (BASE_DIR / "data" / "chat.db").resolve()
+

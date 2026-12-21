@@ -37,8 +37,20 @@ class Settings:
     auth_mode: Literal["session", "dev"]
     delivery_spike_ratio: float
     state_db_path: Path
+    llm_provider: Literal["ollama"]
     ollama_url: str
     ollama_model: str
+    ollama_keep_alive: str
+    ollama_num_ctx: int
+    ollama_think: bool
+    chat_db_path: Path
+    chat_idle_timeout_s: float
+    chat_run_timeout_s: float
+    chat_max_concurrent_runs: int
+    chat_max_queue: int
+    chat_warmup: bool
+    openai_api_key: str
+    openai_model: str
     groq_api_key: str
     gemini_api_key: str
 
@@ -81,14 +93,44 @@ def _parse_ui_origins(raw: str) -> tuple[str, ...]:
     return tuple(_origin(item.strip()) for item in raw.split(",") if item.strip())
 
 
-def _parse_spike_ratio(raw: str) -> float:
+def _parse_positive_float(raw: str, name: str) -> float:
     try:
-        ratio = float(raw)
+        value = float(raw)
     except ValueError:
-        raise ValueError(f"DELIVERY_SPIKE_RATIO must be a number above 0, got {raw!r}") from None
-    if not math.isfinite(ratio) or ratio <= 0:
-        raise ValueError(f"DELIVERY_SPIKE_RATIO must be a number above 0, got {raw!r}")
-    return ratio
+        raise ValueError(f"{name} must be a number above 0, got {raw!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a number above 0, got {raw!r}")
+    return value
+
+
+def _parse_positive_int(raw: str, name: str, *, allow_zero: bool = False) -> int:
+    minimum = 0 if allow_zero else 1
+    requirement = "an integer >= 0" if allow_zero else "a positive integer"
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be {requirement}, got {raw!r}") from None
+    if value < minimum:
+        raise ValueError(f"{name} must be {requirement}, got {raw!r}")
+    return value
+
+
+def _parse_bool(raw: str, name: str) -> bool:
+    cleaned = raw.strip().lower()
+    if cleaned in ("true", "1", "yes"):
+        return True
+    if cleaned in ("false", "0", "no", ""):
+        return False
+    raise ValueError(f"{name} must be true/false, got {raw!r}")
+
+
+def _parse_llm_provider(raw: str) -> Literal["ollama"]:
+    provider = raw.strip().lower()
+    if provider == "ollama":
+        return "ollama"
+    if provider == "openai":
+        raise ValueError("LLM_PROVIDER=openai is not implemented yet")
+    raise ValueError(f"LLM_PROVIDER must be 'ollama', got {raw!r}")
 
 
 def load_settings(env: Mapping[str, str] = os.environ) -> Settings:
@@ -116,10 +158,24 @@ def load_settings(env: Mapping[str, str] = os.environ) -> Settings:
         workspace_url=workspace_url,
         ui_origins=ui_origins,
         auth_mode=auth_mode,
-        delivery_spike_ratio=_parse_spike_ratio(env.get("DELIVERY_SPIKE_RATIO", "1.5")),
+        delivery_spike_ratio=_parse_positive_float(env.get("DELIVERY_SPIKE_RATIO", "1.5"), "DELIVERY_SPIKE_RATIO"),
         state_db_path=_resolve_path(env.get("STATE_DB_PATH", "./state/user_state.db")),
-        ollama_url=env.get("OLLAMA_URL", "http://localhost:11434"),
-        ollama_model=env.get("OLLAMA_MODEL", "qwen3:8b"),
+        llm_provider=_parse_llm_provider(env.get("LLM_PROVIDER", "ollama")),
+        ollama_url=env.get("OLLAMA_URL", "http://localhost:11434").strip().rstrip("/"),
+        ollama_model=env.get("OLLAMA_MODEL", "qwen3.8:latest").strip(),
+        ollama_keep_alive=env.get("OLLAMA_KEEP_ALIVE", "30m").strip(),
+        ollama_num_ctx=_parse_positive_int(env.get("OLLAMA_NUM_CTX", "16384"), "OLLAMA_NUM_CTX"),
+        ollama_think=_parse_bool(env.get("OLLAMA_THINK", "false"), "OLLAMA_THINK"),
+        chat_db_path=_resolve_path(env.get("CHAT_DB_PATH", "./state/chat.db")),
+        chat_idle_timeout_s=_parse_positive_float(env.get("CHAT_IDLE_TIMEOUT_S", "180"), "CHAT_IDLE_TIMEOUT_S"),
+        chat_run_timeout_s=_parse_positive_float(env.get("CHAT_RUN_TIMEOUT_S", "600"), "CHAT_RUN_TIMEOUT_S"),
+        chat_max_concurrent_runs=_parse_positive_int(
+            env.get("CHAT_MAX_CONCURRENT_RUNS", "1"), "CHAT_MAX_CONCURRENT_RUNS"
+        ),
+        chat_max_queue=_parse_positive_int(env.get("CHAT_MAX_QUEUE", "8"), "CHAT_MAX_QUEUE", allow_zero=True),
+        chat_warmup=_parse_bool(env.get("CHAT_WARMUP", "true"), "CHAT_WARMUP"),
+        openai_api_key=env.get("OPENAI_API_KEY", ""),
+        openai_model=env.get("OPENAI_MODEL", ""),
         groq_api_key=env.get("GROQ_API_KEY", ""),
         gemini_api_key=env.get("GEMINI_API_KEY", ""),
     )
