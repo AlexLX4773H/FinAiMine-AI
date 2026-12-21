@@ -280,6 +280,23 @@ def test_prompt_has_no_dollar_confidence_or_us_ticker():
     assert not hasattr(prompts, "PREDICTION_DISCLAIMER")
 
 
+def test_prompt_makes_every_question_a_fresh_lookup_and_forbids_copying_steps_lines():
+    """Found live: asked "And TCS?" after a RELIANCE answer, the model wrote its own ``Steps:`` line and
+    invented TCS figures instead of calling a tool."""
+    text = " ".join(SYSTEM_PROMPT.split())
+    assert "Steps:" in text
+    assert 'Never write a "Steps:" line yourself' in text
+    assert "never reuse or guess figures from an earlier reply" in text
+    assert "call the tools again" in text
+
+
+def test_prompt_forbids_invented_example_numbers_in_general_answers():
+    """Found live: "What does delivery % tell me?" got "high delivery (e.g., 60-80%+)", figures no tool returned."""
+    text = " ".join(SYSTEM_PROMPT.split())
+    assert "do not invent example percentages, thresholds, ranges or prices" in text
+    assert "RSI 70 or 30" in text
+
+
 def test_no_inline_imports_in_agent():
     agent_dir = BASE_DIR / "agent"
     api_dir = BASE_DIR / "api"
