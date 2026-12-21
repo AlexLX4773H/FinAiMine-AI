@@ -78,7 +78,7 @@
   | `OPENAI_API_KEY` | `openai_api_key` | `str` | `""` (reserved, unused) |
   | `OPENAI_MODEL` | `openai_model` | `str` | `""` (reserved, unused) |
 
-- Keeps for now: the module-level `OLLAMA_URL` / `OLLAMA_MODEL` constants, because `agent/agent.py` still imports them. Task 4 deletes both together.
+- Keeps for now: the module-level `OLLAMA_URL` / `OLLAMA_MODEL` constants, because `agent/agent.py` still imports them. Task 3 deletes `agent/agent.py`; Task 4 deletes the constants.
 
 - [ ] **Step 1: Write the failing tests** in `tests/test_settings.py`:
   - `test_chat_defaults`: `load_settings({"FINAIMINE_AUTH_MODE": "dev"})` gives `ollama_model == "qwen3.8:latest"`, `ollama_keep_alive == "30m"`, `ollama_num_ctx == 16384`, `ollama_think is False`, `chat_idle_timeout_s == 180`, `chat_run_timeout_s == 600`, `chat_max_concurrent_runs == 1`, `chat_max_queue == 8`, `chat_warmup is True`, `chat_db_path.name == "chat.db"`, `llm_provider == "ollama"`.
@@ -148,8 +148,9 @@ class BadCursor(ValueError): ...
 
 **Files:**
 - Rewrite: `agent/tools.py`
-- Delete: `models/sentiment.py` (and `models/` if then empty of `.py` files; keep the `.gitignore` rule)
-- Rewrite: `tests/test_agent_tools.py`
+- Delete: `models/sentiment.py` (and `models/` if then empty of `.py` files; keep the `.gitignore` rule), `agent/agent.py`, `agent/chains.py` (they import the old tool names, so they break the moment `agent/tools.py` is rewritten)
+- Rewrite: `tests/test_agent_tools.py`; `api/routes_chat.py` becomes the 503 stub (see Step 3)
+- Modify: `tests/test_routes_auth.py` (its chat cases expect the 503 stub)
 
 **Interfaces:**
 - Consumes: `core.search.search`, `core.stock_rows.build_detail / build_stocks_response / build_stock_history / build_nifty_history / normalise_symbol`, `core.market.build_market_overview`, `core.news.query_news`, `core.funds.build_funds_response / build_fund_detail`, `core.universe.load_universe`, `core.state_store.StateStore.get`.
@@ -182,7 +183,7 @@ MAX_TOOL_OUTPUT_CHARS = 6000
 - [ ] **Step 1: Write the failing tests** (on the existing `tests/factories.py` warehouse and config store):
   - `test_make_tools_names_and_order` equals `["find_securities", "get_stock", "get_price_history", "compare_stocks", "screen_stocks", "get_market_overview", "get_news", "get_funds", "get_my_watchlist"]`.
   - `test_every_tool_result_has_source_and_as_of` (invoke each with valid factory arguments).
-  - `test_get_stock_matches_the_stock_page`: every shared field equals `build_detail(...)` for the same symbol.
+  - `test_get_stock_matches_the_stock_page`: each `get_stock` field equals its builder value for the same symbol: the nested `build_detail(...)` fields (`quote.close`, `quote.change`, `quote.delivery_pct`, `technicals.rsi_14`, …, `model`, `fundamentals`) and, for the fields that exist only on the list row (`ret_1w_pct`, `ret_1m_pct`, `ret_1y_pct`, `excess_1m_pts`, `volatility_20d_pct`, `above_sma_200`, `sentiment_7d`), that stock's row from `build_stocks_response(...)`. The test maps each tool field to its source explicitly (the builders already round).
   - `test_missing_value_is_null_not_zero`: a factory stock with a null latest close gives `"close": null` and `ret_1d_pct: null`.
   - `test_untracked_symbol_is_a_tool_answer_not_an_exception` for `AAPL` and `reliance industries`.
   - `test_price_history_ytd_and_1y_windows` (start date and return match a hand computation on the factory data).
@@ -192,7 +193,7 @@ MAX_TOOL_OUTPUT_CHARS = 6000
   - `test_output_is_capped_and_marked_truncated` (news with 200 factory rows).
   - `test_step_label_copy`: `step_label("get_stock", {"symbol": "reliance"}) == "Reading RELIANCE"`, `step_label("get_price_history", {"symbol": "TCS", "period": "1y"}) == "Reading TCS prices, 1 year"`, `step_label("get_my_watchlist", {}) == "Reading your watchlist"`.
 - [ ] **Step 2: Run, see them fail.**
-- [ ] **Step 3: Implement** `agent/tools.py`; delete `models/sentiment.py`; remove `yfinance` and `vaderSentiment` from `requirements.txt`, and `requests` if `grep -rn "import requests\|from requests" --include=*.py .` (outside `.venv`) finds nothing.
+- [ ] **Step 3: Implement** `agent/tools.py`; delete `models/sentiment.py`, `agent/agent.py` and `agent/chains.py`; replace `api/routes_chat.py` with a stub that answers every old chat request (`POST /api/chat`, `POST /api/stocks/{ticker}/chat`) with 503 `{"detail": "The assistant is being rebuilt."}` and closes `/ws/chat` (no agent import), and make `tests/test_routes_auth.py`'s chat cases expect that 503; remove `yfinance` and `vaderSentiment` from `requirements.txt`, and `requests` if `grep -rn "import requests\|from requests" --include=*.py .` (outside `.venv`) finds nothing. `prompts.py` keeps its old content until Task 4.
 - [ ] **Step 4: Run, see them pass;** then `python -m pytest -q`.
 - [ ] **Step 5: Commit** `feat(agent): warehouse tools on the platform builders, no live fallback`.
 
@@ -201,7 +202,7 @@ MAX_TOOL_OUTPUT_CHARS = 6000
 **Files:**
 - Create: `agent/llm.py`, `agent/graph.py`, `tests/fakes.py`, `tests/test_graph.py`, `tests/test_llm.py`
 - Rewrite: `prompts.py`
-- Delete: `agent/agent.py`, `agent/chains.py`
+- Modify: `config/settings.py` (delete the module-level `OLLAMA_URL` / `OLLAMA_MODEL` constants), `requirements.txt` (remove `langchain`)
 
 **Interfaces:**
 - Consumes: `Settings` (Task 1), `make_tools` (Task 3).
@@ -222,8 +223,8 @@ async def warm_up(settings: Settings, client: httpx.AsyncClient) -> None
 MAX_TOOL_ROUNDS = 4
 def build_graph(model: BaseChatModel, tools: list[BaseTool]) -> CompiledStateGraph
     # MessagesState; node "agent" = model.bind_tools(tools); node "tools" = ToolNode(tools, handle_tool_errors=True);
-    # tools_condition routing; after MAX_TOOL_ROUNDS tool rounds the agent node is called with tools unbound
-    # (tool_choice none) so it must answer; recursion_limit set accordingly.
+    # tools_condition routing; after MAX_TOOL_ROUNDS tool rounds the agent node calls the model with no tools
+    # bound (Ollama has no tool_choice=none) so it must answer; recursion_limit set accordingly.
 
 # prompts.py
 SYSTEM_PROMPT: str
@@ -234,8 +235,10 @@ def system_prompt(context: dict | None, universe: Universe, today: date) -> str
 
 # tests/fakes.py
 class ScriptedChatModel(BaseChatModel):
-    """Replays a list of AIMessages (content and/or tool_calls), streaming content word by word; bind_tools returns self.
-    Records every input message list it was called with, so tests can assert what the model saw."""
+    """Replays a list of AIMessages (content and/or tool_calls), streaming content word by word.
+    bind_tools returns a bound view that shares the script and the call log. Every call is recorded with its
+    input message list and the tool names bound for it (empty for an unbound call), so tests can assert what
+    the model saw and whether it could call tools."""
 ```
 
 - Prompt content: design §8 "Prompt", in plain words, under 500 words (it is re-read on every slow turn). It must not contain `$`, `confidence`, a US ticker, or a disclaimer instruction (the UI adds *Not financial advice.*).
@@ -251,7 +254,7 @@ class ScriptedChatModel(BaseChatModel):
   - `test_make_chat_model_uses_settings` (model, base_url, keep_alive, num_ctx, reasoning).
   - `test_no_inline_imports_in_agent`: an `ast` scan of `agent/*.py` and `prompts.py` finds no `Import`/`ImportFrom` below module level (Task 6 adds `api/routes_chat.py` to the list once it is rewritten).
 - [ ] **Step 2: Run, see them fail.**
-- [ ] **Step 3: Implement** `agent/llm.py`, `agent/graph.py`, `prompts.py`, `tests/fakes.py`; delete `agent/agent.py`, `agent/chains.py` and the module-level `OLLAMA_URL` / `OLLAMA_MODEL` constants in `config/settings.py`; remove `langchain` (the meta package) from `requirements.txt`. The old HTTP chat routes import `execute_chat` from `agent/agent.py`: until Task 6 rewrites them, `api/routes_chat.py` keeps working by answering every request with 503 `{"detail": "The assistant is being rebuilt."}` (a two-line stub, no agent import), and `tests/test_routes_auth.py`'s chat cases expect that 503.
+- [ ] **Step 3: Implement** `agent/llm.py`, `agent/graph.py`, `prompts.py`, `tests/fakes.py`; delete the module-level `OLLAMA_URL` / `OLLAMA_MODEL` constants in `config/settings.py` (their only caller, `agent/agent.py`, went in Task 3); remove `langchain` (the meta package) from `requirements.txt`. The old chat routes stay the Task 3 stub until Task 6.
 - [ ] **Step 4: Run, see them pass;** then the full suite.
 - [ ] **Step 5: Commit** `feat(agent): LangGraph agent on Ollama with a capped tool loop`.
 
@@ -357,6 +360,7 @@ def make_title(text: str) -> str   # design §7.2 title rule
 
 **Files:**
 - Create: `scripts/chat_smoke.py`, `scripts/golden_questions.json`, `tests/test_ollama_live.py`
+- Modify: `.gitignore` (add `docs/superpowers/reports/*.jsonl`)
 
 **Interfaces:**
 - `python scripts/chat_smoke.py [--only N] [--repeat 2] [--cold]` starts the app **in-process** (uvicorn in a background thread on a free port, dev auth, the real warehouse from `.env`, `create_app(..., tool_observer=...)`), then drives it over real HTTP: a session per question, send, read the stream. `--cold` runs `ollama stop <model>` first. It writes `docs/superpowers/reports/chat-smoke-<timestamp>.jsonl` (one line per event with monotonic ms, plus every raw tool payload from the observer) and prints a table per question: ms to `accepted`, to the first `status`/`step`, to the first `token`, total; tools used vs expected; sources; flags.
@@ -400,8 +404,8 @@ Grok validates each task on `feat/assistant-api` before the next starts. **PASS*
 |---|---|---|
 | 1 Settings | `pytest tests/test_settings.py -q`; the UI repo's contract commit matches design §7–§7.2 | `LLM_PROVIDER=openai` / `groq` give the exact messages; `python -c "from main import create_app"` still imports (nothing removed early) |
 | 2 Store | `pytest tests/test_chat_store.py -q` | bob on alice's id via get/rename/delete/messages/add_message never sees her title; 8 threads × 10 writes → seq 1..80, no `IntegrityError`; cursors `not-base64` and base64 of `no-pipe` raise `BadCursor` |
-| 3 Tools | `pytest tests/test_agent_tools.py -q` | `get_stock` with `AAPL` and `reliance industries` → JSON error, no exception, no network; a null-close factory stock is excluded from a sort (`excluded_missing ≥ 1`); grep tool outputs and source for `$`/`confidence`/`AAPL`/`MSFT`/`yfinance` |
-| 4 Graph | `pytest tests/test_graph.py tests/test_llm.py -q` | an always-tool-calling fake ends with text after 4 rounds, last call without tools, no recursion error; `model_status` with `MockTransport` 500 and `ConnectError` → both false; the old chat routes answer the 503 stub |
+| 3 Tools | `pytest tests/test_agent_tools.py -q`; `python -c "import main"` | `get_stock` with `AAPL` and `reliance industries` → JSON error, no exception, no network; a null-close factory stock is excluded from a sort (`excluded_missing ≥ 1`); grep tool outputs and source for `$`/`confidence`/`AAPL`/`MSFT`/`yfinance`; `agent/agent.py` and `agent/chains.py` are gone and the old chat routes answer the 503 stub |
+| 4 Graph | `pytest tests/test_graph.py tests/test_llm.py -q` | an always-tool-calling fake ends with text after 4 rounds, last call without tools, no recursion error; `model_status` with `MockTransport` 500 and `ConnectError` → both false; the old chat routes still answer the 503 stub; no `OLLAMA_URL`/`OLLAMA_MODEL` constants left |
 | 5 Runner | `pytest tests/test_runner.py tests/test_gate.py -q` | cancel after 3 tokens → stored text is exactly those 3, session claimable, next ticket admitted at once; `ConnectError` then a good second turn; 1 running + 8 waiting → 10th `try_join` is `None`; releasing a waiter lowers the others' `ahead`; split `<think>` tags never leak |
 | 6 Routes | `pytest tests/test_routes_chat.py tests/test_routes_auth.py -q`; `python -c "import main"` | two sends to one chat with a gated fake → the second is 409 before any `text/event-stream` byte; full queue → 429 and an immediate retry after the first run finishes works; `DELETE` without JSON → 415, with `{}` → 204; `POST /api/chat` and `/ws/chat` are gone |
 | 7 Live | see below | |
