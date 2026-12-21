@@ -9,7 +9,7 @@ import logging
 import time
 
 import httpx
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.tool import tool_call
 from langchain_core.outputs import ChatGenerationChunk
 import ollama
@@ -17,7 +17,7 @@ import pytest
 
 from agent.gate import RunGate
 from agent.llm import ModelStatus
-from agent.runner import ChatEvent, TurnRequest, TurnRunner, make_title
+from agent.runner import FOLLOW_UP_REMINDER, ChatEvent, TurnRequest, TurnRunner, make_title
 from agent.tools import ToolContext
 from core.chat_store import DEFAULT_TITLE, ChatStore
 from core.state_store import StateStore
@@ -376,7 +376,25 @@ def test_history_is_last_10_messages_cut_to_2000_with_steps_lines(tmp_path, sett
     assert steps_line == "Steps: Reading RELIANCE"
 
     assert isinstance(sent[-1], HumanMessage)
-    assert sent[-1].content == "Latest question?"
+    assert sent[-1].content == f"Latest question?\n\n{FOLLOW_UP_REMINDER}"
+    # The reminder is for the model only: what is stored (and replayed next turn) is what the user typed.
+    assert store.messages("alice", sess.id)[-2].text == "Latest question?"
+
+
+def test_the_first_question_of_a_chat_carries_no_follow_up_reminder(tmp_path, settings, wh_root, config_root):
+    """Found live: after a RELIANCE answer, "And TCS?" got a made-up TCS table and no tool call about half
+    the time; a short reminder on follow-ups, and a closing rule in the system prompt, made the model look
+    the data up in 20 of 20 samples (9 of 20 without)."""
+    fake = ScriptedChatModel([AIMessage(content="Hello.")])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Say hello"))
+    _assert_ends_with_single_done_or_error(events)
+
+    sent = fake.calls[0].messages
+    assert [type(m) for m in sent] == [SystemMessage, HumanMessage]
+    assert sent[-1].content == "Say hello"
 
 
 def test_think_tags_never_reach_tokens_or_the_store(tmp_path, settings, wh_root, config_root):

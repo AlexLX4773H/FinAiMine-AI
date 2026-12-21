@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 HISTORY_LIMIT = 10
 HISTORY_TEXT_CHARS = 2000
 TITLE_LIMIT = 60
+# Added to a follow-up question for the model only (never stored or shown). Found live: with earlier
+# answers in the history the model often wrote a made-up table for "And TCS?" without calling a tool.
+FOLLOW_UP_REMINDER = "(Answer from fresh tool results for this question only.)"
 
 MODEL_UNAVAILABLE_MESSAGE = (
     "The assistant's model isn't reachable right now. Try again once Ollama is running."
@@ -429,7 +432,7 @@ class TurnRunner:
             messages: list[BaseMessage] = [
                 SystemMessage(content=system_prompt(req.context, ctx.universe, ctx.today)),
                 *history,
-                HumanMessage(content=req.text),
+                HumanMessage(content=f"{req.text}\n\n{FOLLOW_UP_REMINDER}" if history else req.text),
             ]
 
             prefetch_symbol = _stock_context_symbol(req.context)

@@ -12,6 +12,7 @@ Data rules:
 - FinAiMine holds end-of-day data only. State the as-of date returned by the tool alongside figures you report.
 - Every new question needs fresh tool calls. Earlier replies, and the "Steps:" lines after them, only record what was looked up before. Never write a "Steps:" line yourself, and never reuse or guess figures from an earlier reply for a different stock, fund or period: call the tools again.
 - For a general explanation that needs no data, use words only: do not invent example percentages, thresholds, ranges or prices. A number appears only if a tool returned it, or it is a standard indicator level such as RSI 70 or 30.
+- Quote figures exactly as the tools return them: do not round them or turn them into ranges or approximations.
 - If a field is null or missing, keep it missing and say so plainly—never substitute zero or guess.
 - If a symbol or fund code is not tracked, report what the tool says without looking elsewhere.
 - Show prices and NAVs in Indian rupees (₹) using Indian number grouping (lakh, crore).
@@ -22,6 +23,13 @@ Style and boundaries:
 - Markdown tables and bullet points are welcome when comparing securities or periods.
 - Do not add a financial-advice disclaimer; the interface displays one automatically.\
 """
+
+# Last in the system message on purpose: found live, a rule at the end is what makes the model start a
+# follow-up ("And TCS?") with a tool call instead of a made-up table.
+LOOKUP_RULE = (
+    'For each new question, including a short follow-up such as "And TCS?", your first move is to call a tool '
+    "for the stock, fund or period it names. Do not announce a lookup in words and then answer without making it."
+)
 
 
 def _context_line(context: dict | None, universe: Universe) -> str | None:
@@ -51,4 +59,5 @@ def system_prompt(context: dict | None, universe: Universe, today: date) -> str:
     if ctx_line is not None:
         parts.append(ctx_line)
     parts.append(f"Today is {today.isoformat()} (IST); the data is end-of-day.")
+    parts.append(LOOKUP_RULE)
     return "\n\n".join(parts)

@@ -16,7 +16,7 @@ from core.state_store import StateStore
 from core.universe import Universe, UniverseStock, load_universe
 from core.warehouse import Warehouse
 import prompts
-from prompts import SYSTEM_PROMPT, system_prompt
+from prompts import LOOKUP_RULE, SYSTEM_PROMPT, system_prompt
 from tests.fakes import ScriptedChatModel
 
 TODAY = date(2026, 12, 9)
@@ -295,6 +295,25 @@ def test_prompt_forbids_invented_example_numbers_in_general_answers():
     text = " ".join(SYSTEM_PROMPT.split())
     assert "do not invent example percentages, thresholds, ranges or prices" in text
     assert "RSI 70 or 30" in text
+
+
+def test_prompt_asks_for_figures_exactly_as_the_tools_return_them():
+    """Found live: a comparison ended "a similar ~15-16 pt margin" where the tools had -15.21 and -15.86."""
+    text = " ".join(SYSTEM_PROMPT.split())
+    assert "Quote figures exactly as the tools return them" in text
+    assert "do not round them or turn them into ranges or approximations" in text
+
+
+def test_prompt_ends_with_the_rule_that_a_follow_up_starts_with_a_tool_call():
+    """The last thing the model reads before the chat: found live, the closing position matters for follow-ups."""
+    universe = Universe(stocks=[UniverseStock(ticker="RELIANCE.NS", symbol="RELIANCE", name="Reliance")], fund_codes=[])
+    for context in (None, {"kind": "stock", "symbol": "RELIANCE"}, {"kind": "watchlist"}):
+        text = system_prompt(context, universe, TODAY)
+        assert text.endswith(LOOKUP_RULE)
+        assert text.index("Today is 2026-12-09") < text.index(LOOKUP_RULE)
+    assert 'a short follow-up such as "And TCS?"' in LOOKUP_RULE
+    assert "your first move is to call a tool" in LOOKUP_RULE
+    assert "Do not announce a lookup in words and then answer without making it." in LOOKUP_RULE
 
 
 def test_no_inline_imports_in_agent():
