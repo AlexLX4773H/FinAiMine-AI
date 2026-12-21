@@ -275,6 +275,24 @@ def _fund_rows() -> list[dict]:
     return rows
 
 
+def make_news_rows(count: int, *, ticker: str = "RELIANCE.NS", day: str = LAST_SESSION) -> list[dict]:
+    """Generate ``count`` distinct-URL news rows inside the default 7-day window."""
+    return [
+        {
+            "ticker": ticker,
+            "headline": f"Fixture headline {idx:03d} covering market operations and quarterly results",
+            "source": "Fixture Wire",
+            "url": f"https://news.example/bulk/{idx}",
+            "published_at": f"{day}T05:{idx % 60:02d}:00+00:00",
+            "published_at_ist": f"{day}T10:{idx % 60:02d}:{idx % 60:02d}+05:30",
+            "content": f"Detailed report number {idx} on {ticker} quarterly revenue and margins.",
+            "sentiment_compound": 0.25,
+            "sentiment_label": "Bullish",
+        }
+        for idx in range(count)
+    ]
+
+
 def make_warehouse(root: Path) -> None:
     """Write the fixture Delta tables under ``root`` (the warehouse root)."""
     _write(root, "gold_stock_features", _stock_feature_rows(), STOCK_FEATURES_SCHEMA, ["ticker"])
