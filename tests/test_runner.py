@@ -213,6 +213,29 @@ def test_stored_text_equals_streamed_tokens(tmp_path, settings, wh_root, config_
     assert events[-1].data["message"]["text"] == token_text
 
 
+def test_text_before_a_tool_call_is_separated_from_the_answer_that_follows(tmp_path, settings, wh_root, config_root):
+    """Found live: "...let me check whether AAPL is tracked here." and the answer ran together as "here.AAPL"."""
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="Let me check that.",
+                tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="c1")],
+            ),
+            AIMessage(content="RELIANCE closed at a tracked price."),
+        ]
+    )
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Check RELIANCE"))
+    _assert_ends_with_single_done_or_error(events)
+
+    expected = "Let me check that.\n\nRELIANCE closed at a tracked price."
+    assert "".join(ev.data["text"] for ev in events if ev.name == "token") == expected
+    assert store.messages("alice", sess.id)[1].text == expected
+    assert events[-1].data["message"]["text"] == expected
+
+
 def test_sources_are_deduplicated_in_first_seen_order(tmp_path, settings, wh_root, config_root):
     fake = ScriptedChatModel(
         [

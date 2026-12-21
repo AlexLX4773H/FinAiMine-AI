@@ -554,6 +554,11 @@ class TurnRunner:
         if not state.writing_emitted:
             state.writing_emitted = True
             events.append(ChatEvent("status", {"phase": "writing"}))
+            # Text written before a tool call ("Let me check that.") and the answer after it are one
+            # message; without a break they run together ("that.RELIANCE closed...").
+            previous = state.tokens[-1] if state.tokens else ""
+            if previous and not previous[-1].isspace() and not text[0].isspace():
+                text = f"\n\n{text}"
         state.tokens.append(text)
         events.append(ChatEvent("token", {"text": text}))
         return events
