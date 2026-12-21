@@ -3,8 +3,10 @@ from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import replace
 from datetime import date
+import gc
 import json
 import logging
+import time
 
 import httpx
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
@@ -112,6 +114,17 @@ def _assert_ends_with_single_done_or_error(events: list[ChatEvent]) -> None:
     terminal = [ev for ev in events if ev.name in ("done", "error")]
     assert len(terminal) == 1
     assert events[-1].name in ("done", "error")
+
+
+def _assert_gate_clear(gate: RunGate, session_id: str) -> None:
+    assert session_id not in gate._sessions
+    assert gate._active == set()
+    assert list(gate._waiting) == []
+    assert gate.claim_session(session_id) is True
+    gate.release_session(session_id)
+    ticket = gate.try_join()
+    assert ticket is not None
+    ticket.release()
 
 
 def test_event_order_for_a_tool_answer(tmp_path, settings, wh_root, config_root):
@@ -430,6 +443,8 @@ def test_idle_timeout_fires_without_progress_but_not_while_tokens_flow(tmp_path,
     assert events2[-1].data["message"] == "The answer took too long and was stopped."
     assert events2[-1].data["partial"]["status"] == "failed"
     assert events2[-1].data["partial"]["text"] == ""
+    _assert_gate_clear(gate1, sess1.id)
+    _assert_gate_clear(gate2, sess2.id)
 
 
 def test_tool_observer_sees_every_tool_result(tmp_path, settings, wh_root, config_root):
@@ -552,7 +567,7 @@ def test_overall_timeout_stores_partial_as_failed(tmp_path, settings, wh_root, c
         chunk_delay_s=0.1,
     )
     runner, store, gate = _make_runner(
-        tmp_path, run_settings, wh_root, config_root, lambda: infinite_fake
+        tmp_path, run_settings, wh_root, config_root, lambda: infinite_fake, clock=time.monotonic
     )
     sess = store.create_session("alice", None)
 
@@ -571,6 +586,7 @@ def test_overall_timeout_stores_partial_as_failed(tmp_path, settings, wh_root, c
     stored = store.messages("alice", sess.id)
     assert stored[1].status == "failed"
     assert stored[1].text == streamed
+    _assert_gate_clear(gate, sess.id)
 
 
 def test_consumer_cancel_stores_stopped_partial_and_releases_everything(tmp_path, settings, wh_root, config_root):
@@ -623,6 +639,7 @@ def test_consumer_cancel_stores_stopped_partial_and_releases_everything(tmp_path
         events2 = [ev async for ev in runner.run(TurnRequest("alice", sess.id, "After cancel", None), ticket2)]
         _assert_ends_with_single_done_or_error(events2)
         assert events2[-1].name == "done"
+        _assert_gate_clear(gate, sess.id)
 
     asyncio.run(scenario())
 
@@ -780,6 +797,7 @@ def test_generator_exit_on_aclose_stores_stopped_partial_and_releases_everything
         assert next_ticket is not None
         assert [a async for a in next_ticket.wait()] == []
         next_ticket.release()
+        _assert_gate_clear(gate, sess.id)
 
     asyncio.run(scenario())
 
@@ -883,3 +901,96 @@ def test_bad_tool_call_ends_step_failed_and_untracked_tool_ends_done(
     ]
     assert events[-1].data["message"]["steps"] == done_steps
     assert events[-1].data["message"]["sources"] == []
+
+
+def test_slow_consumer_after_token_completes_when_model_already_finished(
+    tmp_path, settings, wh_root, config_root
+):
+    idle_settings = replace(settings, chat_idle_timeout_s=0.3, chat_run_timeout_s=5.0)
+    fake = ScriptedChatModel([AIMessage(content="alpha beta gamma")])
+    runner, store, gate = _make_runner(tmp_path, idle_settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    async def scenario() -> list[ChatEvent]:
+        assert gate.claim_session(sess.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+        events: list[ChatEvent] = []
+        paused = False
+        async for ev in runner.run(TurnRequest("alice", sess.id, "Slow reader", None), ticket):
+            events.append(ev)
+            if ev.name == "token" and not paused:
+                paused = True
+                await asyncio.sleep(0.5)
+        return events
+
+    events = asyncio.run(scenario())
+    _assert_ends_with_single_done_or_error(events)
+    assert events[-1].name == "done"
+    stored = store.messages("alice", sess.id)
+    assert stored[1].status == "complete"
+    assert stored[1].text == "".join(ev.data["text"] for ev in events if ev.name == "token")
+    _assert_gate_clear(gate, sess.id)
+
+
+def test_silent_model_idle_timeout_stores_failed_partial_and_clears_gate(
+    tmp_path, settings, wh_root, config_root
+):
+    idle_settings = replace(settings, chat_idle_timeout_s=0.3, chat_run_timeout_s=5.0)
+    hold = asyncio.Event()
+    fake = ScriptedChatModel([AIMessage(content="Never arrives")], gate=hold)
+    runner, store, gate = _make_runner(tmp_path, idle_settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Silent model"))
+    _assert_ends_with_single_done_or_error(events)
+    assert events[-1].name == "error"
+    assert events[-1].data["code"] == "timeout"
+    assert events[-1].data["message"] == "The answer took too long and was stopped."
+    assert events[-1].data["partial"]["status"] == "failed"
+    stored = store.messages("alice", sess.id)
+    assert stored[1].status == "failed"
+    _assert_gate_clear(gate, sess.id)
+
+
+def test_overall_timeout_while_consumer_paused_ends_timeout_and_clears_gate(
+    tmp_path, settings, wh_root, config_root, caplog
+):
+    run_settings = replace(settings, chat_run_timeout_s=0.3, chat_idle_timeout_s=2.0)
+    fake = ScriptedChatModel([AIMessage(content="one two three four")])
+    runner, store, gate = _make_runner(
+        tmp_path, run_settings, wh_root, config_root, lambda: fake, clock=time.monotonic
+    )
+    sess = store.create_session("alice", None)
+
+    async def scenario() -> list[ChatEvent]:
+        assert gate.claim_session(sess.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+        events: list[ChatEvent] = []
+        paused = False
+        async for ev in runner.run(TurnRequest("alice", sess.id, "Pause past overall", None), ticket):
+            events.append(ev)
+            if ev.name == "token" and not paused:
+                paused = True
+                await asyncio.sleep(0.5)
+        return events
+
+    with caplog.at_level(logging.ERROR, logger="asyncio"):
+        events = asyncio.run(scenario())
+        gc.collect()
+
+    _assert_ends_with_single_done_or_error(events)
+    assert events[-1].name == "error"
+    assert events[-1].data["code"] == "timeout"
+    assert events[-1].data["message"] == "The answer took too long and was stopped."
+    assert events[-1].data["partial"]["status"] == "failed"
+    stored = store.messages("alice", sess.id)
+    assert stored[1].status == "failed"
+    _assert_gate_clear(gate, sess.id)
+    destroyed = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "Task was destroyed but it is pending" in rec.getMessage()
+    ]
+    assert destroyed == []

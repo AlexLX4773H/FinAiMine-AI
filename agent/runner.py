@@ -72,6 +72,7 @@ class _TurnState:
     rounds_after_human: int = 0
     writing_emitted: bool = False
     think_filter: "_ThinkFilter" = field(default_factory=lambda: _ThinkFilter())
+    producer: asyncio.Task[None] | None = None
 
 
 class _ThinkFilter:
@@ -284,6 +285,8 @@ class TurnRunner:
             yield ChatEvent("done", {"message": message_wire(assistant_msg)})
 
         except (asyncio.CancelledError, GeneratorExit):
+            if state.producer is not None:
+                state.producer.cancel()
             if accepted_emitted:
                 try:
                     self._save_assistant(
@@ -325,57 +328,169 @@ class TurnRunner:
             ticket.release()
             self._gate.release_session(req.session_id)
 
+    def _overall_left_s(self, admitted_at: float) -> float:
+        return self._settings.chat_run_timeout_s - (self._clock() - admitted_at)
+
+    def _raise_if_overall_expired(self, admitted_at: float) -> None:
+        if self._overall_left_s(admitted_at) <= 0:
+            raise TimeoutError
+
+    async def _await_budget(
+        self,
+        awaitable: Awaitable[Any],
+        *,
+        admitted_at: float,
+        idle_remaining: list[float],
+    ) -> Any:
+        overall_left = self._overall_left_s(admitted_at)
+        budget = min(idle_remaining[0], overall_left)
+        if budget <= 0:
+            if asyncio.iscoroutine(awaitable):
+                awaitable.close()
+            raise TimeoutError
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        result = await asyncio.wait_for(awaitable, timeout=budget)
+        idle_remaining[0] = max(0.0, idle_remaining[0] - (loop.time() - started))
+        return result
+
+    async def _receive_stream_item(
+        self,
+        queue: asyncio.Queue[tuple[str, Any]],
+        *,
+        admitted_at: float,
+        idle_remaining: list[float],
+    ) -> tuple[str, Any]:
+        self._raise_if_overall_expired(admitted_at)
+        if not queue.empty():
+            return queue.get_nowait()
+        return await self._await_budget(
+            queue.get(),
+            admitted_at=admitted_at,
+            idle_remaining=idle_remaining,
+        )
+
+    async def _pump_graph_stream(
+        self,
+        graph: Any,
+        messages: list[BaseMessage],
+        queue: asyncio.Queue[tuple[str, Any]],
+    ) -> None:
+        try:
+            async for item in graph.astream(
+                {"messages": messages},
+                stream_mode=["messages", "updates"],
+            ):
+                await queue.put(("chunk", item))
+            await queue.put(("end", None))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await queue.put(("error", exc))
+
+    async def _cancel_producer_and_wait(self, producer: asyncio.Task[None] | None) -> None:
+        if producer is None:
+            return
+        if not producer.done():
+            producer.cancel()
+        try:
+            await producer
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+        except Exception:
+            logger.exception("Graph producer failed while stopping")
+
     async def _execute_admitted(
         self, req: TurnRequest, user_msg_id: str, state: _TurnState
     ) -> AsyncIterator[ChatEvent]:
-        loop = asyncio.get_running_loop()
-        idle_s = self._settings.chat_idle_timeout_s
+        idle_remaining = [self._settings.chat_idle_timeout_s]
+        admitted_at = self._clock()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        producer: asyncio.Task[None] | None = None
 
-        async with asyncio.timeout(self._settings.chat_run_timeout_s):
-            async with asyncio.timeout(idle_s) as idle_cm:
-                def reset_idle() -> None:
-                    idle_cm.reschedule(loop.time() + idle_s)
+        def reset_idle() -> None:
+            idle_remaining[0] = self._settings.chat_idle_timeout_s
 
-                status = await self._status_probe()
-                reset_idle()
-                if not status.loaded:
-                    yield ChatEvent("status", {"phase": "loading_model"})
+        try:
+            status = await self._await_budget(
+                self._status_probe(),
+                admitted_at=admitted_at,
+                idle_remaining=idle_remaining,
+            )
+            reset_idle()
+            if not status.loaded:
+                yield ChatEvent("status", {"phase": "loading_model"})
 
-                ctx = self._tool_context(req.username)
-                tools = make_tools(ctx)
-                history = _build_history(self._store, req.username, req.session_id, user_msg_id)
-                messages: list[BaseMessage] = [
-                    SystemMessage(content=system_prompt(req.context, ctx.universe, ctx.today)),
-                    *history,
-                    HumanMessage(content=req.text),
-                ]
+            ctx = self._tool_context(req.username)
+            tools = make_tools(ctx)
+            history = _build_history(self._store, req.username, req.session_id, user_msg_id)
+            messages: list[BaseMessage] = [
+                SystemMessage(content=system_prompt(req.context, ctx.universe, ctx.today)),
+                *history,
+                HumanMessage(content=req.text),
+            ]
 
-                prefetch_symbol = _stock_context_symbol(req.context)
-                if prefetch_symbol is not None:
-                    async for event in self._run_prefetch(prefetch_symbol, tools, messages, state):
-                        yield event
-                    reset_idle()
-
-                graph = build_graph(self._model_factory(), tools)
-                yield ChatEvent("status", {"phase": "thinking"})
-
-                async for mode, data in graph.astream(
-                    {"messages": messages},
-                    stream_mode=["messages", "updates"],
+            prefetch_symbol = _stock_context_symbol(req.context)
+            if prefetch_symbol is not None:
+                async for event in self._run_prefetch(
+                    prefetch_symbol,
+                    tools,
+                    messages,
+                    state,
+                    admitted_at=admitted_at,
+                    idle_remaining=idle_remaining,
                 ):
-                    if mode == "messages":
-                        events, active = self._handle_message_chunk(data, state)
-                    elif mode == "updates":
-                        events, active = self._handle_updates(data, state)
-                    else:
-                        continue
-                    if active:
-                        reset_idle()
-                    for event in events:
-                        yield event
-
-                for event in self._flush_tokens(state):
                     yield event
+                reset_idle()
+
+            graph = build_graph(self._model_factory(), tools)
+            yield ChatEvent("status", {"phase": "thinking"})
+
+            producer = asyncio.create_task(self._pump_graph_stream(graph, messages, queue))
+            state.producer = producer
+
+            while True:
+                kind, payload = await self._receive_stream_item(
+                    queue,
+                    admitted_at=admitted_at,
+                    idle_remaining=idle_remaining,
+                )
+                if kind == "end":
+                    break
+                if kind == "error":
+                    raise payload
+                if kind != "chunk":
+                    continue
+                mode, data = payload
+                if mode == "messages":
+                    events, active = self._handle_message_chunk(data, state)
+                elif mode == "updates":
+                    events, active = self._handle_updates(data, state)
+                else:
+                    continue
+                if active:
+                    reset_idle()
+                for event in events:
+                    yield event
+
+            await producer
+            for event in self._flush_tokens(state):
+                yield event
+        except TimeoutError:
+            await self._cancel_producer_and_wait(producer)
+            raise
+        except (asyncio.CancelledError, GeneratorExit):
+            if producer is not None:
+                producer.cancel()
+            raise
+        except Exception:
+            await self._cancel_producer_and_wait(producer)
+            raise
+        finally:
+            if producer is not None and not producer.done():
+                producer.cancel()
 
     async def _run_prefetch(
         self,
@@ -383,6 +498,9 @@ class TurnRunner:
         tools: list[BaseTool],
         messages: list[BaseMessage],
         state: _TurnState,
+        *,
+        admitted_at: float,
+        idle_remaining: list[float],
     ) -> AsyncIterator[ChatEvent]:
         prefetch_id = uuid4().hex
         prefetch_args = {"symbol": symbol}
@@ -392,7 +510,11 @@ class TurnRunner:
         yield ChatEvent("step", dict(running_step))
 
         get_stock_tool = next(t for t in tools if t.name == "get_stock")
-        raw_output = await asyncio.to_thread(get_stock_tool.invoke, prefetch_args)
+        raw_output = await self._await_budget(
+            asyncio.to_thread(get_stock_tool.invoke, prefetch_args),
+            admitted_at=admitted_at,
+            idle_remaining=idle_remaining,
+        )
         if self._tool_observer is not None:
             self._tool_observer("get_stock", dict(prefetch_args), raw_output)
 
