@@ -608,16 +608,17 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         """Get the latest NIFTY 50 level, market breadth, top gainers, losers, delivery spikes, most covered stocks, sentiment, and model summary. Prices are in rupees; null means FinAiMine has no value."""
         ov = build_market_overview(ctx.warehouse, ctx.universe, ctx.settings)
 
-        def _top_estimate(item: Any) -> dict[str, Any]:
+        def _top_estimate(item: Any) -> dict[str, Any] | None:
             detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, item.symbol)
-            model = detail.model if detail is not None else None
+            if detail is None or detail.model is None:
+                return None
             return {
                 "symbol": item.symbol,
                 "name": item.name,
                 "predicted_return_pct": item.predicted_return_pct,
                 "implied_close": item.implied_close,
-                "baseline_return_pct": model.baseline_return_pct if model is not None else None,
-                "beats_baseline": model.beats_baseline if model is not None else True,
+                "baseline_return_pct": detail.model.baseline_return_pct,
+                "beats_baseline": detail.model.beats_baseline,
             }
 
         movers_out: dict[str, Any] = {
@@ -647,8 +648,8 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                 "rows_beating": ov.model.rows_beating,
                 "test_direction_accuracy_pct": ov.model.test_direction_accuracy_pct,
                 "baseline_direction_accuracy_pct": ov.model.baseline_direction_accuracy_pct,
-                "top_up": [_top_estimate(e) for e in ov.model.top_up],
-                "top_down": [_top_estimate(e) for e in ov.model.top_down],
+                "top_up": [est for e in ov.model.top_up if (est := _top_estimate(e)) is not None],
+                "top_down": [est for e in ov.model.top_down if (est := _top_estimate(e)) is not None],
             },
         }
         return _serialise(

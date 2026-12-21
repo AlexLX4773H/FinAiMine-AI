@@ -296,6 +296,14 @@ def test_no_dollar_no_confidence_no_us_defaults(ctx):
         assert "yfinance" not in raw.lower()
         assert "AAPL" not in raw and "MSFT" not in raw
 
+    # Untracked errors may name the caller's symbol, but still carry no $, confidence, yfinance, or MSFT.
+    for bad in ("AAPL", "reliance industries"):
+        err_raw = _call(ctx, "get_stock", {"symbol": bad})[0]
+        assert "$" not in err_raw
+        assert "confidence" not in err_raw.lower()
+        assert "yfinance" not in err_raw.lower()
+        assert "MSFT" not in err_raw
+
 
 def test_watchlist_tool_reads_only_this_user(ctx):
     ctx.state_store.put(
@@ -359,8 +367,8 @@ def test_watchlist_tool_survives_a_malformed_value(ctx, tmp_path, bad_value):
     assert data["note"] == "No watchlist saved yet."
 
 
-def test_output_is_capped_and_marked_truncated(wh_root, config_root, tmp_path):
-    _write(wh_root, "silver_news", make_news_rows(200), NEWS_SCHEMA, ["ticker"])
+def _bulk_news_ctx(wh_root, config_root, tmp_path, *, headline_pad: int) -> ToolContext:
+    _write(wh_root, "silver_news", make_news_rows(200, headline_pad=headline_pad), NEWS_SCHEMA, ["ticker"])
     settings = load_settings(
         {
             "FINAIMINE_AUTH_MODE": "dev",
@@ -372,15 +380,27 @@ def test_output_is_capped_and_marked_truncated(wh_root, config_root, tmp_path):
     wh = Warehouse(wh_root)
     uni = load_universe(config_root, wh)
     store = StateStore(tmp_path / "user_state.db")
-    news_ctx = ToolContext(
+    return ToolContext(
         warehouse=wh, universe=uni, settings=settings, state_store=store, username="alice", today=TODAY
     )
 
+
+def test_output_is_capped_and_marked_truncated(wh_root, config_root, tmp_path):
+    news_ctx = _bulk_news_ctx(wh_root, config_root, tmp_path, headline_pad=14)
+    raw, data = _call(news_ctx, "get_news", {"days": 30, "limit": 10})
+    assert len(raw) <= MAX_TOOL_OUTPUT_CHARS
+    assert data["truncated"] is True
+    assert data["total"] == 200
+    assert 0 < len(data["items"]) < 10  # items were dropped by the 6000-character cap
+
+
+def test_get_news_clamps_limit_to_10(wh_root, config_root, tmp_path):
+    news_ctx = _bulk_news_ctx(wh_root, config_root, tmp_path, headline_pad=0)
     raw, data = _call(news_ctx, "get_news", {"days": 30, "limit": 200})
     assert len(raw) <= MAX_TOOL_OUTPUT_CHARS
     assert data["truncated"] is True
     assert data["total"] == 200
-    assert len(data["items"]) <= 10
+    assert len(data["items"]) == 10
 
 
 def test_step_label_copy():
@@ -484,3 +504,20 @@ def test_screen_filters_and_compare_and_news_and_funds_edge_cases(ctx):
     assert step_label("get_news", {}) == "Reading market news"
     assert step_label("get_funds", {"codes": ["120716"]}) == "Reading funds (120716)"
     assert step_label("unknown_tool", {}) == "Running unknown_tool"
+
+
+def test_market_overview_omits_top_estimate_when_model_is_missing(ctx, monkeypatch):
+    real_build_detail = tools_mod.build_detail
+
+    def detail_without_model(wh, uni, settings, symbol):
+        detail = real_build_detail(wh, uni, settings, symbol)
+        if symbol == "RELIANCE" and detail is not None:
+            return detail.model_copy(update={"model": None})
+        if symbol == "TCS":
+            return None
+        return detail
+
+    monkeypatch.setattr(tools_mod, "build_detail", detail_without_model)
+    _, ov_data = _call(ctx, "get_market_overview")
+    assert ov_data["model"]["top_up"] == []
+    assert ov_data["model"]["top_down"] == []

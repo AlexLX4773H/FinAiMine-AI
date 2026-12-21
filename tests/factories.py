@@ -275,12 +275,19 @@ def _fund_rows() -> list[dict]:
     return rows
 
 
-def make_news_rows(count: int, *, ticker: str = "RELIANCE.NS", day: str = LAST_SESSION) -> list[dict]:
+def make_news_rows(
+    count: int,
+    *,
+    ticker: str = "RELIANCE.NS",
+    day: str = LAST_SESSION,
+    headline_pad: int = 14,
+) -> list[dict]:
     """Generate ``count`` distinct-URL news rows inside the default 7-day window."""
+    filler = " quarterly financial performance update" * headline_pad
     return [
         {
             "ticker": ticker,
-            "headline": f"Fixture headline {idx:03d} covering market operations and quarterly results",
+            "headline": f"Fixture headline {idx:03d} covering market operations{filler}",
             "source": "Fixture Wire",
             "url": f"https://news.example/bulk/{idx}",
             "published_at": f"{day}T05:{idx % 60:02d}:00+00:00",
