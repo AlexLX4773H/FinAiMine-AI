@@ -5,16 +5,19 @@ import json
 import time
 from collections.abc import Callable
 
+import anyio
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 from langchain_core.messages.tool import tool_call
 from starlette.websockets import WebSocketDisconnect
 
 from agent.gate import RunGate
-from agent.runner import TurnRequest
+from agent.runner import ChatEvent, TurnRequest, TurnRunner
 from api.chat_schemas import ChatMessageOut, ChatSessionDetailOut, ChatSessionOut, ChatSessionsOut, ChatStatusOut
+from api.deps import get_turn_runner
 from api.routes_chat import PendingTurn
 from config.settings import load_settings
 from core.auth import SessionChecker
@@ -489,25 +492,178 @@ def test_a_client_that_hangs_up_stops_the_answer_and_frees_the_chat(tmp_path, wh
     assert asyncio.run(scenario()) == "done"
 
 
+def post_scope(path: str, body: bytes) -> dict:
+    """An ASGI scope for a JSON POST, with the spec version uvicorn reports (disconnects arrive via receive)."""
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+    }
+
+
+async def assert_chat_and_slot_are_free(client: httpx.AsyncClient, session_id: str, other_id: str) -> None:
+    """No garbage collection, no waiting: another chat is admitted at once (a queue of 0 answers 429 if the
+    one run slot were still held) and the hung-up chat is not 409."""
+    other = await client.post(f"/api/chat/sessions/{other_id}/messages", json={"text": "Is the slot free?"})
+    assert other.status_code == 200, other.text
+    assert parse_sse(other.text)[-1][0] == "done"
+    same = await client.post(f"/api/chat/sessions/{session_id}/messages", json={"text": "Is the chat free?"})
+    assert same.status_code == 200, same.text
+    assert parse_sse(same.text)[-1][0] == "done"
+
+
+def test_a_hang_up_right_after_the_body_frees_the_chat_and_the_slot(tmp_path, wh_root, config_root, models):
+    app = build_app(tmp_path, wh_root, config_root, models, CHAT_MAX_CONCURRENT_RUNS="1", CHAT_MAX_QUEUE="0")
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+            sid = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            other = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            body = json.dumps({"text": "Tell me a story"}).encode()
+            script = [{"type": "http.request", "body": body, "more_body": False}]
+
+            async def receive() -> dict:
+                return script.pop(0) if script else {"type": "http.disconnect"}  # gone before the first byte
+
+            async def send_(message: dict) -> None:
+                pass
+
+            path = f"/api/chat/sessions/{sid}/messages"
+            await asyncio.wait_for(app(post_scope(path, body), receive, send_), 10)
+
+            stored = app.state.chat_store.messages("dev", sid)
+            assert [(m.role, m.status) for m in stored] == [("user", "complete"), ("assistant", "stopped")]
+            await assert_chat_and_slot_are_free(client, sid, other)
+
+    asyncio.run(scenario())
+
+
+def test_a_hang_up_while_the_response_is_backed_up_frees_the_chat_and_the_slot(
+    tmp_path, wh_root, config_root, models
+):
+    app = build_app(tmp_path, wh_root, config_root, models, CHAT_MAX_CONCURRENT_RUNS="1", CHAT_MAX_QUEUE="0")
+    words = [f"w{i}" for i in range(400)]
+
+    async def scenario() -> None:
+        stalled, held, never = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        # A fast burst of tokens, with the model parked after 200 pieces so the run is mid-answer.
+        models.push(
+            ScriptedChatModel(
+                [AIMessage(content=" ".join(words))], gate=never, started=held, hold_after_chunks=200
+            )
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+            sid = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            other = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            body = json.dumps({"text": "Count for me"}).encode()
+            hang_up = asyncio.Event()
+            script = [{"type": "http.request", "body": body, "more_body": False}]
+
+            async def receive() -> dict:
+                if script:
+                    return script.pop(0)
+                await hang_up.wait()
+                return {"type": "http.disconnect"}
+
+            async def send_(message: dict) -> None:
+                if message["type"] == "http.response.body":
+                    stalled.set()
+                    await never.wait()  # a client that stopped reading: the server's send never returns
+
+            path = f"/api/chat/sessions/{sid}/messages"
+            turn = asyncio.create_task(app(post_scope(path, body), receive, send_))
+            await asyncio.wait_for(stalled.wait(), 10)
+            await asyncio.wait_for(held.wait(), 10)
+            await asyncio.sleep(0.1)  # settle: lets the stalled send back the event pipeline up
+            hang_up.set()
+            try:
+                await asyncio.wait_for(turn, 10)
+            except BaseExceptionGroup as noise:
+                # FastAPI's own teardown, when its keep-alive pump was mid-send to a client that left.
+                # uvicorn logs it after the client is gone; it is not ours and must be nothing else.
+                assert noise.split(anyio.BrokenResourceError)[1] is None
+
+            stored = app.state.chat_store.messages("dev", sid)
+            assert [(m.role, m.status) for m in stored] == [("user", "complete"), ("assistant", "stopped")]
+            assert stored[1].text.startswith("w0 w1")
+            await assert_chat_and_slot_are_free(client, sid, other)
+
+    asyncio.run(scenario())
+
+
+def test_a_turn_dropped_before_the_stream_starts_is_released(tmp_path, wh_root, config_root, models):
+    app = build_app(tmp_path, wh_root, config_root, models, CHAT_MAX_CONCURRENT_RUNS="1", CHAT_MAX_QUEUE="0")
+
+    def runner_is_down() -> TurnRunner:
+        raise HTTPException(503, "No runner.")
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+            sid = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            other = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            url = f"/api/chat/sessions/{sid}/messages"
+            # begin_turn has already claimed the chat and joined the queue when this later dependency refuses.
+            app.dependency_overrides[get_turn_runner] = runner_is_down
+            refused = await client.post(url, json={"text": "Never starts"})
+            assert (refused.status_code, refused.json()) == (503, {"detail": "No runner."})
+            del app.dependency_overrides[get_turn_runner]
+            assert app.state.chat_store.messages("dev", sid) == []  # the runner never ran
+            await assert_chat_and_slot_are_free(client, sid, other)
+
+    asyncio.run(scenario())
+
+
 def test_a_turn_that_never_started_is_released_exactly_once():
     gate = RunGate(max_concurrent=1, max_queue=0)
     assert gate.claim_session("s1")
     ticket = gate.try_join()
     assert ticket is not None
     turn = PendingTurn(gate=gate, ticket=ticket, request=TurnRequest("dev", "s1", "hi", None))
-    turn.abandon()
-    turn.abandon()
+    asyncio.run(turn.finish())
+    asyncio.run(turn.finish())
     assert gate.claim_session("s1") is True and gate.try_join() is not None  # both are free again
 
-    # Once the runner owns the turn, the abandon backstop leaves it alone.
-    gate = RunGate(max_concurrent=1, max_queue=0)
-    assert gate.claim_session("s2")
-    ticket = gate.try_join()
-    turn = PendingTurn(gate=gate, ticket=ticket, request=TurnRequest("dev", "s2", "hi", None))
-    turn.started = True
-    turn.abandon()
-    assert gate.claim_session("s2") is False
-    assert gate.try_join() is None
+
+def test_finishing_a_started_turn_closes_the_runner_stream_and_leaves_the_release_to_it():
+    closed: list[str] = []
+
+    async def parked_stream():  # a runner stream suspended at a yield, as when a client hangs up
+        try:
+            yield ChatEvent("status", {"phase": "thinking"})
+        finally:
+            closed.append("closed")
+
+    class Runner:
+        def run(self, request: TurnRequest, ticket) -> object:
+            return parked_stream()
+
+    async def scenario() -> None:
+        gate = RunGate(max_concurrent=1, max_queue=0)
+        assert gate.claim_session("s2")
+        ticket = gate.try_join()
+        turn = PendingTurn(gate=gate, ticket=ticket, request=TurnRequest("dev", "s2", "hi", None))
+        events = turn.start(Runner())
+        assert (await events.__anext__()).name == "status"
+        await turn.finish()
+        await turn.finish()  # closing twice is harmless
+        assert closed == ["closed"]
+        # The stream stands in for the runner, which does the releasing: finish itself released nothing.
+        assert gate.claim_session("s2") is False
+        assert gate.try_join() is None
+
+    asyncio.run(scenario())
 
 
 # ---- status, CORS and the removed routes -------------------------------------------------------

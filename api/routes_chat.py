@@ -4,8 +4,9 @@ Every body that leaves here is built by ``core.chat_wire`` (or by the runner, wh
 functions), so the stream and the REST routes can't drift apart.
 """
 
-from collections.abc import AsyncIterator
-from contextlib import aclosing
+import asyncio
+import logging
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import asdict, dataclass
 from typing import Annotated
 
@@ -16,7 +17,7 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from agent.gate import RunGate, Ticket
 from agent.llm import model_status
-from agent.runner import TurnRequest, TurnRunner
+from agent.runner import ChatEvent, TurnRequest, TurnRunner
 from api.chat_schemas import (
     ChatContextIn,
     ChatSessionDetailOut,
@@ -44,6 +45,9 @@ from core.chat_store import BadCursor, ChatStore, SessionRecord
 from core.chat_wire import message_wire, session_wire
 from core.universe import Universe
 
+logger = logging.getLogger(__name__)
+
+CLOSE_TIMEOUT_S = 5.0  # closing a finished or parked stream takes microseconds; this only bounds a stuck one
 NO_SUCH_CHAT = "No such chat."
 CHAT_BUSY = "This chat is already answering."
 ASSISTANT_BUSY = "The assistant is busy. Try again in a minute."
@@ -155,22 +159,43 @@ def delete_session(session_id: str, user: CurrentUser, store: Store) -> Response
 class PendingTurn:
     """A turn that passed every check and holds the chat's claim and a place in the run queue.
 
-    ``TurnRunner.run`` releases both when it finishes, is cancelled or fails, so once the endpoint
-    marks the turn ``started`` the runner is the only owner. ``abandon`` is the backstop for a turn
-    that never got that far (the response was dropped before its first step); it does nothing
-    otherwise, so the claim can't be released twice.
+    ``TurnRunner.run`` releases both in its ``finally``, so the runner is the one owner of a turn
+    that started. FastAPI does not always finish the endpoint's generator when a client hangs up
+    (the producer task can be cancelled while it is blocked sending, leaving the generator
+    suspended at a ``yield`` until garbage collection), so the endpoint hands the runner's event
+    stream to this object and ``finish``, which ``begin_turn`` calls when the request ends, closes
+    it. Closing runs the runner's ``finally`` (stores ``stopped``, releases the claim and the ticket)
+    and does nothing if the run already ended. A turn whose stream never began is released here instead.
     """
 
     gate: RunGate
     ticket: Ticket
     request: TurnRequest
-    started: bool = False
+    events: AsyncGenerator[ChatEvent, None] | None = None
 
-    def abandon(self) -> None:
-        if self.started:
-            return
+    def start(self, runner: TurnRunner) -> AsyncGenerator[ChatEvent, None]:
+        """Create the runner's event stream. The caller iterates it at once, with no ``await`` in between,
+        so the runner's ``try`` is entered before anything can cancel this request."""
+        self.events = runner.run(self.request, self.ticket)
+        return self.events
+
+    def _release(self) -> None:
         self.ticket.release()
         self.gate.release_session(self.request.session_id)
+
+    async def finish(self) -> None:
+        """End the turn: close the runner's stream, or release a turn that never started."""
+        if self.events is None:
+            self._release()
+            return
+        try:
+            await asyncio.wait_for(self.events.aclose(), CLOSE_TIMEOUT_S)
+        except Exception:
+            # Closing is synchronous work in the runner, so this is a stream that is still running or
+            # stuck. A leaked claim would lock the chat and the model slot until restart; release
+            # both (idempotent for the ticket) rather than risk that.
+            logger.exception("Could not close the turn for session %s; releasing it", self.request.session_id)
+            self._release()
 
 
 async def begin_turn(
@@ -204,7 +229,7 @@ async def begin_turn(
     try:
         yield turn
     finally:
-        turn.abandon()
+        await turn.finish()
 
 
 @router.post(
@@ -224,10 +249,9 @@ async def send_message(
 ) -> AsyncIterator[ServerSentEvent]:
     """Answer one question as ``text/event-stream``. FastAPI adds the headers and the keep-alives.
 
-    A client that hangs up cancels this generator; the runner stores the partial answer as
-    ``stopped`` and releases the chat and the queue place itself.
+    A client that hangs up ends the request; the runner stores the partial answer as ``stopped`` and
+    releases the chat and the queue place (see ``PendingTurn``).
     """
-    turn.started = True
-    async with aclosing(runner.run(turn.request, turn.ticket)) as events:
-        async for event in events:
-            yield ServerSentEvent(event=event.name, data=event.data)
+    # Closed by ``begin_turn`` when the request ends, whether this generator finished or was left behind.
+    async for event in turn.start(runner):
+        yield ServerSentEvent(event=event.name, data=event.data)
