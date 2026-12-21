@@ -3,7 +3,6 @@ import re
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
 
 from config.settings import load_settings
 from core.auth import SessionChecker
@@ -13,8 +12,8 @@ UI_ORIGIN = "http://casaos.local:5173"
 FOREIGN_ORIGIN = "http://evil.example"
 WORKSPACE = "http://workspace.test:8090"
 
-PATH_PARAMS = {"symbol": "RELIANCE", "ticker": "RELIANCE", "code": "120716", "key": "prefs"}
-WRITE_METHODS = {"POST", "PUT", "PATCH"}
+PATH_PARAMS = {"symbol": "RELIANCE", "ticker": "RELIANCE", "code": "120716", "key": "prefs", "session_id": "abc"}
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
 def whoami(request: httpx.Request) -> httpx.Response:
@@ -35,6 +34,8 @@ def build_client(wh_root, config_root, tmp_path, handler) -> TestClient:
             "DELTA_WAREHOUSE_PATH": str(wh_root),
             "CONFIG_STORE_PATH": str(config_root),
             "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
+            "CHAT_WARMUP": "false",
         }
     )
     checker = SessionChecker(WORKSPACE, transport=httpx.MockTransport(handler))
@@ -104,6 +105,17 @@ def test_every_api_route_requires_sign_in(session_client, client):
     assert len(documented) >= 15
     assert not any(path.startswith("/api/dashboard") for _, path in documented)
     assert ("PUT", "/api/me/state/{key}") in documented
+    # Every chat route, every write included, is in the walk below.
+    assert {
+        ("GET", "/api/chat/status"),
+        ("GET", "/api/chat/sessions"),
+        ("POST", "/api/chat/sessions"),
+        ("GET", "/api/chat/sessions/{session_id}"),
+        ("PATCH", "/api/chat/sessions/{session_id}"),
+        ("DELETE", "/api/chat/sessions/{session_id}"),
+        ("POST", "/api/chat/sessions/{session_id}/messages"),
+    } <= documented
+    assert not any(path in ("/api/chat", "/api/stocks/{ticker}/chat") for _, path in documented)
 
     session_client.cookies.set("finaimine_session", "stale")  # a cookie the workspace answers 401 for
     for method, path in sorted(documented):
@@ -135,76 +147,14 @@ def test_the_old_surface_is_gone(session_client):
     assert session_client.get("/api/health").json() == {"status": "healthy"}
 
 
-def ws_headers(cookie: str | None = None, origin: str | None = None) -> dict[str, str]:
-    headers = {}
-    if cookie is not None:
-        headers["Cookie"] = f"finaimine_session={cookie}"
-    if origin is not None:
-        headers["Origin"] = origin
-    return headers
-
-
-def ws_close(client: TestClient, headers: dict[str, str]) -> tuple[int, str | None]:
-    """Connect, try to chat and wait for the server to hang up; return (code, reason)."""
-    with pytest.raises(WebSocketDisconnect) as closed:
-        with client.websocket_connect("/ws/chat", headers=headers) as ws:
-            ws.send_json({"message": "hi"})
-            ws.receive_json()
-    return closed.value.code, closed.value.reason
-
-
-def test_ws_chat_requires_sign_in(session_client):
-    assert ws_close(session_client, ws_headers())[0] == 1008
-
-
-def test_ws_chat_bad_cookie_is_1008(session_client):
-    assert ws_close(session_client, ws_headers(cookie="bad"))[0] == 1008
-
-
-def test_ws_chat_foreign_origin_is_1008_even_with_a_good_cookie(session_client):
-    assert ws_close(session_client, ws_headers(cookie="good", origin=FOREIGN_ORIGIN))[0] == 1008
-
-
-def test_ws_chat_good_cookie_and_ui_origin_closes_1013(session_client):
-    assert ws_close(session_client, ws_headers(cookie="good", origin=UI_ORIGIN)) == (
-        1013,
-        "The assistant is being rebuilt.",
-    )
-
-
-def test_ws_chat_good_cookie_from_its_own_origin_closes_1013(session_client):
-    assert ws_close(session_client, ws_headers(cookie="good", origin="http://testserver")) == (
-        1013,
-        "The assistant is being rebuilt.",
-    )
-
-
-def test_ws_chat_without_an_origin_header_closes_1013(session_client):
-    # Only browsers can ride a user's cookie cross-site, and they always send Origin.
-    assert ws_close(session_client, ws_headers(cookie="good")) == (
-        1013,
-        "The assistant is being rebuilt.",
-    )
-
-
-def test_ws_chat_workspace_down_is_1011(session_client):
-    assert ws_close(session_client, ws_headers(cookie="boom", origin=UI_ORIGIN))[0] == 1011
-
-
-def test_ws_chat_dev_mode_closes_1013(client):
-    assert ws_close(client, ws_headers()) == (1013, "The assistant is being rebuilt.")
-
-
-def test_ws_chat_dev_mode_still_checks_the_origin(client):
-    assert ws_close(client, ws_headers(origin=FOREIGN_ORIGIN))[0] == 1008
-
-
 # ---- every cookie-authenticated write: JSON only, from an allowed Origin ------------------
 
 JSON_WRITES = [
     ("PUT", "/api/me/state/prefs", b'{"value": ["A"], "version": 0}'),
-    ("POST", "/api/chat", b'{"message": "hi"}'),
-    ("POST", "/api/stocks/RELIANCE/chat", b'{"message": "hi"}'),
+    ("POST", "/api/chat/sessions", b"{}"),
+    ("PATCH", "/api/chat/sessions/abc", b'{"title": "Renamed"}'),
+    ("DELETE", "/api/chat/sessions/abc", b"{}"),
+    ("POST", "/api/chat/sessions/abc/messages", b'{"text": "hi"}'),
 ]
 GOOD = {"Cookie": "finaimine_session=good"}
 
@@ -246,13 +196,15 @@ def test_sign_in_is_checked_before_the_write_rules(session_client, method, path,
     ("method", "path", "body", "expected_status"),
     [
         ("PUT", "/api/me/state/prefs", b'{"value": ["A"], "version": 0}', 200),
-        ("POST", "/api/chat", b'{"message": "hi"}', 503),
-        ("POST", "/api/stocks/RELIANCE/chat", b'{"message": "hi"}', 503),
+        ("POST", "/api/chat/sessions", b"{}", 201),
+        ("PATCH", "/api/chat/sessions/abc", b'{"title": "Renamed"}', 404),
+        ("DELETE", "/api/chat/sessions/abc", b"{}", 404),
+        ("POST", "/api/chat/sessions/abc/messages", b'{"text": "hi"}', 404),
     ],
 )
 def test_json_write_from_the_ui_origin_is_served(session_client, method, path, body, expected_status):
     headers = {**GOOD, "Content-Type": "application/json", "Origin": UI_ORIGIN}
     response = write(session_client, method, path, body, headers)
     assert response.status_code == expected_status
-    if expected_status == 503:
-        assert response.json() == {"detail": "The assistant is being rebuilt."}
+    if expected_status == 404:  # past the sign-in and Origin checks, then no such chat
+        assert response.json() == {"detail": "No such chat."}

@@ -451,6 +451,8 @@ def world_client(tmp_path, rows: list[dict]) -> TestClient:
             "DELTA_WAREHOUSE_PATH": str(wh_root),
             "CONFIG_STORE_PATH": str(config_root),
             "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
+            "CHAT_WARMUP": "false",
         }
     )
     client = TestClient(create_app(settings))
@@ -536,6 +538,8 @@ def test_news_requires_login(wh_root, config_root, tmp_path):
             "DELTA_WAREHOUSE_PATH": str(wh_root),
             "CONFIG_STORE_PATH": str(config_root),
             "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
+            "CHAT_WARMUP": "false",
         }
     )
     response = TestClient(create_app(settings, session_checker=_NobodySignedIn())).get("/api/news")

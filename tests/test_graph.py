@@ -282,8 +282,14 @@ def test_prompt_has_no_dollar_confidence_or_us_ticker():
 
 def test_no_inline_imports_in_agent():
     agent_dir = BASE_DIR / "agent"
-    files = [*sorted(agent_dir.glob("*.py")), Path(prompts.__file__).resolve()]
-    assert len(files) >= 4
+    api_dir = BASE_DIR / "api"
+    files = [
+        *sorted(agent_dir.glob("*.py")),
+        Path(prompts.__file__).resolve(),
+        api_dir / "routes_chat.py",
+        api_dir / "chat_schemas.py",
+    ]
+    assert len(files) >= 6
     for path in files:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         top_ids = {id(node) for node in tree.body}

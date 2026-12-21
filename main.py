@@ -3,17 +3,29 @@ FinAiMine-AI — FastAPI Application Entry Point
 LangChain Agent + FastAPI Backend for Stock Market Analysis & ML Predictions
 """
 
+import asyncio
 import logging
-from contextlib import asynccontextmanager
+from collections.abc import Callable
+from contextlib import asynccontextmanager, suppress
+
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from langchain_core.language_models.chat_models import BaseChatModel
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 import uvicorn
 
+from agent.gate import RunGate
+from agent.llm import make_chat_model, model_status, warm_up
+from agent.runner import ToolObserver, TurnRunner
+from agent.tools import ToolContext
+from api.deps import today_ist
 from config.settings import Settings, load_settings
 from core.auth import SessionChecker
+from core.chat_store import ChatStore
 from core.state_store import StateStore
+from core.universe import load_universe
 from core.warehouse import Warehouse
 from api.routes_me import router as me_router
 from api.routes_index import router as index_router
@@ -61,7 +73,16 @@ def create_app(
     session_checker: SessionChecker | None = None,
     warehouse: Warehouse | None = None,
     state_store: StateStore | None = None,
+    tool_observer: ToolObserver | None = None,
+    model_factory: Callable[[], BaseChatModel] | None = None,
+    ollama_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
+    """Build the app. The last three arguments are test seams; production passes none of them.
+
+    ``tool_observer`` sees every tool call the assistant makes, ``model_factory`` replaces the
+    Ollama chat model, and ``ollama_client`` replaces the shared HTTP client for the status route,
+    the run probe and the warm-up (the app never closes a client it was given).
+    """
     settings = settings or load_settings()
     if settings.auth_mode == "dev":
         logger.warning(DEV_MODE_WARNING)
@@ -69,13 +90,33 @@ def create_app(
     if session_checker is None and settings.auth_mode == "session":
         owned_checker = session_checker = SessionChecker(settings.workspace_url)
 
+    owned_ollama: httpx.AsyncClient | None = None
+
+    def shared_ollama() -> httpx.AsyncClient:
+        """The one Ollama client: the injected one, or one made on first use and closed at shutdown."""
+        nonlocal owned_ollama
+        if ollama_client is not None:
+            return ollama_client
+        if owned_ollama is None:
+            owned_ollama = httpx.AsyncClient()
+        return owned_ollama
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         logger.info("FinAiMine-AI service is starting up on %s:%d...", settings.host, settings.port)
-        yield
-        if owned_checker is not None:
-            owned_checker.close()
-        logger.info("FinAiMine-AI service is shutting down...")
+        warm_task = asyncio.create_task(warm_up(settings, shared_ollama())) if settings.chat_warmup else None
+        try:
+            yield
+        finally:
+            if warm_task is not None:
+                warm_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await warm_task
+            if owned_ollama is not None:
+                await owned_ollama.aclose()
+            if owned_checker is not None:
+                owned_checker.close()
+            logger.info("FinAiMine-AI service is shutting down...")
 
     # Every endpoint except /api/health needs a signed-in user, and the interactive docs can't, so
     # they are served in dev mode only.
@@ -98,12 +139,35 @@ def create_app(
         settings.state_db_path.parent.mkdir(parents=True, exist_ok=True)
         state_store = StateStore(settings.state_db_path)
     app.state.state_store = state_store
+    app.state.chat_store = ChatStore(settings.chat_db_path)
+    app.state.run_gate = RunGate(settings.chat_max_concurrent_runs, settings.chat_max_queue)
+    app.state.ollama_client = shared_ollama
+
+    def tool_context(username: str) -> ToolContext:
+        return ToolContext(
+            warehouse=app.state.warehouse,
+            universe=load_universe(settings.config_store_path, app.state.warehouse),
+            settings=settings,
+            state_store=app.state.state_store,
+            username=username,
+            today=today_ist(),
+        )
+
+    app.state.turn_runner = TurnRunner(
+        store=app.state.chat_store,
+        gate=app.state.run_gate,
+        settings=settings,
+        model_factory=model_factory or (lambda: make_chat_model(settings)),
+        tool_context=tool_context,
+        status_probe=lambda: model_status(settings, shared_ollama()),
+        tool_observer=tool_observer,
+    )
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.ui_origins),
         allow_credentials=True,
-        allow_methods=["GET", "PUT", "POST"],
+        allow_methods=["GET", "PUT", "POST", "PATCH", "DELETE"],
         allow_headers=["Content-Type"],
     )
     app.add_middleware(PrivateNoStore)

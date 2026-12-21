@@ -19,8 +19,7 @@ Every endpoint except `GET /api/health` needs a signed-in user. The contract for
 - `GET /api/news`
 - `GET /api/search`
 - `GET /api/me/state/{key}`, `PUT /api/me/state/{key}`
-- `POST /api/chat`, `POST /api/stocks/{ticker}/chat`
-- `WebSocket /ws/chat` (needs the session cookie and an allowed `Origin`; closes with 1008 when either is missing and 1011 when sign-in can't be checked)
+- `GET /api/chat/status`, `GET`/`POST /api/chat/sessions`, `GET`/`PATCH`/`DELETE /api/chat/sessions/{id}`, and `POST /api/chat/sessions/{id}/messages` (answers as `text/event-stream`); the old `POST /api/chat`, `POST /api/stocks/{ticker}/chat` and `WebSocket /ws/chat` are removed
 
 The old dashboard routes and the `/` status payload are gone, and no API route fetches from yfinance or invents a value. The chat agent is not part of that clean-up yet: its tools still default to US tickers (`AAPL`, `MSFT`) and keep their own yfinance fallbacks and placeholder values until the Assistant plan reworks them.
 
@@ -48,7 +47,7 @@ Set these in `.env` (see `.env.example` for placeholders):
 ## Deploy
 
 - **One host name.** Serve the UI, this API and the Data workspace under one host name (for example behind one reverse proxy, on different paths or ports). The workspace's `finaimine_session` cookie is scoped to its host, so with different host names the browser never sends it here and every request is a 401.
-- **`UI_ORIGINS`** must list the UI's exact origin, `scheme://host:port` in lower case (a default `:80` or `:443` is left out). It drives CORS and the `Origin` check on every write (`PUT /api/me/state/{key}`, both chat POSTs) and on `/ws/chat`. In session mode the service logs a warning at startup when it is empty; that is only right when the UI is served from this service's own origin. Behind a TLS-terminating proxy the service sees its own requests as `http`, so a browser's `https://...` Origin never equals "this service's own origin" and is refused unless it is listed. Also start uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy ip>` so it trusts the proxy's `X-Forwarded-Proto` and sees the real scheme.
+- **`UI_ORIGINS`** must list the UI's exact origin, `scheme://host:port` in lower case (a default `:80` or `:443` is left out). It drives CORS and the `Origin` check on every write (`PUT /api/me/state/{key}` and every chat write). In session mode the service logs a warning at startup when it is empty; that is only right when the UI is served from this service's own origin. Behind a TLS-terminating proxy the service sees its own requests as `http`, so a browser's `https://...` Origin never equals "this service's own origin" and is refused unless it is listed. Also start uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy ip>` so it trusts the proxy's `X-Forwarded-Proto` and sees the real scheme.
 - **Python 3.12** (the code needs at least 3.10).
 - **`STATE_DB_PATH`** must point at persistent, writable, local storage, not a network share: saved UI state is a SQLite database in WAL mode.
 - **Never use dev mode when deployed.** `FINAIMINE_AUTH_MODE=dev` signs everyone in as an admin and serves the API docs; the service logs a warning at startup when it is on.

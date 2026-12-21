@@ -375,6 +375,8 @@ def _bulk_news_ctx(wh_root, config_root, tmp_path, *, headline_pad: int) -> Tool
             "DELTA_WAREHOUSE_PATH": str(wh_root),
             "CONFIG_STORE_PATH": str(config_root),
             "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
+            "CHAT_WARMUP": "false",
         }
     )
     wh = Warehouse(wh_root)
@@ -456,8 +458,6 @@ def test_no_inline_imports_in_tools():
             if isinstance(node, (ast.Import, ast.ImportFrom)) and id(node) not in top_ids
         ]
         assert nested_imports == [], module.__name__
-    routes_source = Path(routes_chat.__file__).read_text(encoding="utf-8")
-    assert "agent" not in routes_source
 
 
 def test_price_history_null_latest_close_and_empty_history(ctx):

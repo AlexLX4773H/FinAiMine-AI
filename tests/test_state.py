@@ -43,6 +43,8 @@ def state_client(wh_root, config_root, state_path) -> TestClient:
             "DELTA_WAREHOUSE_PATH": str(wh_root),
             "CONFIG_STORE_PATH": str(config_root),
             "STATE_DB_PATH": str(state_path),
+            "CHAT_DB_PATH": str(state_path.parent / "chat.db"),
+            "CHAT_WARMUP": "false",
         }
     )
     checker = SessionChecker(WORKSPACE, transport=httpx.MockTransport(_whoami))

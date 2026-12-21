@@ -81,8 +81,16 @@ def test_bad_auth_mode_rejected():
         load_settings({"FINAIMINE_AUTH_MODE": "open"})
 
 
+def chat_paths(tmp_path) -> dict[str, str]:
+    """Where an app built in these tests keeps its databases: never the repo's own state/ folder."""
+    return {
+        "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+        "CHAT_DB_PATH": str(tmp_path / "state" / "chat.db"),
+    }
+
+
 def test_health_is_public(tmp_path):
-    client = TestClient(create_app(load_settings({**DEV, "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db")})))
+    client = TestClient(create_app(load_settings({**DEV, **chat_paths(tmp_path)})))
     response = client.get("/api/health")
     assert response.status_code == 200
     assert response.json() == {"status": "healthy"}
@@ -90,12 +98,12 @@ def test_health_is_public(tmp_path):
 
 def test_dev_mode_warns_at_startup(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="FinAiMine-AI"):
-        create_app(load_settings({**DEV, "STATE_DB_PATH": str(tmp_path / "state.db")}))
+        create_app(load_settings({**DEV, **chat_paths(tmp_path)}))
     assert "everyone is signed in as admin" in caplog.text
 
 
 def test_session_mode_does_not_warn_about_dev_mode(tmp_path, caplog):
-    env = {"WORKSPACE_URL": "http://workspace.test", "UI_ORIGINS": "http://ui.test", "STATE_DB_PATH": str(tmp_path / "s.db")}
+    env = {"WORKSPACE_URL": "http://workspace.test", "UI_ORIGINS": "http://ui.test", **chat_paths(tmp_path)}
     with caplog.at_level(logging.WARNING, logger="FinAiMine-AI"):
         create_app(load_settings(env))
     assert "everyone is signed in" not in caplog.text

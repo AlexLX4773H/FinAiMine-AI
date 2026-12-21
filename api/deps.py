@@ -4,11 +4,15 @@ import logging
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+import httpx
 from fastapi import HTTPException, Request
 from starlette.requests import HTTPConnection
 
+from agent.gate import RunGate
+from agent.runner import TurnRunner
 from config.settings import Settings
 from core.auth import SESSION_COOKIE, User, WorkspaceUnavailable
+from core.chat_store import ChatStore
 from core.state_store import StateStore
 from core.universe import Universe, load_universe
 from core.warehouse import Warehouse
@@ -28,6 +32,23 @@ def get_state_store(request: Request) -> StateStore:
     return request.app.state.state_store
 
 
+def get_chat_store(request: Request) -> ChatStore:
+    return request.app.state.chat_store
+
+
+def get_run_gate(request: Request) -> RunGate:
+    return request.app.state.run_gate
+
+
+def get_turn_runner(request: Request) -> TurnRunner:
+    return request.app.state.turn_runner
+
+
+def get_ollama_client(request: Request) -> httpx.AsyncClient:
+    """The one Ollama client the status route, the run probe and the warm-up share."""
+    return request.app.state.ollama_client()
+
+
 def get_universe(request: Request) -> Universe:
     settings = get_settings(request)
     return load_universe(settings.config_store_path, get_warehouse(request))
@@ -36,7 +57,7 @@ def get_universe(request: Request) -> Universe:
 def current_user(request: HTTPConnection) -> User:
     """The signed-in user. A plain ``def``, so FastAPI runs the blocking check in its threadpool.
 
-    Takes an ``HTTPConnection`` so the chat websocket can reuse the same check as the HTTP routes.
+    Takes an ``HTTPConnection``, the base of both ``Request`` and ``WebSocket``.
     """
     if get_settings(request).auth_mode == "dev":
         return User("dev", "admin")
