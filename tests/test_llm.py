@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 
 import httpx
@@ -185,6 +186,26 @@ def test_warm_up_posts_generate_and_swallows_errors(caplog):
     with caplog.at_level(logging.WARNING):
         asyncio.run(run_warm(fail_handler))
     assert caplog.records
+
+
+def test_warm_up_loads_the_model_with_the_chat_context_size():
+    """Ollama reloads a model whose context size differs, so a warm-up at its default size is a wasted load
+    followed by a second one on the first question."""
+    settings = load_settings({**DEV, "OLLAMA_NUM_CTX": "8192"})
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"done": True})
+
+    async def run_warm() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await warm_up(settings, client)
+
+    asyncio.run(run_warm())
+    assert len(bodies) == 1
+    assert bodies[0]["options"] == {"num_ctx": 8192}
+    assert make_chat_model(settings).num_ctx == bodies[0]["options"]["num_ctx"]
 
 
 def test_legacy_ollama_constants_and_langchain_meta_removed():

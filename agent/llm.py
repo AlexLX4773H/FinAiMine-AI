@@ -113,7 +113,11 @@ async def model_status(settings: Settings, client: httpx.AsyncClient) -> ModelSt
 
 
 async def warm_up(settings: Settings, client: httpx.AsyncClient) -> None:
-    """Send an empty generate request so Ollama loads the configured model; logs and swallows errors."""
+    """Send an empty generate request so Ollama loads the configured model; logs and swallows errors.
+
+    The request carries the chat model's ``num_ctx``: Ollama reloads a model whose context size differs,
+    so a warm-up at its default size would load the model twice (and the 128k default needs far more memory).
+    """
     if settings.llm_provider != "ollama":
         return
     base = settings.ollama_url.rstrip("/")
@@ -124,6 +128,7 @@ async def warm_up(settings: Settings, client: httpx.AsyncClient) -> None:
                 "model": settings.ollama_model,
                 "prompt": "",
                 "keep_alive": settings.ollama_keep_alive,
+                "options": {"num_ctx": settings.ollama_num_ctx},
             },
             timeout=settings.chat_idle_timeout_s,
         )
