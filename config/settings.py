@@ -19,10 +19,6 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_PORTS = {"http": 80, "https": 443}
 load_dotenv(BASE_DIR / ".env")
 
-# Ollama / LLM config read by the chat agent (agent/agent.py). Everything else comes from load_settings().
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:8b")
-
 
 @dataclass(frozen=True)
 class Settings:

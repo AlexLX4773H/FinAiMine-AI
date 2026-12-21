@@ -1,0 +1,295 @@
+import ast
+import asyncio
+import json
+import re
+from datetime import date
+from pathlib import Path
+
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.messages.tool import tool_call
+import pytest
+
+from agent.graph import MAX_TOOL_ROUNDS, build_graph
+from agent.tools import ToolContext, make_tools
+from config.settings import BASE_DIR
+from core.state_store import StateStore
+from core.universe import Universe, UniverseStock, load_universe
+from core.warehouse import Warehouse
+import prompts
+from prompts import SYSTEM_PROMPT, system_prompt
+from tests.fakes import ScriptedChatModel
+
+TODAY = date(2026, 12, 9)
+FORBIDDEN_US_TICKERS = ("AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "NVDA", "TSLA", "META", "SPY", "QQQ")
+
+
+@pytest.fixture
+def tool_ctx(settings, wh_root, config_root, tmp_path) -> ToolContext:
+    wh = Warehouse(wh_root)
+    uni = load_universe(config_root, wh)
+    store = StateStore(tmp_path / "user_state.db")
+    return ToolContext(
+        warehouse=wh,
+        universe=uni,
+        settings=settings,
+        state_store=store,
+        username="alice",
+        today=TODAY,
+    )
+
+
+def test_graph_answers_without_tools(tool_ctx):
+    tools = make_tools(tool_ctx)
+    fake = ScriptedChatModel([AIMessage(content="FinAiMine tracks NSE Nifty 50 stocks.")])
+    graph = build_graph(fake, tools)
+
+    result = graph.invoke({"messages": [HumanMessage(content="What do you track?")]})
+
+    assert result["messages"][-1].content == "FinAiMine tracks NSE Nifty 50 stocks."
+    assert len(fake.calls) == 1
+    assert fake.calls[0].tools == [t.name for t in tools]
+
+
+def test_graph_runs_a_tool_then_answers(tool_ctx):
+    tools = make_tools(tool_ctx)
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="call_rel")],
+            ),
+            AIMessage(content="RELIANCE closed at ₹2,936.25 on 2026-12-09."),
+        ]
+    )
+    graph = build_graph(fake, tools)
+
+    result = graph.invoke({"messages": [HumanMessage(content="How did RELIANCE close?")]})
+
+    tool_messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert len(tool_messages) == 1
+    payload = json.loads(tool_messages[0].content)
+    assert payload["source"]
+    assert payload["as_of"] == "2026-12-09"
+    assert payload["close"] == 2936.25
+    assert result["messages"][-1].content == "RELIANCE closed at ₹2,936.25 on 2026-12-09."
+    assert len(fake.calls) == 2
+    assert any(isinstance(m, ToolMessage) for m in fake.calls[1].messages)
+
+
+def test_bad_tool_call_becomes_a_failed_step_and_the_run_continues(tool_ctx):
+    tools = make_tools(tool_ctx)
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="does_not_exist", args={"symbol": "RELIANCE"}, id="bad_1")],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_stock", args={"wrong_param": 123}, id="bad_2")],
+            ),
+            AIMessage(content="I could not retrieve that with those tool arguments."),
+        ]
+    )
+    graph = build_graph(fake, tools)
+
+    result = graph.invoke({"messages": [HumanMessage(content="Check RELIANCE")]})
+
+    tool_messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert len(tool_messages) == 2
+    assert all(m.status == "error" for m in tool_messages)
+    assert tool_messages[0].tool_call_id == "bad_1"
+    assert tool_messages[1].tool_call_id == "bad_2"
+    assert result["messages"][-1].content == "I could not retrieve that with those tool arguments."
+    assert len(fake.calls) == 3
+
+
+class _AlwaysToolCallingFake(ScriptedChatModel):
+    """Emits a tool call whenever tools are bound, and answers with text when unbound."""
+
+    def _next_step(self, messages):
+        self._state.calls.append(self._record_call(messages))
+        if self._bound_tools:
+            idx = len(self._state.calls)
+            return AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id=f"loop_{idx}")],
+            )
+        return AIMessage(content="Reached tool limit; here is the summary.")
+
+
+def test_tool_rounds_are_capped(tool_ctx):
+    tools = make_tools(tool_ctx)
+    fake = _AlwaysToolCallingFake()
+    graph = build_graph(fake, tools)
+
+    result = graph.invoke({"messages": [HumanMessage(content="Keep checking RELIANCE")]})
+
+    tool_messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert MAX_TOOL_ROUNDS == 4
+    assert len(tool_messages) == MAX_TOOL_ROUNDS
+    assert len(fake.calls) == MAX_TOOL_ROUNDS + 1
+    assert all(call.tools for call in fake.calls[:-1])
+    assert fake.calls[-1].tools == []
+    assert result["messages"][-1].content == "Reached tool limit; here is the summary."
+
+
+def test_tool_cap_stops_even_if_unbound_model_returns_tool_call(tool_ctx):
+    tools = make_tools(tool_ctx)
+    tool_msg = AIMessage(
+        content="Stopped.",
+        tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="tc")],
+    )
+    fake = ScriptedChatModel([tool_msg] * 8)
+    graph = build_graph(fake, tools)
+
+    result = graph.invoke({"messages": [HumanMessage(content="Loop forever")]})
+
+    tool_messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert len(tool_messages) == MAX_TOOL_ROUNDS
+    assert len(fake.calls) == MAX_TOOL_ROUNDS + 1
+    assert fake.calls[-1].tools == []
+
+
+def test_round_count_resets_after_last_human_message(tool_ctx):
+    tools = make_tools(tool_ctx)
+    fake = _AlwaysToolCallingFake()
+    graph = build_graph(fake, tools)
+
+    prior_turn = [
+        HumanMessage(content="First question"),
+        AIMessage(
+            content="",
+            tool_calls=[tool_call(name="get_stock", args={"symbol": "TCS"}, id="old_1")],
+        ),
+        ToolMessage(content='{"close": 3800}', name="get_stock", tool_call_id="old_1"),
+        AIMessage(
+            content="",
+            tool_calls=[tool_call(name="get_stock", args={"symbol": "TCS"}, id="old_2")],
+        ),
+        ToolMessage(content='{"close": 3800}', name="get_stock", tool_call_id="old_2"),
+        AIMessage(content="TCS closed at 3800."),
+        HumanMessage(content="Second question"),
+    ]
+    result = graph.invoke({"messages": prior_turn})
+
+    new_tool_messages = [m for m in result["messages"][len(prior_turn) :] if isinstance(m, ToolMessage)]
+    assert len(new_tool_messages) == MAX_TOOL_ROUNDS
+    assert len(fake.calls) == MAX_TOOL_ROUNDS + 1
+    assert fake.calls[-1].tools == []
+
+
+def test_graph_streams_chunks_and_updates(tool_ctx):
+    tools = make_tools(tool_ctx)
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="stream_1")],
+            ),
+            AIMessage(
+                content="RELIANCE closed higher today.",
+                additional_kwargs={"reasoning_content": "Checking close price."},
+            ),
+        ]
+    )
+    graph = build_graph(fake, tools)
+
+    async def collect():
+        token_pieces: list[str] = []
+        reasoning_pieces: list[str] = []
+        updates: list[tuple[str, dict]] = []
+        async for mode, data in graph.astream(
+            {"messages": [HumanMessage(content="Check RELIANCE")]},
+            stream_mode=["messages", "updates"],
+        ):
+            if mode == "messages":
+                msg, _meta = data
+                if isinstance(msg, AIMessageChunk):
+                    reasoning = msg.additional_kwargs.get("reasoning_content")
+                    if isinstance(reasoning, str) and reasoning:
+                        reasoning_pieces.append(reasoning)
+                    if isinstance(msg.content, str) and msg.content:
+                        token_pieces.append(msg.content)
+            elif mode == "updates":
+                for node_name, node_update in data.items():
+                    updates.append((node_name, node_update))
+        return token_pieces, reasoning_pieces, updates
+
+    token_pieces, reasoning_pieces, updates = asyncio.run(collect())
+    assert len(token_pieces) >= 2
+    assert "".join(token_pieces) == "RELIANCE closed higher today."
+    assert "".join(reasoning_pieces) == "Checking close price."
+    assert [name for name, _ in updates] == ["agent", "tools", "agent"]
+    assert updates[0][1]["messages"][0].tool_calls == [
+        {"name": "get_stock", "args": {"symbol": "RELIANCE"}, "id": "stream_1", "type": "tool_call"}
+    ]
+    assert isinstance(updates[1][1]["messages"][0], ToolMessage)
+
+
+def test_system_prompt_context_lines():
+    universe = Universe(
+        stocks=[
+            UniverseStock(ticker="RELIANCE.NS", symbol="RELIANCE", name="Reliance Industries Ltd"),
+            UniverseStock(ticker="TCS.NS", symbol="TCS", name="Tata Consultancy Services"),
+        ],
+        fund_codes=["120716"],
+    )
+
+    stock_prompt = system_prompt({"kind": "stock", "symbol": "reliance.ns"}, universe, TODAY)
+    assert stock_prompt.startswith(SYSTEM_PROMPT)
+    assert "The user is asking about RELIANCE (Reliance Industries Ltd)." in stock_prompt
+    assert "Today is 2026-12-09 (IST); the data is end-of-day." in stock_prompt
+
+    watchlist_prompt = system_prompt({"kind": "watchlist"}, universe, TODAY)
+    assert watchlist_prompt.startswith(SYSTEM_PROMPT)
+    assert "The user is asking about their watchlist: call get_my_watchlist first." in watchlist_prompt
+    assert "Today is 2026-12-09 (IST); the data is end-of-day." in watchlist_prompt
+
+    funds_prompt = system_prompt({"kind": "funds"}, universe, TODAY)
+    assert funds_prompt.startswith(SYSTEM_PROMPT)
+    assert "The user is asking about mutual funds." in funds_prompt
+    assert "Today is 2026-12-09 (IST); the data is end-of-day." in funds_prompt
+
+    none_prompt = system_prompt(None, universe, TODAY)
+    assert none_prompt.startswith(SYSTEM_PROMPT)
+    assert "The user is asking about" not in none_prompt
+    assert "Today is 2026-12-09 (IST); the data is end-of-day." in none_prompt
+
+
+def test_prompt_has_no_dollar_confidence_or_us_ticker():
+    universe = Universe(
+        stocks=[UniverseStock(ticker="RELIANCE.NS", symbol="RELIANCE", name="Reliance Industries Ltd")],
+        fund_codes=["120716"],
+    )
+    variants = [
+        SYSTEM_PROMPT,
+        system_prompt(None, universe, TODAY),
+        system_prompt({"kind": "stock", "symbol": "RELIANCE"}, universe, TODAY),
+        system_prompt({"kind": "watchlist"}, universe, TODAY),
+        system_prompt({"kind": "funds"}, universe, TODAY),
+    ]
+    for text in variants:
+        assert "$" not in text
+        assert "confidence" not in text.lower()
+        for ticker in FORBIDDEN_US_TICKERS:
+            assert not re.search(rf"\b{ticker}\b", text), f"Unexpected US ticker {ticker} in prompt"
+        assert len(text.split()) < 500
+    assert not hasattr(prompts, "STOCK_CONTEXT_PROMPT")
+    assert not hasattr(prompts, "DASHBOARD_SUMMARY_PROMPT")
+    assert not hasattr(prompts, "PREDICTION_DISCLAIMER")
+
+
+def test_no_inline_imports_in_agent():
+    agent_dir = BASE_DIR / "agent"
+    files = [*sorted(agent_dir.glob("*.py")), Path(prompts.__file__).resolve()]
+    assert len(files) >= 4
+    for path in files:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        top_ids = {id(node) for node in tree.body}
+        nested_imports = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and id(node) not in top_ids
+        ]
+        assert nested_imports == [], f"Inline import in {path}"
