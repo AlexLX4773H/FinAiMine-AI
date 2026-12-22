@@ -73,7 +73,7 @@ Set these in `.env` for local runs (see [`.env.example`](.env.example)), or in `
 
 1. **Ollama on the host:** ensure Ollama is running (`ollama serve`) with the configured model pulled (`ollama pull qwen3.5:latest`).
 2. **FinAiMine-Data:** start the Data stack (`FinAiMine-Data/deploy/casaos`) first so the `finaimine-net` network, `finaimine_finaimine-warehouse` / `finaimine_finaimine-config` volumes, and `finaimine-jobs` (`http://finaimine-jobs:8090`) exist.
-3. **FinAiMine-AI:** copy [`deploy/.env.example`](deploy/.env.example) to `deploy/.env`. Both `FINAIMINE_WAREHOUSE_DIR` and `FINAIMINE_CONFIG_DIR` are empty by default so Compose mounts the Data stack's external volumes; leave them empty for that setup, or set host directory paths (commented Windows and Linux examples are in the file) to bind-mount them instead. Then start the container from `deploy/`:
+3. **FinAiMine-AI:** copy [`deploy/.env.example`](deploy/.env.example) to `deploy/.env`. Both `FINAIMINE_WAREHOUSE_DIR` and `FINAIMINE_CONFIG_DIR` are empty by default so Compose mounts the Data stack's external volumes; leave them empty for that setup, or set host directory paths (commented Windows and Linux examples are in the file) to bind-mount them instead. Use the same warehouse and config mounts as the Data stack. For example, if Data uses `C:/FinAiMine/delta_warehouse`, set that same `FINAIMINE_WAREHOUSE_DIR` in AI and set `DELTA_WAREHOUSE_PATH` to it for host runs. Compare the sources for `/data/delta_warehouse` with `docker inspect` if dates differ. Then start the container from `deploy/`:
 
    ```bash
    cd deploy
