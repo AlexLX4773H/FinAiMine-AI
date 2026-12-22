@@ -86,7 +86,8 @@ def _breadth(rows: list[StockRow]) -> Breadth:
     return Breadth(
         up=up,
         down=down,
-        unchanged=len(rows) - up - down,  # exactly 0, or null
+        unchanged=sum(r.ret_1d_pct == 0 for r in rows),
+        missing=sum(r.ret_1d_pct is None for r in rows),
         delivery_spikes=sum(1 for r in rows if r.delivery_spike),
     )
 

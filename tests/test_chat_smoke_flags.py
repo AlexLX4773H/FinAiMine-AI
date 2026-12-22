@@ -440,6 +440,15 @@ def test_a_model_estimate_must_come_with_its_baseline_and_whether_it_beats_it():
     assert check_turn(ESTIMATE, _turn(none_text), [empty]).hard == []
 
 
+def test_missing_return_count_is_grounded_by_breadth_even_when_movers_are_empty():
+    market = _call("get_market_overview", {"breadth": {"missing": 48}, "movers": {"gainers": []}})
+    question = Question(id=1, text="Market breadth?", expect=("get_market_overview",))
+    for n in (48, 47):
+        events = _turn(f"Missing returns for {n} stocks.", tools=("get_market_overview",))
+        flags = check_turn(question, events, [market])
+        assert any("count" in flag for flag in flags.soft) == (n == 47)
+
+
 def test_soft_flags_count_mismatch_wrong_tool_and_missing_as_of_date():
     screen = _call(
         "screen_stocks",

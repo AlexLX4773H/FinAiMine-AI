@@ -56,7 +56,7 @@ def test_shape_as_of_and_source(client):
 
 def test_breadth_counts(client):
     # RELIANCE is up; TCS is flat (0.0 exactly); INFY has no close and HDFCBANK has no rows (both null).
-    assert overview(client)["breadth"] == {"up": 1, "down": 0, "unchanged": 3, "delivery_spikes": 1}
+    assert overview(client)["breadth"] == {"up": 1, "down": 0, "unchanged": 1, "missing": 2, "delivery_spikes": 1}
 
 
 def test_gainers_first_is_reliance(client):
@@ -465,7 +465,7 @@ def test_empty_warehouse_gives_nulls_and_zeros_not_an_error(tmp_path):
     result = build_market_overview(wh, uni, settings)
     assert result.as_of is None
     assert result.nifty.close is None and result.nifty.bars_1y == []
-    assert result.breadth.model_dump() == {"up": 0, "down": 0, "unchanged": 1, "delivery_spikes": 0}
+    assert result.breadth.model_dump() == {"up": 0, "down": 0, "unchanged": 0, "missing": 1, "delivery_spikes": 0}
     assert result.movers.gainers == [] and result.movers.most_news == []
     assert [e.symbol for e in result.map] == ["RELIANCE"]
     assert result.sentiment.daily_14 == [] and result.model.as_of_date is None
