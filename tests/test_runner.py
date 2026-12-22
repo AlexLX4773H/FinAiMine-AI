@@ -291,6 +291,163 @@ def test_loading_model_status_when_not_loaded(tmp_path, settings, wh_root, confi
     assert phases == ["loading_model", "thinking", "writing"]
 
 
+def test_cold_model_delays_thinking_until_first_model_chunk(tmp_path, settings, wh_root, config_root):
+    chunk_gate = asyncio.Event()
+    model_called = asyncio.Event()
+    fake = ScriptedChatModel(
+        [AIMessage(content="Loaded now.")],
+        gate=chunk_gate,
+        started=model_called,
+    )
+    runner, store, gate = _make_runner(
+        tmp_path, settings, wh_root, config_root, lambda: fake, loaded=False, available=True
+    )
+    sess = store.create_session("alice", None)
+
+    async def scenario() -> list[ChatEvent]:
+        assert gate.claim_session(sess.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+        seen: list[ChatEvent] = []
+
+        async def consume() -> None:
+            async for ev in runner.run(TurnRequest("alice", sess.id, "Ping", None), ticket):
+                seen.append(ev)
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(model_called.wait(), 5)
+        await asyncio.sleep(0.02)
+
+        assert [ev.data["phase"] for ev in seen if ev.name == "status"] == ["loading_model"]
+        assert not any(ev.name == "token" for ev in seen)
+
+        chunk_gate.set()
+        await asyncio.wait_for(task, 5)
+        return seen
+
+    events = asyncio.run(scenario())
+    _assert_ends_with_single_done_or_error(events)
+    summary = [
+        (ev.name, ev.data.get("phase")) if ev.name == "status" else ev.name
+        for ev in events
+    ]
+    loading_idx = summary.index(("status", "loading_model"))
+    thinking_idx = summary.index(("status", "thinking"))
+    first_token_idx = summary.index("token")
+    assert loading_idx < thinking_idx < first_token_idx
+    assert [ev.data["phase"] for ev in events if ev.name == "status"] == [
+        "loading_model",
+        "thinking",
+        "writing",
+    ]
+
+
+def test_cold_model_with_prefetch_keeps_loading_row_open_until_first_chunk(
+    tmp_path, settings, wh_root, config_root
+):
+    chunk_gate = asyncio.Event()
+    model_called = asyncio.Event()
+    fake = ScriptedChatModel(
+        [AIMessage(content="RELIANCE is at ₹2,936.25.")],
+        gate=chunk_gate,
+        started=model_called,
+    )
+    runner, store, gate = _make_runner(
+        tmp_path, settings, wh_root, config_root, lambda: fake, loaded=False, available=True
+    )
+    ctx = {"kind": "stock", "symbol": "RELIANCE"}
+    sess = store.create_session("alice", ctx)
+
+    async def scenario() -> list[ChatEvent]:
+        assert gate.claim_session(sess.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+        seen: list[ChatEvent] = []
+
+        async def consume() -> None:
+            async for ev in runner.run(TurnRequest("alice", sess.id, "How is it?", ctx), ticket):
+                seen.append(ev)
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(model_called.wait(), 5)
+        await asyncio.sleep(0.02)
+
+        assert [ev.data["state"] for ev in seen if ev.name == "step"] == ["running", "done"]
+        assert [ev.data["phase"] for ev in seen if ev.name == "status"] == ["loading_model"]
+        assert seen[-1].name == "status" and seen[-1].data["phase"] == "loading_model"
+
+        chunk_gate.set()
+        await asyncio.wait_for(task, 5)
+        return seen
+
+    events = asyncio.run(scenario())
+    _assert_ends_with_single_done_or_error(events)
+    assert [ev.data["phase"] for ev in events if ev.name == "status"] == [
+        "loading_model",
+        "thinking",
+        "writing",
+    ]
+    prefetch_done_idx = next(i for i, ev in enumerate(events) if ev.name == "step" and ev.data["state"] == "done")
+    loading_idx = next(i for i, ev in enumerate(events) if ev.name == "status" and ev.data["phase"] == "loading_model")
+    thinking_idx = next(i for i, ev in enumerate(events) if ev.name == "status" and ev.data["phase"] == "thinking")
+    assert prefetch_done_idx < loading_idx < thinking_idx
+    assert any(isinstance(m, ToolMessage) and m.name == "get_stock" for m in fake.calls[0].messages)
+
+
+def test_cold_model_tool_call_delays_thinking_until_first_chunk(tmp_path, settings, wh_root, config_root):
+    chunk_gate = asyncio.Event()
+    model_called = asyncio.Event()
+    fake = ScriptedChatModel(
+        [
+            ScriptedStep(
+                message=AIMessage(
+                    content="",
+                    tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="c1")],
+                ),
+                gate=chunk_gate,
+                started=model_called,
+            ),
+            AIMessage(content="Checked."),
+        ]
+    )
+    runner, store, gate = _make_runner(
+        tmp_path, settings, wh_root, config_root, lambda: fake, loaded=False, available=True
+    )
+    sess = store.create_session("alice", None)
+
+    async def scenario() -> list[ChatEvent]:
+        assert gate.claim_session(sess.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+        seen: list[ChatEvent] = []
+
+        async def consume() -> None:
+            async for ev in runner.run(TurnRequest("alice", sess.id, "Check RELIANCE", None), ticket):
+                seen.append(ev)
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(model_called.wait(), 5)
+        await asyncio.sleep(0.02)
+        assert [ev.data["phase"] for ev in seen if ev.name == "status"] == ["loading_model"]
+
+        chunk_gate.set()
+        await asyncio.wait_for(task, 5)
+        return seen
+
+    events = asyncio.run(scenario())
+    _assert_ends_with_single_done_or_error(events)
+    assert [ev.data["phase"] for ev in events if ev.name == "status"] == [
+        "loading_model",
+        "thinking",
+        "thinking",
+        "writing",
+    ]
+    loading_idx = next(i for i, ev in enumerate(events) if ev.name == "status" and ev.data["phase"] == "loading_model")
+    thinking_idx = next(i for i, ev in enumerate(events) if ev.name == "status" and ev.data["phase"] == "thinking")
+    first_step_idx = next(i for i, ev in enumerate(events) if ev.name == "step")
+    assert loading_idx < thinking_idx < first_step_idx
+
+
 def test_stock_context_is_prefetched_as_a_step_and_seen_by_the_model(tmp_path, settings, wh_root, config_root):
     fake = ScriptedChatModel([AIMessage(content="RELIANCE is at ₹2,936.25.")])
     runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)

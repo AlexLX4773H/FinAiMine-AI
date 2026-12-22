@@ -433,8 +433,6 @@ class TurnRunner:
                 idle_remaining=idle_remaining,
             )
             reset_idle()
-            if not status.loaded:
-                yield ChatEvent("status", {"phase": "loading_model"})
 
             ctx = self._tool_context(req.username)
             tools = make_tools(ctx)
@@ -459,7 +457,12 @@ class TurnRunner:
                 reset_idle()
 
             graph = build_graph(self._model_factory(), tools)
-            yield ChatEvent("status", {"phase": "thinking"})
+            if status.loaded:
+                yield ChatEvent("status", {"phase": "thinking"})
+                awaiting_first_item = False
+            else:
+                yield ChatEvent("status", {"phase": "loading_model"})
+                awaiting_first_item = True
 
             producer = asyncio.create_task(self._pump_graph_stream(graph, messages, queue))
             state.producer = producer
@@ -483,6 +486,9 @@ class TurnRunner:
                     events, active = self._handle_updates(data, state)
                 else:
                     continue
+                if awaiting_first_item:
+                    awaiting_first_item = False
+                    yield ChatEvent("status", {"phase": "thinking"})
                 if active:
                     reset_idle()
                 for event in events:
