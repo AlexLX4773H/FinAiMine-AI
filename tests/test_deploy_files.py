@@ -174,8 +174,13 @@ def test_dockerignore_excludes_secrets_and_dev_artifacts():
 
 def test_deploy_env_example_keys_and_defaults():
     env = _parse_env_file(DEPLOY_ENV_EXAMPLE)
-    assert env["FINAIMINE_WAREHOUSE_DIR"] != ""
+    assert env["FINAIMINE_WAREHOUSE_DIR"] == ""
     assert env["FINAIMINE_CONFIG_DIR"] == ""
+
+    raw_lines = DEPLOY_ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
+    comment_text = "\n".join(line for line in raw_lines if line.lstrip().startswith("#"))
+    assert "Windows example:" in comment_text and "C:/FinAiMine/delta_warehouse" in comment_text
+    assert "Linux example:" in comment_text and "/DATA/FinAiMine/delta_warehouse" in comment_text
     assert env["FINAIMINE_AUTH_MODE"] == "session"
     assert env["WORKSPACE_URL"] == "http://finaimine-jobs:8090"
     assert env["UI_ORIGINS"] == "http://localhost:5173"
