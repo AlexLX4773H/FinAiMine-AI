@@ -1036,3 +1036,37 @@ def test_overall_timeout_while_consumer_paused_ends_timeout_and_clears_gate(
         if "Task was destroyed but it is pending" in rec.getMessage()
     ]
     assert destroyed == []
+
+
+@pytest.mark.parametrize("disconnect_after", ["title", "done"])
+def test_late_disconnect_after_title_or_done_does_not_duplicate_save_or_log_error(
+    tmp_path, settings, wh_root, config_root, caplog, disconnect_after
+):
+    fake = ScriptedChatModel([AIMessage(content="Complete answer.")])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    async def scenario() -> list[str]:
+        assert gate.claim_session(sess.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+        seen: list[str] = []
+        async with aclosing(
+            runner.run(TurnRequest("alice", sess.id, "How did RELIANCE close?", None), ticket)
+        ) as stream:
+            async for ev in stream:
+                seen.append(ev.name)
+                if ev.name == disconnect_after:
+                    break
+        return seen
+
+    with caplog.at_level(logging.ERROR):
+        seen = asyncio.run(scenario())
+
+    assert disconnect_after in seen
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+    msgs = store.messages("alice", sess.id)
+    assert [(m.role, m.status) for m in msgs] == [("user", "complete"), ("assistant", "complete")]
+    assert msgs[1].text == "Complete answer."
+    assert store.get_session("alice", sess.id).title == "How did RELIANCE close?"
+    _assert_gate_clear(gate, sess.id)

@@ -251,6 +251,7 @@ class TurnRunner:
         assistant_id = uuid4().hex
         accepted_at = self._clock()
         accepted_emitted = False
+        saved_assistant = False
         state = _TurnState()
 
         try:
@@ -276,8 +277,9 @@ class TurnRunner:
                 yield event
 
             title = make_title(req.text)
-            if title and self._store.set_title_if_default(req.username, req.session_id, title):
-                yield ChatEvent("title", {"title": title})
+            title_updated = bool(title) and self._store.set_title_if_default(
+                req.username, req.session_id, title
+            )
 
             assistant_msg = self._save_assistant(
                 req,
@@ -288,12 +290,17 @@ class TurnRunner:
                 sources=state.sources,
                 accepted_at=accepted_at,
             )
+            saved_assistant = True
+
+            if title_updated:
+                yield ChatEvent("title", {"title": title})
+
             yield ChatEvent("done", {"message": message_wire(assistant_msg)})
 
         except (asyncio.CancelledError, GeneratorExit):
             if state.producer is not None:
                 state.producer.cancel()
-            if accepted_emitted:
+            if accepted_emitted and not saved_assistant:
                 try:
                     self._save_assistant(
                         req,
@@ -313,7 +320,7 @@ class TurnRunner:
             if code == "internal":
                 logger.exception("Turn failed for session %s", req.session_id)
             partial_wire: dict[str, Any] | None = None
-            if accepted_emitted:
+            if accepted_emitted and not saved_assistant:
                 try:
                     failed_msg = self._save_assistant(
                         req,
