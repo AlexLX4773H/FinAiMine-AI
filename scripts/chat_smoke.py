@@ -343,7 +343,7 @@ _RETURN_KEYS = frozenset(
 _DELIVERY_KEYS = frozenset({"delivery_pct", "delivery_avg_20_pct"})
 _ACCURACY_KEYS = frozenset({"test_direction_accuracy_pct", "baseline_direction_accuracy_pct"})
 _MAE_KEYS = frozenset({"test_mae_return_pct", "baseline_mae_return_pct"})
-_BREADTH_KEYS = frozenset({"up", "down", "unchanged"})
+_BREADTH_KEYS = frozenset({"up", "down", "unchanged", "missing"})
 _SENTIMENT_KEYS = frozenset({"bullish", "bearish", "neutral", "total"})
 _TEXT_SKIP_KEYS = frozenset(
     {"url", "ticker", "as_of", "date", "from", "to", "nav_date", "history_start", "published_at_ist", "symbol", "code"}
@@ -698,8 +698,18 @@ def check_turn(
 
     # Soft: counts, tools, as-of date.
     sizes = _list_sizes(payloads)
-    if sizes:
+    # Market overview lists only the top movers. Its breadth counts cover all stocks.
+    breadth_counts = {
+        value
+        for payload in payloads
+        if isinstance(payload, dict) and isinstance(payload.get("breadth"), dict)
+        for key, value in payload["breadth"].items()
+        if key in _BREADTH_KEYS and type(value) is int
+    }
+    if sizes or breadth_counts:
         for count in extract_counts(answer):
+            if count.noun in {"stock", "stocks"} and count.value in breadth_counts:
+                continue
             if count.value not in sizes:
                 flags.soft.append(f"count {count.value} ({count.noun}) matches no tool list length {sorted(sizes)}")
     used = list(dict.fromkeys(str(step.get("tool")) for step in steps))

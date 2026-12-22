@@ -135,7 +135,7 @@ def test_chat_defaults():
     settings = load_settings(DEV)
     assert settings.llm_provider == "ollama"
     assert settings.ollama_url == "http://localhost:11434"
-    assert settings.ollama_model == "qwen3.8:latest"
+    assert settings.ollama_model == "qwen3.5:latest"
     assert settings.ollama_keep_alive == "30m"
     assert settings.ollama_num_ctx == 16384
     assert settings.ollama_think is False

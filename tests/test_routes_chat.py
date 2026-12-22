@@ -28,7 +28,7 @@ from tests.fakes import ScriptedChatModel
 UI_ORIGIN = "http://casaos.local:5173"
 FOREIGN_ORIGIN = "http://evil.example"
 WORKSPACE = "http://workspace.test:8090"
-MODEL = "qwen3.8:latest"
+MODEL = "qwen3.5:latest"
 BASE = "http://testserver"
 JSON_HEADERS = {"Content-Type": "application/json"}
 BUSY = {"detail": "This chat is already answering."}

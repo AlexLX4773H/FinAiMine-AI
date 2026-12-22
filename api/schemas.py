@@ -125,6 +125,7 @@ class Breadth(_Contract):
     up: int
     down: int
     unchanged: int
+    missing: int
     delivery_spikes: int
 
 

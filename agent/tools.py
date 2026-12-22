@@ -605,7 +605,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
 
     @tool
     def get_market_overview() -> str:
-        """Get the latest NIFTY 50 level, market breadth, top gainers, losers, delivery spikes, most covered stocks, sentiment, and model summary. Prices are in rupees; null means FinAiMine has no value."""
+        """Get the latest NIFTY 50 level, market breadth, top gainers, losers, delivery spikes, most covered stocks, sentiment, and model summary. Breadth counts missing one-day returns separately from unchanged stocks. Prices are in rupees; null means FinAiMine has no value."""
         ov = build_market_overview(ctx.warehouse, ctx.universe, ctx.settings)
 
         def _top_estimate(item: Any) -> dict[str, Any] | None:
