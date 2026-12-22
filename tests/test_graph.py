@@ -312,6 +312,18 @@ def test_prompt_asks_for_figures_exactly_as_the_tools_return_them():
     assert "turn them into ranges or approximations" in text
 
 
+def test_prompt_includes_ux_presentation_and_boundary_rules_without_decimal_rounding():
+    text = " ".join(SYSTEM_PROMPT.split())
+    assert "Do not announce which tools you are about to call or narrate your plan." in text
+    assert 'Write dates as "9 Dec 2026", not ISO format.' in text
+    assert 'When a value is missing, say "not available", never "null" or "None".' in text
+    assert "Do not explain a move with causes the tools did not return." in text
+    assert "End with the last fact; do not offer follow-ups or ask what the reader wants next." in text
+    assert "decimal" not in text.lower()
+    # Keep existing missing-field grounding rule intact alongside the display rule.
+    assert "If a field is null or missing, keep it missing and say so plainly—never substitute zero or guess." in text
+
+
 def test_prompt_ends_with_the_rule_that_a_follow_up_starts_with_a_tool_call():
     """The last thing the model reads before the chat: found live, the closing position matters for follow-ups."""
     universe = Universe(stocks=[UniverseStock(ticker="RELIANCE.NS", symbol="RELIANCE", name="Reliance")], fund_codes=[])
