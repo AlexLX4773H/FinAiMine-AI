@@ -6,7 +6,7 @@ import logging
 import math
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -45,10 +45,10 @@ class Settings:
     chat_max_concurrent_runs: int
     chat_max_queue: int
     chat_warmup: bool
-    openai_api_key: str
+    openai_api_key: str = field(repr=False)
     openai_model: str
-    groq_api_key: str
-    gemini_api_key: str
+    groq_api_key: str = field(repr=False)
+    gemini_api_key: str = field(repr=False)
 
 
 def _resolve_path(value: str) -> Path:

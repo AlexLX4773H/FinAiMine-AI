@@ -1,3 +1,4 @@
+from dataclasses import fields
 import logging
 
 import pytest
@@ -251,4 +252,23 @@ def test_chat_db_path_resolves_like_state_db_path(tmp_path):
     assert load_settings({**DEV, "CHAT_DB_PATH": str(custom)}).chat_db_path == custom
     relative = load_settings({**DEV, "CHAT_DB_PATH": "data/chat.db"}).chat_db_path
     assert relative == (BASE_DIR / "data" / "chat.db").resolve()
+
+
+def test_settings_repr_hides_api_keys():
+    secrets = {
+        "OPENAI_API_KEY": "dummy-openai-secret-123",
+        "GROQ_API_KEY": "dummy-groq-secret-456",
+        "GEMINI_API_KEY": "dummy-gemini-secret-789",
+    }
+    settings = load_settings({**DEV, **secrets})
+    assert settings.openai_api_key == "dummy-openai-secret-123"
+    assert settings.groq_api_key == "dummy-groq-secret-456"
+    assert settings.gemini_api_key == "dummy-gemini-secret-789"
+
+    rendered = repr(settings)
+    for secret in secrets.values():
+        assert secret not in rendered
+    for field_info in fields(settings):
+        if any(word in field_info.name for word in ("key", "secret", "token", "password")):
+            assert field_info.repr is False, field_info.name
 
