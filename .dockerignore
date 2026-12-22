@@ -1,0 +1,16 @@
+.git
+.venv
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+state
+tests
+docs
+.superpowers
+__pycache__
+**/__pycache__
+*.py[cod]
+.pytest_cache

@@ -290,6 +290,8 @@ def custom_world(tmp_path, tickers: list[str], features: list[dict], **tables: t
             "DELTA_WAREHOUSE_PATH": str(wh_root),
             "CONFIG_STORE_PATH": str(config_root),
             "STATE_DB_PATH": str(tmp_path / "state.db"),
+            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
+            "CHAT_WARMUP": "false",
         }
     )
     wh = Warehouse(wh_root)

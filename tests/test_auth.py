@@ -59,6 +59,8 @@ def session_client(wh_root, config_root, tmp_path, checker) -> TestClient:
             "DELTA_WAREHOUSE_PATH": str(wh_root),
             "CONFIG_STORE_PATH": str(config_root),
             "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
+            "CHAT_WARMUP": "false",
         }
     )
     return TestClient(create_app(settings, session_checker=checker))
@@ -274,6 +276,8 @@ def test_session_mode_builds_a_checker_when_none_is_injected(wh_root, config_roo
             "DELTA_WAREHOUSE_PATH": str(wh_root),
             "CONFIG_STORE_PATH": str(config_root),
             "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
+            "CHAT_WARMUP": "false",
         }
     )
     app = create_app(settings)

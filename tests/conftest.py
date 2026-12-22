@@ -28,6 +28,8 @@ def settings(tmp_path, wh_root, config_root) -> Settings:
             "DELTA_WAREHOUSE_PATH": str(wh_root),
             "CONFIG_STORE_PATH": str(config_root),
             "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+            "CHAT_DB_PATH": str(tmp_path / "state" / "chat.db"),
+            "CHAT_WARMUP": "false",
         }
     )
 

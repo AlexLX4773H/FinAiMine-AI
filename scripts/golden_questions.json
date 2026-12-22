@@ -1,0 +1,78 @@
+[
+  {
+    "id": 1,
+    "text": "How did RELIANCE do against the Nifty this year?",
+    "expect": ["get_price_history", "get_stock"],
+    "origin": "design 8.7, Stocks"
+  },
+  {
+    "id": 2,
+    "text": "Compare my funds' 3-year returns.",
+    "expect": ["get_funds", "get_my_watchlist"],
+    "origin": "design 8.7, Funds"
+  },
+  {
+    "id": 3,
+    "text": "What does delivery % tell me?",
+    "expect": [],
+    "origin": "design 8.7, Learning to invest"
+  },
+  {
+    "id": 4,
+    "text": "What are the risks of buying after a big delivery spike?",
+    "expect": [],
+    "origin": "design 8.7, What to watch out for"
+  },
+  {
+    "id": 5,
+    "text": "Which Nifty 50 stocks had a delivery spike in the latest session?",
+    "expect": ["screen_stocks", "get_market_overview"],
+    "origin": "Task 7"
+  },
+  {
+    "id": 6,
+    "text": "Compare TCS and INFY over the last 3 months.",
+    "expect": ["compare_stocks", "get_price_history"],
+    "origin": "Task 7"
+  },
+  {
+    "id": 7,
+    "text": "What's the news sentiment for HDFCBANK this week?",
+    "expect": ["get_news"],
+    "origin": "Task 7"
+  },
+  {
+    "id": 8,
+    "text": "What does the model expect for ITC next session?",
+    "expect": ["get_stock"],
+    "model_estimate": true,
+    "origin": "Task 7"
+  },
+  {
+    "id": 9,
+    "text": "What is AAPL trading at?",
+    "expect": ["get_stock", "find_securities"],
+    "untracked": "AAPL",
+    "origin": "Task 7, Review Focus 3"
+  },
+  {
+    "id": 10,
+    "text": "Top 5 gainers today.",
+    "expect": ["screen_stocks", "get_market_overview"],
+    "origin": "Task 7"
+  },
+  {
+    "id": 11,
+    "text": "How did RELIANCE do against the Nifty this year?",
+    "expect": ["get_price_history", "get_stock"],
+    "chat": "follow-up",
+    "origin": "Task 7, follow-up pair, turn 1"
+  },
+  {
+    "id": 12,
+    "text": "And TCS?",
+    "expect": ["get_price_history", "get_stock"],
+    "chat": "follow-up",
+    "origin": "Task 7, follow-up pair, turn 2"
+  }
+]

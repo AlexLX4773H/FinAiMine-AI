@@ -1,475 +1,832 @@
-"""
-FinAiMine-AI — LangChain Agent Tools
-7 Core Financial Analysis Tools:
-1. query_stock_prices
-2. query_news_sentiment
-3. get_fundamentals
-4. get_predictions
-5. run_technical_analysis
-6. search_news
-7. compare_stocks
-"""
+"""Warehouse-backed LangChain tools for the FinAiMine Assistant."""
 
-import functools
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import date, timedelta
 import json
-from typing import List, Optional
+from typing import Any, Literal
+
+from langchain_core.tools import BaseTool, tool
 import pandas as pd
-import numpy as np
-try:
-    import yfinance as yf
-except ImportError:
-    yf = None
-from langchain_core.tools import tool
 
-from config.settings import load_settings
+from api.schemas import ModelOut, StockRow
+from config.settings import Settings
+from core.calc import round_or_none
+from core.funds import FUNDS_SOURCE, build_fund_detail, build_funds_response
+from core.market import build_market_overview
+from core.news import query_news
+from core.search import search
+from core.state_store import StateStore
+from core.stock_rows import (
+    STOCK_SOURCE,
+    build_detail,
+    build_nifty_history,
+    build_stock_history,
+    build_stocks_response,
+    load_snapshot,
+    normalise_symbol,
+)
+from core.universe import Universe
 from core.warehouse import Warehouse
-from models.sentiment import analyze_sentiment
-from prompts import PREDICTION_DISCLAIMER
+
+MAX_TOOL_OUTPUT_CHARS = 6000
+MAX_HISTORY_POINTS = 24
+MAX_COMPARE_SYMBOLS = 6
+MAX_SCREEN_LIMIT = 10
+MAX_NEWS_LIMIT = 10
+MAX_NEWS_DAYS = 30
+
+Period = Literal["1m", "3m", "6m", "ytd", "1y", "3y", "5y"]
+SortField = Literal[
+    "ret_1d_pct",
+    "ret_1w_pct",
+    "ret_1m_pct",
+    "ret_1y_pct",
+    "excess_1d_pts",
+    "excess_1m_pts",
+    "rsi_14",
+    "delivery_pct",
+    "volatility_20d_pct",
+    "pos_52w",
+    "pe",
+    "market_cap",
+    "close",
+]
+SortOrder = Literal["desc", "asc"]
+SentimentFilter = Literal["bullish", "bearish", "neutral"]
+
+_PERIOD_LABELS: dict[str, str] = {
+    "1m": "1 month",
+    "3m": "3 months",
+    "6m": "6 months",
+    "ytd": "year to date",
+    "1y": "1 year",
+    "3y": "3 years",
+    "5y": "5 years",
+}
+_PERIOD_MONTHS: dict[str, int] = {
+    "1m": 1,
+    "3m": 3,
+    "6m": 6,
+    "1y": 12,
+    "3y": 36,
+    "5y": 60,
+}
 
 
-@functools.cache
-def _warehouse() -> Warehouse:
-    """The shared warehouse, built on first use so importing this module reads no settings."""
-    return Warehouse(load_settings().warehouse_path)
+@dataclass(frozen=True)
+class ToolContext:
+    """Per-turn read-only dependencies bound into each tool closure."""
+
+    warehouse: Warehouse
+    universe: Universe
+    settings: Settings
+    state_store: StateStore
+    username: str
+    today: date  # IST, for "ytd" and news windows
 
 
-def read_delta_table(table_key: str) -> pd.DataFrame:
-    """A warehouse table by key (e.g. 'gold_stock_features'); empty when it does not exist."""
-    return _warehouse().table(table_key)
+def _dumps(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, allow_nan=False)
 
 
-@tool
-def query_stock_prices(ticker: str, days: int = 5) -> str:
-    """
-    Query recent stock prices, volume, and daily returns for a ticker from the Delta Lake gold_stock_features table.
-    Falls back to real-time yfinance data if not yet ingested.
-    """
-    ticker_clean = ticker.upper().strip()
-    df = read_delta_table("gold_stock_features")
-
-    if not df.empty and "ticker" in df.columns:
-        match = df[df["ticker"] == ticker_clean].sort_values(by="date")
-        if not match.empty:
-            recent = match.tail(days)[["date", "close", "daily_return", "volume", "high", "low"]]
-            records = recent.to_dict(orient="records")
-            for r in records:
-                r["daily_return_pct"] = round(float(r.get("daily_return", 0.0) or 0.0) * 100, 2)
-            return json.dumps({
-                "source": "Delta Lake (gold_stock_features)",
-                "ticker": ticker_clean,
-                "latest_price": round(float(recent.iloc[-1]["close"]), 2),
-                "history": records
-            }, indent=2)
-
-    # Fallback to yfinance
-    if yf is not None:
-        try:
-            t = yf.Ticker(ticker_clean)
-            hist = t.history(period="1mo")
-            if not hist.empty:
-                hist = hist.reset_index()
-                recent = hist.tail(days)
-                records = []
-                for _, row in recent.iterrows():
-                    dt_str = row["Date"].strftime("%Y-%m-%d") if hasattr(row["Date"], "strftime") else str(row["Date"])[:10]
-                    records.append({
-                        "date": dt_str,
-                        "close": round(float(row["Close"]), 2),
-                        "volume": float(row["Volume"]),
-                        "high": round(float(row["High"]), 2),
-                        "low": round(float(row["Low"]), 2)
-                    })
-                return json.dumps({
-                    "source": "Live Yahoo Finance",
-                    "ticker": ticker_clean,
-                    "latest_price": records[-1]["close"],
-                    "history": records
-                }, indent=2)
-        except Exception as e:
-            return f"Error retrieving stock prices for {ticker_clean}: {str(e)}"
-
-    return json.dumps({
-        "source": "Baseline Reference",
-        "ticker": ticker_clean,
-        "latest_price": 150.0,
-        "history": [{"date": "Recent", "close": 150.0, "volume": 10000000}]
-    }, indent=2)
-
-
-@tool
-def query_news_sentiment(ticker: str) -> str:
-    """
-    Fetch recent news sentiment score and news volume for a ticker from gold_sentiment_agg or live news.
-    """
-    ticker_clean = ticker.upper().strip()
-    df = read_delta_table("gold_sentiment_agg")
-
-    if not df.empty and "ticker" in df.columns:
-        match = df[df["ticker"] == ticker_clean].sort_values(by="date")
-        if not match.empty:
-            latest = match.iloc[-1]
-            return json.dumps({
-                "source": "Delta Lake (gold_sentiment_agg)",
-                "ticker": ticker_clean,
-                "avg_sentiment": float(latest.get("avg_sentiment", 0.0)),
-                "news_count": int(latest.get("news_count", 0)),
-                "bullish_articles": int(latest.get("bullish_count", 0)),
-                "bearish_articles": int(latest.get("bearish_count", 0)),
-                "neutral_articles": int(latest.get("neutral_count", 0)),
-                "date": str(latest.get("date", ""))
-            }, indent=2)
-
-    # Live news fallback
-    if yf is not None:
-        try:
-            t = yf.Ticker(ticker_clean)
-            news = t.news or []
-            if news:
-                scores = []
-                for item in news[:5]:
-                    content = item.get("content", item)
-                    title = content.get("title") or item.get("title") or ""
-                    scores.append(analyze_sentiment(title)["compound"])
-                avg_score = round(sum(scores) / len(scores), 3) if scores else 0.0
-                label = "Bullish" if avg_score >= 0.05 else ("Bearish" if avg_score <= -0.05 else "Neutral")
-                return json.dumps({
-                    "source": "Live News Sentiment",
-                    "ticker": ticker_clean,
-                    "avg_sentiment": avg_score,
-                    "sentiment_label": label,
-                    "recent_articles_scored": len(scores)
-                }, indent=2)
-        except Exception as e:
-            return f"Error analyzing news sentiment for {ticker_clean}: {str(e)}"
-
-    return json.dumps({
-        "ticker": ticker_clean,
-        "avg_sentiment": 0.0,
-        "sentiment_label": "Neutral",
-        "note": "No sentiment data recorded yet."
-    })
-
-
-@tool
-def get_fundamentals(ticker: str) -> str:
-    """
-    Pull company fundamentals (revenue, net income, P/E ratio, market cap, EPS, debt-to-equity) from silver_fundamentals or yfinance.
-    """
-    ticker_clean = ticker.upper().strip()
-    df = read_delta_table("silver_fundamentals")
-
-    if not df.empty and "ticker" in df.columns:
-        match = df[df["ticker"] == ticker_clean]
-        if not match.empty:
-            row = match.iloc[-1]
-            return json.dumps({
-                "source": "Delta Lake (silver_fundamentals)",
-                "ticker": ticker_clean,
-                "period": str(row.get("period", "TTM")),
-                "pe_ratio": round(float(row.get("pe_ratio", 0.0)), 2),
-                "market_cap": float(row.get("market_cap", 0.0)),
-                "eps": round(float(row.get("eps", 0.0)), 2),
-                "revenue": float(row.get("revenue", 0.0)),
-                "net_income": float(row.get("net_income", 0.0)),
-                "profit_margin_pct": round(float(row.get("profit_margin", 0.0)), 2),
-            }, indent=2)
-
-    # Live fallback
-    if yf is not None:
-        try:
-            t = yf.Ticker(ticker_clean)
-            info = t.info or {}
-            return json.dumps({
-                "source": "Live Yahoo Finance Fundamentals",
-                "ticker": ticker_clean,
-                "company_name": info.get("shortName", ticker_clean),
-                "sector": info.get("sector", "N/A"),
-                "pe_ratio": round(float(info.get("trailingPE", 0.0) or 0.0), 2),
-                "forward_pe": round(float(info.get("forwardPE", 0.0) or 0.0), 2),
-                "market_cap": info.get("marketCap", 0),
-                "trailing_eps": round(float(info.get("trailingEps", 0.0) or 0.0), 2),
-                "revenue": info.get("totalRevenue", 0),
-                "debt_to_equity": round(float(info.get("debtToEquity", 0.0) or 0.0), 2),
-                "dividend_yield": round(float(info.get("dividendYield", 0.0) or 0.0) * 100, 2),
-            }, indent=2)
-        except Exception as e:
-            pass
-
-    return json.dumps({
-        "source": "Baseline Fundamentals",
-        "ticker": ticker_clean,
-        "company_name": ticker_clean,
-        "pe_ratio": 28.5,
-        "market_cap": 2500000000000,
-        "trailing_eps": 4.5
-    }, indent=2)
-
-
-@tool
-def get_predictions(ticker: str) -> str:
-    """
-    Return the latest ML model price predictions and confidence scores from gold_predictions. Includes prediction disclaimer.
-    """
-    ticker_clean = ticker.upper().strip()
-    df = read_delta_table("gold_predictions")
-
-    if not df.empty and "ticker" in df.columns:
-        match = df[df["ticker"] == ticker_clean]
-        if not match.empty:
-            row = match.iloc[-1]
-            return json.dumps({
-                "source": "Delta Lake (gold_predictions)",
-                "ticker": ticker_clean,
-                "current_close": float(row.get("current_close", 0.0)),
-                "predicted_close": float(row.get("predicted_close", 0.0)),
-                "expected_change_pct": float(row.get("change_pct", 0.0)),
-                "direction": str(row.get("direction", "N/A")),
-                "confidence_score": f"{row.get('confidence', 75.0)}%",
-                "model_version": str(row.get("model_version", "v1.0-gradient_boosting")),
-                "horizon": str(row.get("horizon", "1-Day")),
-                "disclaimer": PREDICTION_DISCLAIMER
-            }, indent=2)
-
-    # Heuristic fallback based on latest price & momentum
-    if yf is not None:
-        try:
-            t = yf.Ticker(ticker_clean)
-            hist = t.history(period="5d")
-            if not hist.empty:
-                curr = round(float(hist["Close"].iloc[-1]), 2)
-                pct = round(float(hist["Close"].pct_change().iloc[-1] or 0.0) * 0.5, 4)
-                pred = round(curr * (1 + pct), 2)
-                direction = "BULLISH" if pred >= curr else "BEARISH"
-                return json.dumps({
-                    "source": "Momentum Predictor Fallback",
-                    "ticker": ticker_clean,
-                    "current_close": curr,
-                    "predicted_close": pred,
-                    "expected_change_pct": round(((pred - curr) / curr) * 100, 2),
-                    "direction": direction,
-                    "confidence_score": "75.0%",
-                    "model_version": "v1.0-momentum-baseline",
-                    "horizon": "1-Day",
-                    "disclaimer": PREDICTION_DISCLAIMER
-                }, indent=2)
-        except Exception:
-            pass
-
-    return json.dumps({
-        "source": "Momentum Predictor Baseline",
-        "ticker": ticker_clean,
-        "current_close": 150.0,
-        "predicted_close": 152.25,
-        "expected_change_pct": 1.5,
-        "direction": "BULLISH",
-        "confidence_score": "78.0%",
-        "model_version": "v1.0-baseline",
-        "horizon": "1-Day",
-        "disclaimer": PREDICTION_DISCLAIMER
-    }, indent=2)
-
-
-@tool
-def run_technical_analysis(ticker: str) -> str:
-    """
-    Compute on-demand technical indicators: SMA (20, 50, 200), EMA (12, 26), RSI (14), MACD, and Bollinger Bands.
-    """
-    ticker_clean = ticker.upper().strip()
-    df = read_delta_table("gold_stock_features")
-
-    if not df.empty and "ticker" in df.columns:
-        match = df[df["ticker"] == ticker_clean].sort_values(by="date")
-        if not match.empty:
-            row = match.iloc[-1]
-            rsi = round(float(row.get("rsi_14", 50.0)), 2)
-            macd = round(float(row.get("macd", 0.0)), 2)
-            macd_signal = round(float(row.get("macd_signal", 0.0)), 2)
-            sma_20 = round(float(row.get("sma_20", 0.0)), 2)
-            sma_50 = round(float(row.get("sma_50", 0.0)), 2)
-            close = round(float(row.get("close", 0.0)), 2)
-
-            signal = "NEUTRAL"
-            if rsi < 30 and close > sma_20:
-                signal = "STRONG BUY (Oversold & trending up)"
-            elif rsi > 70:
-                signal = "OVERBOUGHT (Watch for pullback)"
-            elif close > sma_50 and macd > macd_signal:
-                signal = "BULLISH (Above 50 SMA & MACD positive)"
-            elif close < sma_50:
-                signal = "BEARISH (Below 50 SMA)"
-
-            return json.dumps({
-                "source": "Delta Lake (gold_stock_features)",
-                "ticker": ticker_clean,
-                "current_close": close,
-                "rsi_14": rsi,
-                "macd": macd,
-                "macd_signal": macd_signal,
-                "sma_20": sma_20,
-                "sma_50": sma_50,
-                "bb_upper": round(float(row.get("bb_upper", 0.0)), 2),
-                "bb_lower": round(float(row.get("bb_lower", 0.0)), 2),
-                "signal_summary": signal
-            }, indent=2)
-
-    # Compute on the fly via yfinance
-    if yf is not None:
-        try:
-            t = yf.Ticker(ticker_clean)
-            hist = t.history(period="3mo")
-            if not hist.empty:
-                close = hist["Close"]
-                sma_20 = round(float(close.rolling(20).mean().iloc[-1]), 2)
-                sma_50 = round(float(close.rolling(50).mean().iloc[-1]), 2)
-                delta = close.diff()
-                gain = delta.clip(lower=0).rolling(14).mean()
-                loss = (-1 * delta.clip(upper=0)).rolling(14).mean()
-                rs = gain / (loss + 1e-9)
-                rsi = round(float(100 - (100 / (1 + rs)).iloc[-1]), 2)
-                curr = round(float(close.iloc[-1]), 2)
-
-                return json.dumps({
-                    "source": "On-demand Live Analysis",
-                    "ticker": ticker_clean,
-                    "current_close": curr,
-                    "rsi_14": rsi,
-                    "sma_20": sma_20,
-                    "sma_50": sma_50,
-                    "signal_summary": "BULLISH" if curr > sma_20 and rsi < 70 else "NEUTRAL"
-                }, indent=2)
-        except Exception:
-            pass
-
-    return json.dumps({
-        "source": "Baseline Technicals",
-        "ticker": ticker_clean,
-        "current_close": 150.0,
-        "rsi_14": 55.4,
-        "sma_20": 147.2,
-        "sma_50": 142.1,
-        "signal_summary": "BULLISH"
-    }, indent=2)
-
-
-@tool
-def search_news(query: str, ticker: Optional[str] = None) -> str:
-    """
-    Search news articles by keyword or ticker from silver_news or live financial sources.
-    """
-    df = read_delta_table("silver_news")
-    results = []
-
-    if not df.empty:
-        filtered = df
-        if ticker:
-            filtered = filtered[filtered["ticker"] == ticker.upper().strip()]
-        if query:
-            q_lower = query.lower()
-            filtered = filtered[
-                filtered["headline"].str.lower().str.contains(q_lower, na=False) |
-                filtered["content"].str.lower().str.contains(q_lower, na=False)
+def _serialise(payload: dict[str, Any], list_targets: Sequence[tuple[dict[str, Any], str]] = ()) -> str:
+    """Serialise ``payload`` to JSON, trimming list targets to stay within ``MAX_TOOL_OUTPUT_CHARS``."""
+    encoded = _dumps(payload)
+    if len(encoded) <= MAX_TOOL_OUTPUT_CHARS:
+        return encoded
+    if list_targets:
+        payload["truncated"] = True
+        while len(_dumps(payload)) > MAX_TOOL_OUTPUT_CHARS:
+            non_empty = [
+                (container, key)
+                for container, key in list_targets
+                if isinstance(container.get(key), list) and container[key]
             ]
-        for _, row in filtered.head(5).iterrows():
-            results.append({
-                "ticker": row.get("ticker"),
-                "headline": row.get("headline"),
-                "source": row.get("source"),
-                "published_at": row.get("published_at"),
-                "sentiment": row.get("sentiment_label"),
-                "url": row.get("url")
-            })
-
-    if not results and ticker and yf is not None:
-        # Fallback to yfinance news
-        try:
-            t = yf.Ticker(ticker.upper().strip())
-            for item in (t.news or [])[:5]:
-                content = item.get("content", item)
-                title = content.get("title") or item.get("title") or ""
-                link = content.get("canonicalUrl", {}).get("url") or item.get("link") or ""
-                results.append({
-                    "ticker": ticker.upper(),
-                    "headline": title,
-                    "source": "Yahoo Finance",
-                    "sentiment": analyze_sentiment(title)["label"],
-                    "url": link
-                })
-        except Exception:
-            pass
-
-    return json.dumps({"query": query, "ticker": ticker, "count": len(results), "articles": results}, indent=2)
+            if not non_empty:
+                break
+            container, key = max(non_empty, key=lambda pair: len(pair[0][pair[1]]))
+            container[key].pop()
+        encoded = _dumps(payload)
+    return encoded
 
 
-@tool
-def compare_stocks(tickers: str) -> str:
-    """
-    Side-by-side comparison of multiple comma-separated tickers (e.g. 'AAPL, MSFT, GOOGL').
-    Returns price, P/E ratio, RSI, sentiment, and prediction direction in a structured format.
-    """
-    ticker_list = [t.strip().upper() for t in tickers.split(",") if t.strip()]
-    if not ticker_list:
-        return "Please specify at least one ticker to compare."
-
-    comparison = []
-    for sym in ticker_list:
-        # Fetch price & technicals
-        price = 0.0
-        pe = 0.0
-        rsi = 50.0
-        sentiment = "Neutral"
-        pred_direction = "N/A"
-
-        # Check Delta tables first
-        df_gold = read_delta_table("gold_stock_features")
-        if not df_gold.empty and "ticker" in df_gold.columns:
-            m = df_gold[df_gold["ticker"] == sym]
-            if not m.empty:
-                last_row = m.iloc[-1]
-                price = round(float(last_row.get("close", 0.0)), 2)
-                rsi = round(float(last_row.get("rsi_14", 50.0)), 1)
-
-        # Check fundamentals
-        df_fund = read_delta_table("silver_fundamentals")
-        if not df_fund.empty and "ticker" in df_fund.columns:
-            m = df_fund[df_fund["ticker"] == sym]
-            if not m.empty:
-                pe = round(float(m.iloc[-1].get("pe_ratio", 0.0)), 1)
-
-        # Check predictions
-        df_pred = read_delta_table("gold_predictions")
-        if not df_pred.empty and "ticker" in df_pred.columns:
-            m = df_pred[df_pred["ticker"] == sym]
-            if not m.empty:
-                pred_direction = str(m.iloc[-1].get("direction", "N/A"))
-
-        # Fallback if zero
-        if price == 0.0 and yf is not None:
-            try:
-                t = yf.Ticker(sym)
-                info = t.info or {}
-                price = round(float(info.get("currentPrice") or info.get("regularMarketPrice") or 0.0), 2)
-                pe = round(float(info.get("trailingPE") or 0.0), 1)
-            except Exception:
-                pass
-
-        comparison.append({
-            "ticker": sym,
-            "price": f"${price}",
-            "pe_ratio": pe if pe > 0 else "N/A",
-            "rsi_14": rsi,
-            "sentiment": sentiment,
-            "next_day_forecast": pred_direction
-        })
-
-    return json.dumps({"comparison": comparison}, indent=2)
+def _not_tracked(label: str) -> str:
+    return _dumps({"error": f"FinAiMine doesn't track {label}.", "source": None, "as_of": None})
 
 
-ALL_TOOLS = [
-    query_stock_prices,
-    query_news_sentiment,
-    get_fundamentals,
-    get_predictions,
-    run_technical_analysis,
-    search_news,
-    compare_stocks,
+def _is_nifty_name(raw: str) -> bool:
+    return raw.strip().lower() in ("nifty50", "nifty 50", "^nsei")
+
+
+def _clean_symbol_label(raw: object) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if _is_nifty_name(text):
+        return "NIFTY 50"
+    return normalise_symbol(text)
+
+
+def result_provenance(tool_output: str) -> tuple[str | None, str | None]:
+    """Return ``(source, as_of)`` parsed from a tool's JSON output, or ``(None, None)``."""
+    try:
+        parsed = json.loads(tool_output)
+    except (TypeError, ValueError):
+        return None, None
+    if not isinstance(parsed, dict):
+        return None, None
+    source = parsed.get("source")
+    as_of = parsed.get("as_of")
+    clean_source = source if isinstance(source, str) and source.strip() else None
+    clean_as_of = as_of if isinstance(as_of, str) and as_of.strip() else None
+    return clean_source, clean_as_of
+
+
+def step_label(tool_name: str, args: dict) -> str:
+    """Return the plain-language step label shown in the UI for a tool call."""
+    safe_args = args if isinstance(args, dict) else {}
+    if tool_name == "find_securities":
+        query = " ".join(str(safe_args.get("query") or "").split())
+        if not query:
+            return "Looking up securities"
+        if len(query) > 40:
+            query = query[:39].rstrip() + "…"
+        return f'Looking up "{query}"'
+
+    if tool_name == "get_stock":
+        sym = _clean_symbol_label(safe_args.get("symbol"))
+        return f"Reading {sym}" if sym else "Reading stock"
+
+    if tool_name == "get_price_history":
+        sym = _clean_symbol_label(safe_args.get("symbol"))
+        period_raw = str(safe_args.get("period") or "").strip().lower()
+        period_text = _PERIOD_LABELS.get(period_raw, period_raw)
+        if sym and period_text:
+            return f"Reading {sym} prices, {period_text}"
+        if sym:
+            return f"Reading {sym} prices"
+        return "Reading price history"
+
+    if tool_name == "compare_stocks":
+        raw_syms = safe_args.get("symbols")
+        if isinstance(raw_syms, list):
+            syms = [label for s in raw_syms if (label := _clean_symbol_label(s))]
+            if syms:
+                return f"Comparing {', '.join(syms)}"
+        return "Comparing stocks"
+
+    if tool_name == "screen_stocks":
+        return "Screening the Nifty 50"
+
+    if tool_name == "get_market_overview":
+        return "Reading the market overview"
+
+    if tool_name == "get_news":
+        raw_syms = safe_args.get("symbols")
+        if isinstance(raw_syms, list):
+            syms = [label for s in raw_syms if (label := _clean_symbol_label(s))]
+            if syms:
+                return f"Reading news for {', '.join(syms)}"
+        return "Reading market news"
+
+    if tool_name == "get_funds":
+        raw_codes = safe_args.get("codes")
+        if isinstance(raw_codes, list):
+            codes = [str(c).strip() for c in raw_codes if str(c).strip()]
+            if codes:
+                return f"Reading funds ({', '.join(codes)})"
+        return "Reading funds"
+
+    if tool_name == "get_my_watchlist":
+        return "Reading your watchlist"
+
+    return f"Running {tool_name}"
+
+
+def _brief_model(model: ModelOut | None) -> dict[str, Any] | None:
+    """Return a compact model estimate together with its baseline and beats_baseline flag."""
+    if model is None:
+        return None
+    return {
+        "predicted_return_pct": model.predicted_return_pct,
+        "implied_close": model.implied_close,
+        "baseline_return_pct": model.baseline_return_pct,
+        "beats_baseline": model.beats_baseline,
+    }
+
+
+def _row_summary(row: StockRow, model: ModelOut | None) -> dict[str, Any]:
+    return {
+        "symbol": row.symbol,
+        "name": row.name,
+        "date": row.date,
+        "close": row.close,
+        "change": row.change,
+        "ret_1d_pct": row.ret_1d_pct,
+        "ret_1w_pct": row.ret_1w_pct,
+        "ret_1m_pct": row.ret_1m_pct,
+        "ret_1y_pct": row.ret_1y_pct,
+        "excess_1d_pts": row.excess_1d_pts,
+        "excess_1m_pts": row.excess_1m_pts,
+        "rsi_14": row.rsi_14,
+        "delivery_pct": row.delivery_pct,
+        "delivery_avg_20_pct": row.delivery_avg_20_pct,
+        "delivery_spike": row.delivery_spike,
+        "sentiment_7d": row.sentiment_7d.model_dump(),
+        "model": _brief_model(model),
+        "pe": row.pe,
+        "market_cap": row.market_cap,
+        "volatility_20d_pct": row.volatility_20d_pct,
+        "pos_52w": row.pos_52w,
+        "above_sma_200": row.above_sma_200,
+    }
+
+
+def _compact_mover(row: StockRow) -> dict[str, Any]:
+    return {
+        "symbol": row.symbol,
+        "name": row.name,
+        "close": row.close,
+        "change": row.change,
+        "ret_1d_pct": row.ret_1d_pct,
+        "delivery_pct": row.delivery_pct,
+        "delivery_spike": row.delivery_spike,
+    }
+
+
+def _cutoff_for(anchor: date, period: str) -> date:
+    if period == "ytd":
+        return date(anchor.year, 1, 1)
+    return (pd.Timestamp(anchor) - pd.DateOffset(months=_PERIOD_MONTHS[period])).date()
+
+
+def _window_bars_and_return(
+    bars: Sequence[Any], as_of: str | None, cutoff: date
+) -> tuple[list[Any], bool, str | None, str | None, float | None, float | None, float | None]:
+    """Slice ``bars`` from the last non-null close on or before ``cutoff`` to the end."""
+    if not bars:
+        return [], False, None, None, None, None, None
+
+    start_idx: int | None = None
+    for idx in range(len(bars) - 1, -1, -1):
+        bar = bars[idx]
+        if date.fromisoformat(bar.date) <= cutoff and bar.close is not None:
+            start_idx = idx
+            break
+
+    has_full_window = start_idx is not None
+    window = list(bars[start_idx:]) if start_idx is not None else list(bars)
+    from_date = window[0].date
+    to_date = window[-1].date
+    start_close = window[0].close
+    end_close = window[-1].close if (as_of is None or window[-1].date == as_of) else None
+
+    raw_return: float | None = None
+    if has_full_window and start_close is not None and start_close > 0 and end_close is not None:
+        raw_return = (end_close / start_close - 1.0) * 100.0
+    return window, has_full_window, from_date, to_date, start_close, end_close, raw_return
+
+
+def _max_drawdown_pct(bars: Sequence[Any]) -> float | None:
+    """Largest percentage fall from a running high to a later low across valid closes."""
+    valid = [bar.close for bar in bars if bar.close is not None and bar.close > 0]
+    if len(valid) < 2:
+        return None
+    peak = valid[0]
+    worst = 0.0
+    for close in valid:
+        if close > peak:
+            peak = close
+        dd = (close / peak - 1.0) * 100.0
+        if dd < worst:
+            worst = dd
+    return round_or_none(worst, 2)
+
+
+def _sample_points(bars: Sequence[Any], limit: int = MAX_HISTORY_POINTS) -> list[dict[str, Any]]:
+    """Sample at most ``limit`` evenly spaced ``{date, close}`` points, always including first and last."""
+    n = len(bars)
+    if n <= limit:
+        return [{"date": bar.date, "close": bar.close} for bar in bars]
+    indices = [round(i * (n - 1) / (limit - 1)) for i in range(limit)]
+    return [{"date": bars[i].date, "close": bars[i].close} for i in indices]
+
+
+def _resolve_watchlist_items(raw: Any, ctx: ToolContext) -> tuple[list[dict[str, Any]], bool]:
+    """Parse ``raw`` watchlist state into ``{kind, id, name}`` items and whether funds were resolved."""
+    if not isinstance(raw, dict):
+        return [], False
+    entries = raw.get("items")
+    if not isinstance(entries, list):
+        return [], False
+
+    stock_names = {st.symbol: st.name for st in ctx.universe.stocks}
+    parsed: list[tuple[str, str]] = []
+    has_funds = False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("kind")
+        raw_id = entry.get("id")
+        if kind not in ("stock", "fund") or not isinstance(raw_id, str) or not raw_id.strip():
+            continue
+        if kind == "fund":
+            has_funds = True
+        parsed.append((kind, raw_id.strip()))
+
+    fund_names: dict[str, str] = {}
+    if has_funds:
+        funds_resp = build_funds_response(ctx.warehouse, ctx.universe)
+        fund_names = {f.code: f.name for f in funds_resp.funds}
+
+    items: list[dict[str, Any]] = []
+    for kind, raw_id in parsed:
+        if kind == "stock":
+            sym = normalise_symbol(raw_id)
+            items.append({"kind": "stock", "id": sym, "name": stock_names.get(sym)})
+        else:
+            items.append({"kind": "fund", "id": raw_id, "name": fund_names.get(raw_id)})
+    return items, has_funds
+
+
+def make_tools(ctx: ToolContext) -> list[BaseTool]:
+    """Build the nine warehouse-backed tools bound to ``ctx`` in design order."""
+
+    @tool
+    def find_securities(query: str) -> str:
+        """Search tracked NSE stocks, mutual funds, and NIFTY 50 by symbol, code, or name prefix. Prices are in rupees; null means FinAiMine has no value."""
+        resp = search(ctx.warehouse, ctx.universe, ctx.settings, query)
+        snap = load_snapshot(ctx.warehouse)
+        funds_resp = build_funds_response(ctx.warehouse, ctx.universe)
+
+        kinds = {item.kind for item in resp.results}
+        has_stocks = bool(kinds & {"stock", "index"})
+        has_funds = "fund" in kinds
+        if has_stocks and not has_funds:
+            source = "gold_stock_features"
+            as_of = snap.as_of
+        elif has_funds and not has_stocks:
+            source = FUNDS_SOURCE
+            as_of = funds_resp.as_of
+        else:
+            source = f"gold_stock_features,{FUNDS_SOURCE}"
+            dates = [d for d in (snap.as_of, funds_resp.as_of) if d is not None]
+            as_of = max(dates, default=None)
+
+        payload: dict[str, Any] = {
+            "source": source,
+            "as_of": as_of,
+            "query": query.strip(),
+            "results": [item.model_dump() for item in resp.results],
+        }
+        return _serialise(payload, [(payload, "results")])
+
+    @tool
+    def get_stock(symbol: str) -> str:
+        """Get quote, returns, technicals, delivery, 7-day sentiment, model estimate, and fundamentals for an NSE stock symbol (e.g. RELIANCE). Prices are in rupees; null means FinAiMine has no value."""
+        detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, symbol)
+        if detail is None:
+            return _not_tracked(normalise_symbol(symbol))
+
+        stocks_resp = build_stocks_response(ctx.warehouse, ctx.universe, ctx.settings)
+        row = next((r for r in stocks_resp.stocks if r.symbol == detail.symbol), None)
+
+        payload: dict[str, Any] = {
+            "source": detail.source,
+            "as_of": detail.as_of,
+            "symbol": detail.symbol,
+            "ticker": detail.ticker,
+            "name": detail.name,
+            "date": detail.quote.date,
+            "close": detail.quote.close,
+            "change": detail.quote.change,
+            "ret_1d_pct": detail.quote.change_pct,
+            "ret_1w_pct": row.ret_1w_pct if row is not None else None,
+            "ret_1m_pct": row.ret_1m_pct if row is not None else None,
+            "ret_1y_pct": row.ret_1y_pct if row is not None else None,
+            "excess_1d_pts": detail.quote.excess_1d_pts,
+            "excess_1m_pts": row.excess_1m_pts if row is not None else None,
+            "prev_close": detail.quote.prev_close,
+            "open": detail.quote.open,
+            "high": detail.quote.high,
+            "low": detail.quote.low,
+            "volume": detail.quote.volume,
+            "delivery_qty": detail.quote.delivery_qty,
+            "delivery_pct": detail.quote.delivery_pct,
+            "delivery_avg_20_pct": detail.quote.delivery_avg_20_pct,
+            "delivery_spike": detail.quote.delivery_spike,
+            "week_52_high": detail.quote.week_52_high,
+            "week_52_low": detail.quote.week_52_low,
+            "pos_52w": detail.quote.pos_52w,
+            "rsi_14": detail.technicals.rsi_14,
+            "macd": detail.technicals.macd,
+            "macd_signal": detail.technicals.macd_signal,
+            "macd_hist": detail.technicals.macd_hist,
+            "sma_20": detail.technicals.sma_20,
+            "sma_50": detail.technicals.sma_50,
+            "sma_200": detail.technicals.sma_200,
+            "atr_14": detail.technicals.atr_14,
+            "above_sma_200": row.above_sma_200 if row is not None else None,
+            "volatility_20d_pct": row.volatility_20d_pct if row is not None else None,
+            "sentiment_7d": row.sentiment_7d.model_dump() if row is not None else None,
+            "model": detail.model.model_dump() if detail.model is not None else None,
+            "fundamentals": detail.fundamentals.model_dump() if detail.fundamentals is not None else None,
+        }
+        return _serialise(payload)
+
+    @tool
+    def get_price_history(symbol: str, period: Period = "6m") -> str:
+        """Get return, high/low, drawdown, NIFTY 50 comparison, and up to 24 sampled points for an NSE symbol or 'nifty50' over period (1m, 3m, 6m, ytd, 1y, 3y, 5y). Prices are in rupees; null means FinAiMine has no value."""
+        is_nifty = _is_nifty_name(symbol)
+        if is_nifty:
+            nifty_hist = build_nifty_history(ctx.warehouse, None, None)
+            canonical_symbol = "nifty50"
+            source = nifty_hist.source
+            as_of = nifty_hist.as_of
+            bars: Sequence[Any] = nifty_hist.bars
+        else:
+            stock_hist = build_stock_history(ctx.warehouse, ctx.universe, ctx.settings, symbol, None, None)
+            if stock_hist is None:
+                return _not_tracked(normalise_symbol(symbol))
+            canonical_symbol = stock_hist.symbol
+            source = stock_hist.source
+            as_of = stock_hist.as_of
+            bars = stock_hist.bars
+            nifty_hist = build_nifty_history(ctx.warehouse, None, None)
+
+        anchor = date.fromisoformat(as_of) if as_of is not None else (
+            date.fromisoformat(bars[-1].date) if bars else ctx.today
+        )
+        cutoff = _cutoff_for(anchor, period)
+
+        window, has_full, from_date, to_date, start_close, end_close, raw_ret = _window_bars_and_return(
+            bars, as_of, cutoff
+        )
+        return_pct = round_or_none(raw_ret, 2)
+
+        if is_nifty:
+            nifty_return_pct = return_pct
+            excess_pts = 0.0 if return_pct is not None else None
+        else:
+            _, _, _, _, _, _, raw_nifty_ret = _window_bars_and_return(nifty_hist.bars, as_of, cutoff)
+            nifty_return_pct = round_or_none(raw_nifty_ret, 2)
+            excess_pts = (
+                round_or_none(raw_ret - raw_nifty_ret, 2)
+                if raw_ret is not None and raw_nifty_ret is not None
+                else None
+            )
+
+        valid = [(bar.date, bar.close) for bar in window if bar.close is not None]
+        if valid:
+            high_date, high_close = max(valid, key=lambda pair: pair[1])
+            low_date, low_close = min(valid, key=lambda pair: pair[1])
+            high = {"close": high_close, "date": high_date}
+            low = {"close": low_close, "date": low_date}
+        else:
+            high = None
+            low = None
+
+        payload: dict[str, Any] = {
+            "source": source,
+            "as_of": as_of,
+            "symbol": canonical_symbol,
+            "period": period,
+            "from": from_date,
+            "to": to_date,
+            "start_close": start_close,
+            "end_close": end_close,
+            "return_pct": return_pct,
+            "high": high,
+            "low": low,
+            "max_drawdown_pct": _max_drawdown_pct(window),
+            "nifty_return_pct": nifty_return_pct,
+            "excess_pts": excess_pts,
+            "points": _sample_points(window),
+        }
+        if window and not has_full:
+            payload["note"] = f"History starts {from_date}, which does not cover the full {period} window."
+        return _serialise(payload, [(payload, "points")])
+
+    @tool
+    def compare_stocks(symbols: list[str]) -> str:
+        """Compare 2 to 6 NSE stock symbols side-by-side on returns, technicals, delivery, sentiment, model estimate, and P/E. Prices are in rupees; null means FinAiMine has no value."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in symbols:
+            norm = normalise_symbol(raw)
+            if norm and norm not in seen:
+                seen.add(norm)
+                cleaned.append(norm)
+
+        if len(cleaned) < 2:
+            return _dumps({"error": "Provide 2 to 6 NSE symbols to compare.", "source": None, "as_of": None})
+
+        truncated = len(cleaned) > MAX_COMPARE_SYMBOLS
+        if truncated:
+            cleaned = cleaned[:MAX_COMPARE_SYMBOLS]
+
+        stocks_resp = build_stocks_response(ctx.warehouse, ctx.universe, ctx.settings)
+        by_symbol = {row.symbol: row for row in stocks_resp.stocks}
+        found: list[dict[str, Any]] = []
+        not_tracked: list[str] = []
+        for sym in cleaned:
+            row = by_symbol.get(sym)
+            if row is None:
+                not_tracked.append(sym)
+                continue
+            detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, sym)
+            found.append(_row_summary(row, detail.model if detail is not None else None))
+
+        if not found:
+            return _not_tracked(", ".join(not_tracked))
+
+        payload: dict[str, Any] = {
+            "source": stocks_resp.source,
+            "as_of": stocks_resp.as_of,
+            "stocks": found,
+        }
+        if not_tracked:
+            payload["not_tracked"] = not_tracked
+        if truncated:
+            payload["truncated"] = True
+        return _serialise(payload, [(payload, "stocks")])
+
+    @tool
+    def screen_stocks(
+        sort_by: SortField = "ret_1d_pct",
+        order: SortOrder = "desc",
+        limit: int = MAX_SCREEN_LIMIT,
+        delivery_spike: bool | None = None,
+        rsi_min: float | None = None,
+        rsi_max: float | None = None,
+        above_sma_200: bool | None = None,
+    ) -> str:
+        """Screen and rank tracked Nifty 50 stocks by sort_by and order ('desc' or 'asc'), up to 10 rows, excluding nulls; optional filters: delivery_spike, rsi_min, rsi_max, above_sma_200. Prices are in rupees; null means FinAiMine has no value."""
+        stocks_resp = build_stocks_response(ctx.warehouse, ctx.universe, ctx.settings)
+        candidates: list[StockRow] = []
+        for row in stocks_resp.stocks:
+            if delivery_spike is not None and row.delivery_spike is not delivery_spike:
+                continue
+            if rsi_min is not None and (row.rsi_14 is None or row.rsi_14 < rsi_min):
+                continue
+            if rsi_max is not None and (row.rsi_14 is None or row.rsi_14 > rsi_max):
+                continue
+            if above_sma_200 is not None and row.above_sma_200 is not above_sma_200:
+                continue
+            candidates.append(row)
+
+        present = [row for row in candidates if getattr(row, sort_by) is not None]
+        excluded_missing = len(candidates) - len(present)
+        present.sort(
+            key=lambda row: (
+                -float(getattr(row, sort_by)) if order == "desc" else float(getattr(row, sort_by)),
+                row.symbol,
+            )
+        )
+        effective_limit = max(1, min(limit, MAX_SCREEN_LIMIT))
+        selected = present[:effective_limit]
+
+        rows_out: list[dict[str, Any]] = []
+        for row in selected:
+            detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, row.symbol)
+            rows_out.append(_row_summary(row, detail.model if detail is not None else None))
+
+        payload: dict[str, Any] = {
+            "source": stocks_resp.source,
+            "as_of": stocks_resp.as_of,
+            "sort_by": sort_by,
+            "order": order,
+            "matched": len(present),
+            "excluded_missing": excluded_missing,
+            "stocks": rows_out,
+        }
+        return _serialise(payload, [(payload, "stocks")])
+
+    @tool
+    def get_market_overview() -> str:
+        """Get the latest NIFTY 50 level, market breadth, top gainers, losers, delivery spikes, most covered stocks, sentiment, and model summary. Prices are in rupees; null means FinAiMine has no value."""
+        ov = build_market_overview(ctx.warehouse, ctx.universe, ctx.settings)
+
+        def _top_estimate(item: Any) -> dict[str, Any] | None:
+            detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, item.symbol)
+            if detail is None or detail.model is None:
+                return None
+            return {
+                "symbol": item.symbol,
+                "name": item.name,
+                "predicted_return_pct": item.predicted_return_pct,
+                "implied_close": item.implied_close,
+                "baseline_return_pct": detail.model.baseline_return_pct,
+                "beats_baseline": detail.model.beats_baseline,
+            }
+
+        movers_out: dict[str, Any] = {
+            "gainers": [_compact_mover(r) for r in ov.movers.gainers],
+            "losers": [_compact_mover(r) for r in ov.movers.losers],
+            "delivery_spikes": [_compact_mover(r) for r in ov.movers.delivery_spikes],
+            "most_news": [_compact_mover(r) for r in ov.movers.most_news],
+        }
+        payload: dict[str, Any] = {
+            "source": ov.source,
+            "as_of": ov.as_of,
+            "nifty": {
+                "close": ov.nifty.close,
+                "change": ov.nifty.change,
+                "change_pct": ov.nifty.change_pct,
+                "date": ov.nifty.date,
+            },
+            "breadth": ov.breadth.model_dump(),
+            "movers": movers_out,
+            "sentiment": {
+                "last_session": ov.sentiment.last_session.model_dump(),
+                "most_covered": [c.model_dump() for c in ov.sentiment.most_covered],
+            },
+            "model": {
+                "as_of_date": ov.model.as_of_date,
+                "rows_total": ov.model.rows_total,
+                "rows_beating": ov.model.rows_beating,
+                "test_direction_accuracy_pct": ov.model.test_direction_accuracy_pct,
+                "baseline_direction_accuracy_pct": ov.model.baseline_direction_accuracy_pct,
+                "top_up": [est for e in ov.model.top_up if (est := _top_estimate(e)) is not None],
+                "top_down": [est for e in ov.model.top_down if (est := _top_estimate(e)) is not None],
+            },
+        }
+        return _serialise(
+            payload,
+            [
+                (movers_out, "gainers"),
+                (movers_out, "losers"),
+                (movers_out, "delivery_spikes"),
+                (movers_out, "most_news"),
+            ],
+        )
+
+    @tool
+    def get_news(
+        symbols: list[str] | None = None,
+        sentiment: SentimentFilter | None = None,
+        days: int = 7,
+        limit: int = MAX_NEWS_LIMIT,
+    ) -> str:
+        """Get recent news articles and sentiment counts, optionally filtered by NSE symbols, sentiment ('bullish', 'bearish', or 'neutral'), days (1 to 30, default 7), and limit (1 to 10, default 10). Prices are in rupees; null means FinAiMine has no value."""
+        tracked_set = {st.symbol for st in ctx.universe.stocks}
+        tracked_syms: list[str] = []
+        not_tracked: list[str] = []
+        if symbols:
+            for raw in symbols:
+                norm = normalise_symbol(raw)
+                if not norm:
+                    continue
+                if norm in tracked_set:
+                    if norm not in tracked_syms:
+                        tracked_syms.append(norm)
+                elif norm not in not_tracked:
+                    not_tracked.append(norm)
+            if not_tracked and not tracked_syms:
+                return _not_tracked(", ".join(not_tracked))
+
+        effective_days = max(1, min(days, MAX_NEWS_DAYS))
+        effective_limit = max(1, min(limit, MAX_NEWS_LIMIT))
+        end_date = ctx.today
+        start_date = ctx.today - timedelta(days=effective_days - 1)
+
+        resp = query_news(
+            ctx.warehouse,
+            ctx.universe,
+            symbols=tracked_syms,
+            sentiment=sentiment,
+            source=None,
+            start=start_date,
+            end=end_date,
+            cursor=None,
+            limit=effective_limit,
+            today=ctx.today,
+        )
+        items = [
+            {
+                "published_at_ist": item.published_at_ist,
+                "source": item.source,
+                "headline": item.headline,
+                "snippet": item.snippet,
+                "symbols": item.symbols,
+                "sentiment_label": item.sentiment_label,
+                "sentiment_compound": item.sentiment_compound,
+                "url": item.url,
+            }
+            for item in resp.items
+        ]
+        payload: dict[str, Any] = {
+            "source": resp.source,
+            "as_of": resp.as_of,
+            "days": effective_days,
+            "total": resp.summary.total,
+            "sentiment_counts": {
+                "bullish": resp.summary.bullish,
+                "bearish": resp.summary.bearish,
+                "neutral": resp.summary.neutral,
+            },
+            "most_covered": [c.model_dump() for c in resp.summary.most_covered],
+            "items": items,
+        }
+        if not_tracked:
+            payload["not_tracked"] = not_tracked
+        if resp.summary.total > len(items):
+            payload["truncated"] = True
+        return _serialise(payload, [(payload, "items")])
+
+    @tool
+    def get_funds(codes: list[str] | None = None) -> str:
+        """Get NAVs and trailing returns (1D, 1M, 3M, 6M, 1Y, 3Y/5Y CAGR, since start) for tracked Indian mutual funds; pass AMFI scheme codes or omit for all tracked funds. Prices are in rupees; null means FinAiMine has no value."""
+        clean_codes: list[str] = []
+        if codes:
+            seen: set[str] = set()
+            for raw in codes:
+                code = str(raw).strip()
+                if code and code not in seen:
+                    seen.add(code)
+                    clean_codes.append(code)
+        target_codes = (
+            clean_codes
+            if clean_codes
+            else [f.code for f in build_funds_response(ctx.warehouse, ctx.universe).funds]
+        )
+
+        funds_out: list[dict[str, Any]] = []
+        not_tracked: list[str] = []
+        as_of_dates: list[str] = []
+        for code in target_codes:
+            detail = build_fund_detail(ctx.warehouse, ctx.universe, code)
+            if detail is None:
+                not_tracked.append(code)
+                continue
+            if detail.as_of is not None:
+                as_of_dates.append(detail.as_of)
+            funds_out.append(
+                {
+                    "code": detail.fund.code,
+                    "name": detail.fund.name,
+                    "nav": detail.fund.nav,
+                    "nav_date": detail.fund.nav_date,
+                    "ret_1d_pct": detail.fund.ret_1d_pct,
+                    "returns": detail.returns.model_dump(),
+                    "history_start": detail.history_start,
+                    "history_points": detail.history_points,
+                }
+            )
+
+        if clean_codes and not funds_out:
+            return _not_tracked(", ".join(not_tracked))
+
+        payload: dict[str, Any] = {
+            "source": FUNDS_SOURCE,
+            "as_of": max(as_of_dates, default=None),
+            "funds": funds_out,
+        }
+        if not_tracked:
+            payload["not_tracked"] = not_tracked
+        return _serialise(payload, [(payload, "funds")])
+
+    @tool
+    def get_my_watchlist() -> str:
+        """Get the signed-in user's saved watchlist stocks and mutual funds with their tracked names. Prices are in rupees; null means FinAiMine has no value."""
+        raw, _ = ctx.state_store.get(ctx.username, "watchlist")
+        items, has_funds = _resolve_watchlist_items(raw, ctx)
+        if has_funds:
+            funds_resp = build_funds_response(ctx.warehouse, ctx.universe)
+            source = f"user_state,{FUNDS_SOURCE}"
+            as_of = funds_resp.as_of
+        else:
+            source = "user_state"
+            as_of = None
+
+        payload: dict[str, Any] = {
+            "source": source,
+            "as_of": as_of,
+            "items": items,
+        }
+        if not items:
+            payload["note"] = "No watchlist saved yet."
+        return _serialise(payload, [(payload, "items")])
+
+    return [
+        find_securities,
+        get_stock,
+        get_price_history,
+        compare_stocks,
+        screen_stocks,
+        get_market_overview,
+        get_news,
+        get_funds,
+        get_my_watchlist,
+    ]
+
+
+__all__ = [
+    "MAX_TOOL_OUTPUT_CHARS",
+    "STOCK_SOURCE",
+    "ToolContext",
+    "make_tools",
+    "result_provenance",
+    "step_label",
 ]

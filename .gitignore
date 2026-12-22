@@ -58,3 +58,6 @@ coverage.xml
 
 # Saved UI state (SQLite)
 state/
+
+# Live-check logs (the summary .md is committed, the raw jsonl is not)
+docs/superpowers/reports/*.jsonl

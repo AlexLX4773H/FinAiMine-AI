@@ -1,0 +1,781 @@
+"""The chat routes of design §7: session CRUD, the status route and the streamed turn."""
+
+import asyncio
+import json
+import time
+from collections.abc import Callable
+
+import anyio
+import httpx
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+from langchain_core.messages.tool import tool_call
+from starlette.websockets import WebSocketDisconnect
+
+from agent.gate import RunGate
+from agent.runner import ChatEvent, TurnRequest, TurnRunner
+from api.chat_schemas import ChatMessageOut, ChatSessionDetailOut, ChatSessionOut, ChatSessionsOut, ChatStatusOut
+from api.deps import get_turn_runner
+from api.routes_chat import PendingTurn
+from config.settings import load_settings
+from core.auth import SessionChecker
+from core.chat_store import DEFAULT_TITLE
+from main import create_app
+from tests.fakes import ScriptedChatModel
+
+UI_ORIGIN = "http://casaos.local:5173"
+FOREIGN_ORIGIN = "http://evil.example"
+WORKSPACE = "http://workspace.test:8090"
+MODEL = "qwen3.8:latest"
+BASE = "http://testserver"
+JSON_HEADERS = {"Content-Type": "application/json"}
+BUSY = {"detail": "This chat is already answering."}
+FULL = {"detail": "The assistant is busy. Try again in a minute."}
+NO_CHAT = {"detail": "No such chat."}
+
+
+# ---- helpers -----------------------------------------------------------------------------
+
+
+def ollama_handler(tags: tuple[str, ...] = (MODEL,), running: tuple[str, ...] = (MODEL,)):
+    def handler(request: httpx.Request) -> httpx.Response:
+        names = running if request.url.path == "/api/ps" else tags
+        return httpx.Response(200, json={"models": [{"name": name, "model": name} for name in names]})
+
+    return handler
+
+
+def ollama_client(handler: Callable[[httpx.Request], httpx.Response] | None = None) -> httpx.AsyncClient:
+    """An Ollama that never leaves the process: no test may reach a real one."""
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler or ollama_handler()))
+
+
+class Models:
+    """The model factory: hands out the scripted models in order, then a fresh one-line answer each time."""
+
+    def __init__(self) -> None:
+        self._queue: list[ScriptedChatModel] = []
+
+    def push(self, model: ScriptedChatModel) -> ScriptedChatModel:
+        self._queue.append(model)
+        return model
+
+    def __call__(self) -> ScriptedChatModel:
+        return self._queue.pop(0) if self._queue else ScriptedChatModel([AIMessage(content="Noted.")])
+
+
+def whoami(request: httpx.Request) -> httpx.Response:
+    cookie = request.headers.get("cookie", "")
+    users = {"finaimine_session=alice": "alice", "finaimine_session=bob": "bob"}
+    if cookie in users:
+        return httpx.Response(200, json={"user": users[cookie], "role": "reader"})
+    return httpx.Response(401, json={"detail": "login required"})
+
+
+def build_app(
+    tmp_path,
+    wh_root,
+    config_root,
+    models: Models,
+    *,
+    auth: str = "dev",
+    client: httpx.AsyncClient | None = None,
+    **env: str,
+):
+    settings = load_settings(
+        {
+            "FINAIMINE_AUTH_MODE": auth,
+            "WORKSPACE_URL": WORKSPACE,
+            "UI_ORIGINS": UI_ORIGIN,
+            "DELTA_WAREHOUSE_PATH": str(wh_root),
+            "CONFIG_STORE_PATH": str(config_root),
+            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+            "CHAT_DB_PATH": str(tmp_path / "state" / "chat.db"),
+            "CHAT_WARMUP": "false",
+            **env,
+        }
+    )
+    checker = SessionChecker(WORKSPACE, transport=httpx.MockTransport(whoami)) if auth == "session" else None
+    return create_app(
+        settings,
+        session_checker=checker,
+        model_factory=models,
+        ollama_client=client or ollama_client(),
+    )
+
+
+@pytest.fixture
+def models() -> Models:
+    return Models()
+
+
+@pytest.fixture
+def app(tmp_path, wh_root, config_root, models):
+    return build_app(tmp_path, wh_root, config_root, models)
+
+
+@pytest.fixture
+def chat(app) -> TestClient:
+    return TestClient(app)
+
+
+def parse_sse(body: str) -> list[tuple[str, dict]]:
+    """``(event, data)`` for every event in an SSE body; comment-only blocks (keep-alives) are skipped."""
+    events: list[tuple[str, dict]] = []
+    for block in body.replace("\r\n", "\n").split("\n\n"):
+        name = None
+        data: list[str] = []
+        for line in block.split("\n"):
+            if line.startswith("event:"):
+                name = line[len("event:") :].strip()
+            elif line.startswith("data:"):
+                data.append(line[len("data:") :].removeprefix(" "))
+        if name is not None:
+            events.append((name, json.loads("\n".join(data))))
+    return events
+
+
+def new_session(client: TestClient, **body) -> dict:
+    response = client.post("/api/chat/sessions", json=body)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def send(client: TestClient, session_id: str, text: str = "Hello", **body) -> httpx.Response:
+    return client.post(f"/api/chat/sessions/{session_id}/messages", json={"text": text, **body})
+
+
+def as_user(name: str) -> dict[str, str]:
+    return {"Cookie": f"finaimine_session={name}", "Origin": UI_ORIGIN}
+
+
+# ---- sessions ----------------------------------------------------------------------------
+
+
+def test_session_crud_round_trip(chat):
+    created = chat.post("/api/chat/sessions", json={})
+    assert created.status_code == 201
+    session = ChatSessionOut.model_validate(created.json())
+    assert session.title == DEFAULT_TITLE
+    assert session.context is None
+    assert session.message_count == 0
+    assert session.created_at.endswith("+05:30") and session.updated_at.endswith("+05:30")
+
+    listed = ChatSessionsOut.model_validate(chat.get("/api/chat/sessions").json())
+    assert [s.id for s in listed.sessions] == [session.id]
+    assert listed.next_cursor is None
+
+    got = ChatSessionDetailOut.model_validate(chat.get(f"/api/chat/sessions/{session.id}").json())
+    assert got.session == session
+    assert got.messages == []
+
+    renamed = chat.patch(f"/api/chat/sessions/{session.id}", json={"title": "  Reliance notes  "})
+    assert renamed.status_code == 200
+    assert ChatSessionOut.model_validate(renamed.json()).title == "Reliance notes"
+
+    deleted = chat.request("DELETE", f"/api/chat/sessions/{session.id}", json={})
+    assert deleted.status_code == 204 and deleted.content == b""
+    missing = chat.get(f"/api/chat/sessions/{session.id}")
+    assert missing.status_code == 404 and missing.json() == NO_CHAT
+    assert chat.get("/api/chat/sessions").json() == {"sessions": [], "next_cursor": None}
+
+
+def test_a_new_session_keeps_the_context_chip_with_the_symbol_normalised(chat):
+    session = new_session(chat, context={"kind": "stock", "symbol": " reliance.ns "})
+    assert session["context"] == {"kind": "stock", "symbol": "RELIANCE"}
+    assert new_session(chat, context={"kind": "watchlist"})["context"] == {"kind": "watchlist"}
+    assert new_session(chat, context={"kind": "funds"})["context"] == {"kind": "funds"}
+    assert new_session(chat, context=None)["context"] is None
+
+
+def test_rename_limits_and_unknown_fields(chat):
+    sid = new_session(chat)["id"]
+    path = f"/api/chat/sessions/{sid}"
+    assert chat.patch(path, json={"title": "   "}).status_code == 422
+    assert chat.patch(path, json={"title": "x" * 81}).status_code == 422
+    assert chat.patch(path, json={"title": "x" * 80}).status_code == 200
+    assert chat.patch(path, json={}).status_code == 422
+    assert chat.patch(path, json={"title": "ok", "extra": 1}).status_code == 422
+    assert chat.post("/api/chat/sessions", json={"context": {"kind": "bogus"}}).status_code == 422
+    assert chat.post("/api/chat/sessions", json={"context": {"kind": "funds", "x": 1}}).status_code == 422
+    assert chat.post("/api/chat/sessions", json={"surprise": True}).status_code == 422
+
+
+def test_sessions_list_newest_first_with_a_cursor(chat):
+    ids = [new_session(chat)["id"] for _ in range(3)]
+    send(chat, ids[0], "Touch the oldest chat so it becomes the newest")
+    first = chat.get("/api/chat/sessions", params={"limit": 2}).json()
+    assert [s["id"] for s in first["sessions"]] == [ids[0], ids[2]]
+    assert first["next_cursor"]
+    second = chat.get("/api/chat/sessions", params={"limit": 2, "cursor": first["next_cursor"]}).json()
+    assert [s["id"] for s in second["sessions"]] == [ids[1]]
+    assert second["next_cursor"] is None
+    for bad in ({"limit": 0}, {"limit": 101}, {"cursor": "!!not-a-cursor!!"}):
+        assert chat.get("/api/chat/sessions", params=bad).status_code == 422, bad
+
+
+def test_other_users_session_is_404_everywhere(tmp_path, wh_root, config_root, models):
+    app = build_app(tmp_path, wh_root, config_root, models, auth="session")
+    client = TestClient(app)
+    alice, bob = as_user("alice"), as_user("bob")
+    sid = client.post("/api/chat/sessions", json={}, headers=alice).json()["id"]
+    path = f"/api/chat/sessions/{sid}"
+
+    attempts = [
+        client.get(path, headers=bob),
+        client.patch(path, json={"title": "Mine now"}, headers=bob),
+        client.request("DELETE", path, json={}, headers=bob),
+        client.post(f"{path}/messages", json={"text": "hi"}, headers=bob),
+    ]
+    for response in attempts:
+        assert response.status_code == 404 and response.json() == NO_CHAT
+    assert client.get("/api/chat/sessions", headers=bob).json() == {"sessions": [], "next_cursor": None}
+
+    # Nothing of Bob's attempts touched it, and a missing id answers exactly the same.
+    got = client.get(path, headers=alice).json()
+    assert got["session"]["title"] == DEFAULT_TITLE and got["messages"] == []
+    missing = client.get("/api/chat/sessions/nope", headers=bob)
+    assert (missing.status_code, missing.json()) == (404, NO_CHAT)
+
+
+# ---- writes: JSON only, from an allowed Origin ---------------------------------------------
+
+
+def test_writes_need_json_and_an_allowed_origin(tmp_path, wh_root, config_root, models):
+    client = TestClient(build_app(tmp_path, wh_root, config_root, models, auth="session"))
+    alice = {"Cookie": "finaimine_session=alice"}
+    sid = client.post("/api/chat/sessions", json={}, headers={**alice, "Origin": UI_ORIGIN}).json()["id"]
+    writes = [
+        ("POST", "/api/chat/sessions", b"{}"),
+        ("PATCH", f"/api/chat/sessions/{sid}", b'{"title": "Renamed"}'),
+        ("DELETE", f"/api/chat/sessions/{sid}", b"{}"),
+        ("POST", f"/api/chat/sessions/{sid}/messages", b'{"text": "hi"}'),
+    ]
+
+    def attempt(method: str, path: str, body: bytes, headers: dict[str, str]) -> httpx.Response:
+        request = client.build_request(method, path, content=body, headers=headers)
+        request.headers.pop("content-type", None)
+        for name, value in headers.items():
+            request.headers[name] = value
+        return client.send(request)
+
+    for method, path, body in writes:
+        no_type = attempt(method, path, body, alice)
+        assert (no_type.status_code, no_type.json()) == (415, {"detail": "Send JSON."}), (method, path)
+        plain = attempt(method, path, body, {**alice, "Content-Type": "text/plain"})
+        assert plain.status_code == 415, (method, path)
+        foreign = attempt(method, path, body, {**alice, **JSON_HEADERS, "Origin": FOREIGN_ORIGIN})
+        assert (foreign.status_code, foreign.json()) == (403, {"detail": "Origin not allowed."}), (method, path)
+
+    # None of that touched the chat; JSON from the UI origin does.
+    assert client.get(f"/api/chat/sessions/{sid}", headers=alice).json()["session"]["title"] == DEFAULT_TITLE
+    deleted = client.request("DELETE", f"/api/chat/sessions/{sid}", json={}, headers=as_user("alice"))
+    assert deleted.status_code == 204
+
+
+# ---- the streamed turn -----------------------------------------------------------------------
+
+
+def test_send_streams_events_in_order(chat, models):
+    models.push(
+        ScriptedChatModel(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="call_rel")],
+                ),
+                AIMessage(content="RELIANCE closed at ₹2,936.25."),
+            ]
+        )
+    )
+    sid = new_session(chat)["id"]
+    response = send(chat, sid, "How did RELIANCE close?")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+
+    events = parse_sse(response.text)
+    names = [name for name, _ in events]
+    first_token = names.index("token")
+    last_token = len(names) - 1 - names[::-1].index("token")
+    assert [
+        (name, data.get("phase") or data.get("state")) if name in ("status", "step") else name
+        for name, data in events[:first_token]
+    ] == [
+        "accepted",
+        "title",
+        ("status", "thinking"),
+        ("step", "running"),
+        ("step", "done"),
+        ("status", "thinking"),
+        ("status", "writing"),
+    ]
+    assert set(names[first_token : last_token + 1]) == {"token"}
+    assert names[last_token + 1 :] == ["done"]
+
+    accepted, done = events[0][1], events[-1][1]
+    user_message = ChatMessageOut.model_validate(accepted["user_message"])
+    answer = ChatMessageOut.model_validate(done["message"])
+    assert user_message.role == "user" and user_message.text == "How did RELIANCE close?"
+    assert answer.role == "assistant" and answer.status == "complete"
+    assert answer.id == accepted["assistant_message_id"]
+    assert answer.text == "".join(data["text"] for name, data in events if name == "token")
+    assert [step.tool for step in answer.steps] == ["get_stock"]
+    assert answer.sources and answer.created_at.endswith("+05:30")
+    assert events[names.index("title")][1] == {"title": "How did RELIANCE close?"}
+
+    # The stream and the REST read say the same thing.
+    stored = ChatSessionDetailOut.model_validate(chat.get(f"/api/chat/sessions/{sid}").json())
+    assert stored.messages == [user_message, answer]
+    assert stored.session.title == "How did RELIANCE close?" and stored.session.message_count == 2
+
+
+def test_the_user_context_chip_travels_with_the_message(chat):
+    sid = new_session(chat)["id"]
+    response = send(chat, sid, "And this one?", context={"kind": "stock", "symbol": "tcs.ns"})
+    assert response.status_code == 200
+    accepted = parse_sse(response.text)[0][1]
+    assert accepted["user_message"]["context"] == {"kind": "stock", "symbol": "TCS"}
+
+
+def test_sse_response_headers(chat):
+    sid = new_session(chat)["id"]
+    response = send(chat, sid)
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["x-accel-buffering"] == "no"
+
+
+def test_text_limits(chat):
+    sid = new_session(chat)["id"]
+    for bad in ("", "   \n\t ", "x" * 4001):
+        response = send(chat, sid, bad)
+        assert response.status_code == 422, len(bad)
+        assert response.headers["content-type"].startswith("application/json")
+    assert send(chat, sid, "x" * 4000).status_code == 200
+    padded = send(chat, sid, "  " + "y" * 4000 + "  ")  # the limit counts the trimmed text
+    assert padded.status_code == 200
+    assert parse_sse(padded.text)[0][1]["user_message"]["text"] == "y" * 4000
+    assert chat.post(f"/api/chat/sessions/{sid}/messages", json={"text": "hi", "extra": 1}).status_code == 422
+    assert chat.post(f"/api/chat/sessions/{sid}/messages", json={}).status_code == 422
+    # Refused bodies left no claim behind: the chat still answers.
+    assert send(chat, sid, "Still here?").status_code == 200
+
+
+def test_unknown_stock_context_is_422(chat):
+    expected = {"detail": "FinAiMine doesn't track AAPL."}
+    refused = chat.post("/api/chat/sessions", json={"context": {"kind": "stock", "symbol": "aapl"}})
+    assert (refused.status_code, refused.json()) == (422, expected)
+
+    sid = new_session(chat)["id"]
+    refused = send(chat, sid, "What about it?", context={"kind": "stock", "symbol": "AAPL"})
+    assert (refused.status_code, refused.json()) == (422, expected)
+    assert chat.get(f"/api/chat/sessions/{sid}").json()["messages"] == []
+    assert send(chat, sid, "What about RELIANCE?", context={"kind": "stock", "symbol": "RELIANCE"}).status_code == 200
+
+
+# ---- one run per chat, one model run at a time ---------------------------------------------------
+
+
+def test_second_send_to_a_busy_chat_is_409(app, models):
+    async def scenario() -> tuple[httpx.Response, httpx.Response]:
+        started, release = asyncio.Event(), asyncio.Event()
+        models.push(ScriptedChatModel([AIMessage(content="A slow answer.")], gate=release, started=started))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+            sid = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            url = f"/api/chat/sessions/{sid}/messages"
+            first = asyncio.create_task(client.post(url, json={"text": "first"}))
+            await asyncio.wait_for(started.wait(), 10)
+            second = await client.post(url, json={"text": "second"})
+            assert not first.done()  # still held open: the 409 came while the first stream was live
+            release.set()
+            first_response = await asyncio.wait_for(first, 10)
+            third = await client.post(url, json={"text": "third"})  # the claim was released at the end
+            assert third.status_code == 200
+        stored = app.state.chat_store.messages("dev", sid)
+        assert [m.text for m in stored if m.role == "user"] == ["first", "third"]
+        return second, first_response
+
+    second, first = asyncio.run(scenario())
+    assert (second.status_code, second.json()) == (409, BUSY)
+    assert "event-stream" not in second.headers["content-type"]
+    assert "event: " not in second.text
+    assert first.status_code == 200 and parse_sse(first.text)[-1][0] == "done"
+
+
+def test_full_queue_is_429_and_frees_the_session_claim(tmp_path, wh_root, config_root, models):
+    app = build_app(tmp_path, wh_root, config_root, models, CHAT_MAX_CONCURRENT_RUNS="1", CHAT_MAX_QUEUE="0")
+
+    async def scenario() -> list[httpx.Response]:
+        started, release = asyncio.Event(), asyncio.Event()
+        models.push(ScriptedChatModel([AIMessage(content="Holding the only slot.")], gate=release, started=started))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+            held = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            other = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            first = asyncio.create_task(client.post(f"/api/chat/sessions/{held}/messages", json={"text": "hold"}))
+            await asyncio.wait_for(started.wait(), 10)
+            url = f"/api/chat/sessions/{other}/messages"
+            full_once = await client.post(url, json={"text": "me too"})
+            full_twice = await client.post(url, json={"text": "me too"})  # 429 again, never 409
+            release.set()
+            await asyncio.wait_for(first, 10)
+            served = await client.post(url, json={"text": "now?"})
+            return [full_once, full_twice, served]
+
+    full_once, full_twice, served = asyncio.run(scenario())
+    for full in (full_once, full_twice):
+        assert (full.status_code, full.json()) == (429, FULL)
+        assert "event-stream" not in full.headers["content-type"]
+    assert served.status_code == 200 and parse_sse(served.text)[-1][0] == "done"
+
+
+def test_a_client_that_hangs_up_stops_the_answer_and_frees_the_chat(tmp_path, wh_root, config_root, models):
+    app = build_app(tmp_path, wh_root, config_root, models, CHAT_MAX_CONCURRENT_RUNS="1", CHAT_MAX_QUEUE="0")
+
+    async def scenario() -> str:
+        started, never = asyncio.Event(), asyncio.Event()
+        models.push(
+            ScriptedChatModel(
+                [AIMessage(content="One two three four five six")],
+                gate=never,
+                started=started,
+                hold_after_chunks=2,
+            )
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+            sid = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            body = json.dumps({"text": "Tell me a story"}).encode()
+            hang_up = asyncio.Event()
+            requests = [{"type": "http.request", "body": body, "more_body": False}]
+
+            async def receive() -> dict:
+                if requests:
+                    return requests.pop(0)
+                await hang_up.wait()
+                return {"type": "http.disconnect"}
+
+            async def send_(message: dict) -> None:
+                pass
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": f"/api/chat/sessions/{sid}/messages",
+                "raw_path": f"/api/chat/sessions/{sid}/messages".encode(),
+                "query_string": b"",
+                "headers": [
+                    (b"host", b"testserver"),
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                ],
+                "client": ("127.0.0.1", 50000),
+                "server": ("testserver", 80),
+            }
+            turn = asyncio.create_task(app(scope, receive, send_))
+            await asyncio.wait_for(started.wait(), 10)
+            await asyncio.sleep(0.2)  # let the first words reach the runner
+            hang_up.set()
+            await asyncio.wait_for(turn, 10)
+
+            stored = app.state.chat_store.messages("dev", sid)
+            assert [(m.role, m.status) for m in stored] == [("user", "complete"), ("assistant", "stopped")]
+            assert stored[1].text.startswith("One two")
+            # The chat and the only model slot are free again (a queue of 0 would answer 429 otherwise).
+            again = await client.post(f"/api/chat/sessions/{sid}/messages", json={"text": "Again"})
+            assert again.status_code == 200
+            return parse_sse(again.text)[-1][0]
+
+    assert asyncio.run(scenario()) == "done"
+
+
+def post_scope(path: str, body: bytes) -> dict:
+    """An ASGI scope for a JSON POST, with the spec version uvicorn reports (disconnects arrive via receive)."""
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+    }
+
+
+async def assert_chat_and_slot_are_free(client: httpx.AsyncClient, session_id: str, other_id: str) -> None:
+    """No garbage collection, no waiting: another chat is admitted at once (a queue of 0 answers 429 if the
+    one run slot were still held) and the hung-up chat is not 409."""
+    other = await client.post(f"/api/chat/sessions/{other_id}/messages", json={"text": "Is the slot free?"})
+    assert other.status_code == 200, other.text
+    assert parse_sse(other.text)[-1][0] == "done"
+    same = await client.post(f"/api/chat/sessions/{session_id}/messages", json={"text": "Is the chat free?"})
+    assert same.status_code == 200, same.text
+    assert parse_sse(same.text)[-1][0] == "done"
+
+
+def test_a_hang_up_right_after_the_body_frees_the_chat_and_the_slot(tmp_path, wh_root, config_root, models):
+    app = build_app(tmp_path, wh_root, config_root, models, CHAT_MAX_CONCURRENT_RUNS="1", CHAT_MAX_QUEUE="0")
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+            sid = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            other = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            body = json.dumps({"text": "Tell me a story"}).encode()
+            script = [{"type": "http.request", "body": body, "more_body": False}]
+
+            async def receive() -> dict:
+                return script.pop(0) if script else {"type": "http.disconnect"}  # gone before the first byte
+
+            async def send_(message: dict) -> None:
+                pass
+
+            path = f"/api/chat/sessions/{sid}/messages"
+            await asyncio.wait_for(app(post_scope(path, body), receive, send_), 10)
+
+            stored = app.state.chat_store.messages("dev", sid)
+            assert [(m.role, m.status) for m in stored] == [("user", "complete"), ("assistant", "stopped")]
+            await assert_chat_and_slot_are_free(client, sid, other)
+
+    asyncio.run(scenario())
+
+
+def test_a_hang_up_while_the_response_is_backed_up_frees_the_chat_and_the_slot(
+    tmp_path, wh_root, config_root, models
+):
+    app = build_app(tmp_path, wh_root, config_root, models, CHAT_MAX_CONCURRENT_RUNS="1", CHAT_MAX_QUEUE="0")
+    words = [f"w{i}" for i in range(400)]
+
+    async def scenario() -> None:
+        stalled, held, never = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        # A fast burst of tokens, with the model parked after 200 pieces so the run is mid-answer.
+        models.push(
+            ScriptedChatModel(
+                [AIMessage(content=" ".join(words))], gate=never, started=held, hold_after_chunks=200
+            )
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+            sid = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            other = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            body = json.dumps({"text": "Count for me"}).encode()
+            hang_up = asyncio.Event()
+            script = [{"type": "http.request", "body": body, "more_body": False}]
+
+            async def receive() -> dict:
+                if script:
+                    return script.pop(0)
+                await hang_up.wait()
+                return {"type": "http.disconnect"}
+
+            async def send_(message: dict) -> None:
+                if message["type"] == "http.response.body":
+                    stalled.set()
+                    await never.wait()  # a client that stopped reading: the server's send never returns
+
+            path = f"/api/chat/sessions/{sid}/messages"
+            turn = asyncio.create_task(app(post_scope(path, body), receive, send_))
+            await asyncio.wait_for(stalled.wait(), 10)
+            await asyncio.wait_for(held.wait(), 10)
+            await asyncio.sleep(0.1)  # settle: lets the stalled send back the event pipeline up
+            hang_up.set()
+            try:
+                await asyncio.wait_for(turn, 10)
+            except BaseExceptionGroup as noise:
+                # FastAPI's own teardown, when its keep-alive pump was mid-send to a client that left.
+                # uvicorn logs it after the client is gone; it is not ours and must be nothing else.
+                assert noise.split(anyio.BrokenResourceError)[1] is None
+
+            stored = app.state.chat_store.messages("dev", sid)
+            assert [(m.role, m.status) for m in stored] == [("user", "complete"), ("assistant", "stopped")]
+            assert stored[1].text.startswith("w0 ")
+            await assert_chat_and_slot_are_free(client, sid, other)
+
+    asyncio.run(scenario())
+
+
+def test_a_turn_dropped_before_the_stream_starts_is_released(tmp_path, wh_root, config_root, models):
+    app = build_app(tmp_path, wh_root, config_root, models, CHAT_MAX_CONCURRENT_RUNS="1", CHAT_MAX_QUEUE="0")
+
+    def runner_is_down() -> TurnRunner:
+        raise HTTPException(503, "No runner.")
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+            sid = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            other = (await client.post("/api/chat/sessions", json={})).json()["id"]
+            url = f"/api/chat/sessions/{sid}/messages"
+            # begin_turn has already claimed the chat and joined the queue when this later dependency refuses.
+            app.dependency_overrides[get_turn_runner] = runner_is_down
+            refused = await client.post(url, json={"text": "Never starts"})
+            assert (refused.status_code, refused.json()) == (503, {"detail": "No runner."})
+            del app.dependency_overrides[get_turn_runner]
+            assert app.state.chat_store.messages("dev", sid) == []  # the runner never ran
+            await assert_chat_and_slot_are_free(client, sid, other)
+
+    asyncio.run(scenario())
+
+
+def test_a_turn_that_never_started_is_released_exactly_once():
+    gate = RunGate(max_concurrent=1, max_queue=0)
+    assert gate.claim_session("s1")
+    ticket = gate.try_join()
+    assert ticket is not None
+    turn = PendingTurn(gate=gate, ticket=ticket, request=TurnRequest("dev", "s1", "hi", None))
+    asyncio.run(turn.finish())
+    asyncio.run(turn.finish())
+    assert gate.claim_session("s1") is True and gate.try_join() is not None  # both are free again
+
+
+def test_finishing_a_started_turn_closes_the_runner_stream_and_leaves_the_release_to_it():
+    closed: list[str] = []
+
+    async def parked_stream():  # a runner stream suspended at a yield, as when a client hangs up
+        try:
+            yield ChatEvent("status", {"phase": "thinking"})
+        finally:
+            closed.append("closed")
+
+    class Runner:
+        def run(self, request: TurnRequest, ticket) -> object:
+            return parked_stream()
+
+    async def scenario() -> None:
+        gate = RunGate(max_concurrent=1, max_queue=0)
+        assert gate.claim_session("s2")
+        ticket = gate.try_join()
+        turn = PendingTurn(gate=gate, ticket=ticket, request=TurnRequest("dev", "s2", "hi", None))
+        events = turn.start(Runner())
+        assert (await events.__anext__()).name == "status"
+        await turn.finish()
+        await turn.finish()  # closing twice is harmless
+        assert closed == ["closed"]
+        # The stream stands in for the runner, which does the releasing: finish itself released nothing.
+        assert gate.claim_session("s2") is False
+        assert gate.try_join() is None
+
+    asyncio.run(scenario())
+
+
+# ---- status, CORS and the removed routes -------------------------------------------------------
+
+
+def test_status_route_reports_unavailable_without_500(tmp_path, wh_root, config_root, models):
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Ollama is not running", request=request)
+
+    client = TestClient(build_app(tmp_path, wh_root, config_root, models, client=ollama_client(down)))
+    response = client.get("/api/chat/status")
+    assert response.status_code == 200
+    assert response.json() == {"provider": "ollama", "model": MODEL, "available": False, "loaded": False}
+    ChatStatusOut.model_validate(response.json())
+
+
+@pytest.mark.parametrize(
+    ("tags", "running", "expected"),
+    [
+        ((MODEL,), (MODEL,), {"available": True, "loaded": True}),
+        ((MODEL,), (), {"available": True, "loaded": False}),
+        (("llama3:8b",), (), {"available": False, "loaded": False}),
+    ],
+)
+def test_status_route_reads_the_models_ollama_reports(tmp_path, wh_root, config_root, models, tags, running, expected):
+    client = TestClient(
+        build_app(tmp_path, wh_root, config_root, models, client=ollama_client(ollama_handler(tags, running)))
+    )
+    assert client.get("/api/chat/status").json() == {"provider": "ollama", "model": MODEL, **expected}
+
+
+def test_old_chat_routes_are_gone(chat):
+    assert chat.post("/api/chat", json={"message": "hi"}).status_code in (404, 405)
+    assert chat.post("/api/stocks/RELIANCE/chat", json={"message": "hi"}).status_code in (404, 405)
+    with pytest.raises(WebSocketDisconnect):
+        with chat.websocket_connect("/ws/chat") as ws:
+            ws.send_json({"message": "hi"})
+            ws.receive_json()
+
+
+@pytest.mark.parametrize("method", ["PATCH", "DELETE", "POST", "PUT"])  # every method the UI may send
+def test_cors_allows_patch_and_delete_from_ui_origins(chat, method):
+    response = chat.options(
+        "/api/chat/sessions/abc",
+        headers={
+            "Origin": UI_ORIGIN,
+            "Access-Control-Request-Method": method,
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert response.status_code == 200, method
+    assert response.headers["access-control-allow-origin"] == UI_ORIGIN
+    allowed = {m.strip() for m in response.headers["access-control-allow-methods"].split(",")}
+    assert {"GET", "PUT", "POST", "PATCH", "DELETE"} <= allowed
+    assert response.headers["access-control-allow-credentials"] == "true"
+    refused = chat.options(
+        "/api/chat/sessions/abc",
+        headers={"Origin": FOREIGN_ORIGIN, "Access-Control-Request-Method": method},
+    )
+    assert refused.status_code == 400
+
+
+# ---- start-up: the warm-up and the shared Ollama client ----------------------------------------
+
+
+def warmup_probe() -> tuple[list[str], httpx.AsyncClient]:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"models": []})
+
+    return seen, ollama_client(handler)
+
+
+def test_warm_up_runs_at_start_up_when_enabled_and_the_given_client_stays_open(tmp_path, wh_root, config_root, models):
+    seen, client = warmup_probe()
+    app = build_app(tmp_path, wh_root, config_root, models, client=client, CHAT_WARMUP="true")
+    with TestClient(app):
+        for _ in range(100):
+            if seen:
+                break
+            time.sleep(0.02)
+    assert seen == ["/api/generate"]
+    assert not client.is_closed  # an injected client belongs to its owner
+
+
+def test_no_warm_up_when_disabled(tmp_path, wh_root, config_root, models):
+    seen, client = warmup_probe()
+    app = build_app(tmp_path, wh_root, config_root, models, client=client, CHAT_WARMUP="false")
+    with TestClient(app) as started:
+        assert started.get("/api/health").status_code == 200
+        time.sleep(0.1)
+    assert seen == []
+
+
+def test_the_default_client_is_made_on_first_use_and_closed_at_shutdown(tmp_path, wh_root, config_root, models):
+    settings = load_settings(
+        {
+            "FINAIMINE_AUTH_MODE": "dev",
+            "DELTA_WAREHOUSE_PATH": str(wh_root),
+            "CONFIG_STORE_PATH": str(config_root),
+            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+            "CHAT_DB_PATH": str(tmp_path / "state" / "chat.db"),
+            "OLLAMA_URL": "http://ollama.invalid:11434",  # never resolved: the client is never asked
+            "CHAT_WARMUP": "false",
+        }
+    )
+    app = create_app(settings, model_factory=models)
+    with TestClient(app):
+        client = app.state.ollama_client()
+        assert app.state.ollama_client() is client
+        assert not client.is_closed
+    assert client.is_closed
