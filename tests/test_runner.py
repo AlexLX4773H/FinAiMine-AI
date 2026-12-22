@@ -165,6 +165,7 @@ def test_event_order_for_a_tool_answer(tmp_path, settings, wh_root, config_root)
     last_token = len(summary) - 1 - summary[::-1].index("token")
     assert summary[:first_token] == [
         "accepted",
+        "title",
         ("status", "thinking"),
         ("step", "running"),
         ("step", "done"),
@@ -172,7 +173,7 @@ def test_event_order_for_a_tool_answer(tmp_path, settings, wh_root, config_root)
         ("status", "writing"),
     ]
     assert all(item == "token" for item in summary[first_token : last_token + 1])
-    assert summary[last_token + 1 :] == ["title", "done"]
+    assert summary[last_token + 1 :] == ["done"]
 
     step_running = next(ev.data for ev in events if ev.name == "step" and ev.data["state"] == "running")
     step_done = next(ev.data for ev in events if ev.name == "step" and ev.data["state"] == "done")
@@ -737,6 +738,8 @@ def test_model_unreachable_ends_with_model_unavailable_and_keeps_the_chat_usable
 
     events1 = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "First try"))
     _assert_ends_with_single_done_or_error(events1)
+    assert [ev.name for ev in events1[:2]] == ["accepted", "title"]
+    assert events1[1].data == {"title": "First try"}
     err = events1[-1]
     assert err.name == "error"
     assert err.data["code"] == "model_unavailable"
@@ -749,14 +752,90 @@ def test_model_unreachable_ends_with_model_unavailable_and_keeps_the_chat_usable
     assert stored_after_err[0].text == "First try"
     assert stored_after_err[1].status == "failed"
     assert stored_after_err[1].text == "Partial "
-    assert store.get_session("alice", sess.id).title == DEFAULT_TITLE
+    assert store.get_session("alice", sess.id).title == "First try"
 
-    # Session lock and queue slot are free, so a second turn succeeds.
+    # Session lock and queue slot are free, so a second turn succeeds without retitling.
     events2 = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Second try"))
     _assert_ends_with_single_done_or_error(events2)
+    assert [ev for ev in events2 if ev.name == "title"] == []
+    assert store.get_session("alice", sess.id).title == "First try"
     assert events2[-1].name == "done"
     assert events2[-1].data["message"]["text"] == "Recovered answer."
     assert len(store.messages("alice", sess.id)) == 4
+
+
+def test_title_set_and_emitted_for_stopped_and_errored_first_turns_without_retitling(
+    tmp_path, settings, wh_root, config_root
+):
+    gate_event = asyncio.Event()
+    two_sent = asyncio.Event()
+    stop_fake = ScriptedChatModel(
+        [AIMessage(content="one two three four")],
+        gate=gate_event,
+        started=two_sent,
+        hold_after_chunks=2,
+    )
+    follow_fake = ScriptedChatModel([AIMessage(content="Second answer.")])
+    models = iter([stop_fake, follow_fake])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: next(models))
+
+    # 1. Stopped first turn sets and emits title right after accepted; second turn does not retitle.
+    sess_stopped = store.create_session("alice", None)
+    q1 = "How did RELIANCE perform this year?"
+
+    async def stop_scenario() -> list[ChatEvent]:
+        assert gate.claim_session(sess_stopped.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+        seen: list[ChatEvent] = []
+
+        async def consume() -> None:
+            async for ev in runner.run(TurnRequest("alice", sess_stopped.id, q1, None), ticket):
+                seen.append(ev)
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(two_sent.wait(), 5)
+        while sum(1 for ev in seen if ev.name == "token") < 2:
+            await asyncio.sleep(0)
+        assert [ev.name for ev in seen[:2]] == ["accepted", "title"]
+        assert seen[1].data == {"title": q1}
+        assert store.get_session("alice", sess_stopped.id).title == q1
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return seen
+
+    asyncio.run(stop_scenario())
+    assert store.get_session("alice", sess_stopped.id).title == q1
+    assert store.messages("alice", sess_stopped.id)[1].status == "stopped"
+
+    events_follow = asyncio.run(_collect_turn(runner, gate, "alice", sess_stopped.id, "Which Nifty stocks gained?"))
+    _assert_ends_with_single_done_or_error(events_follow)
+    assert [ev for ev in events_follow if ev.name == "title"] == []
+    assert store.get_session("alice", sess_stopped.id).title == q1
+
+    # 2. Errored first turn sets and emits title right after accepted; second turn does not retitle.
+    err_fake = ScriptedChatModel([RuntimeError("boom")])
+    ok_fake = ScriptedChatModel([AIMessage(content="Recovered.")])
+    err_models = iter([err_fake, ok_fake])
+    err_runner, err_store, err_gate = _make_runner(
+        tmp_path / "err", settings, wh_root, config_root, lambda: next(err_models)
+    )
+    sess_errored = err_store.create_session("alice", None)
+    q_err = "Why did TCS fall?"
+
+    err_events = asyncio.run(_collect_turn(err_runner, err_gate, "alice", sess_errored.id, q_err))
+    _assert_ends_with_single_done_or_error(err_events)
+    assert [ev.name for ev in err_events[:2]] == ["accepted", "title"]
+    assert err_events[1].data == {"title": q_err}
+    assert err_events[-1].name == "error"
+    assert err_store.get_session("alice", sess_errored.id).title == q_err
+
+    ok_events = asyncio.run(_collect_turn(err_runner, err_gate, "alice", sess_errored.id, "And INFY?"))
+    _assert_ends_with_single_done_or_error(ok_events)
+    assert [ev for ev in ok_events if ev.name == "title"] == []
+    assert err_store.get_session("alice", sess_errored.id).title == q_err
 
 
 def test_overall_timeout_stores_partial_as_failed(tmp_path, settings, wh_root, config_root):
@@ -1195,9 +1274,8 @@ def test_overall_timeout_while_consumer_paused_ends_timeout_and_clears_gate(
     assert destroyed == []
 
 
-@pytest.mark.parametrize("disconnect_after", ["title", "done"])
-def test_late_disconnect_after_title_or_done_does_not_duplicate_save_or_log_error(
-    tmp_path, settings, wh_root, config_root, caplog, disconnect_after
+def test_late_disconnect_after_done_does_not_duplicate_save_or_log_error(
+    tmp_path, settings, wh_root, config_root, caplog
 ):
     fake = ScriptedChatModel([AIMessage(content="Complete answer.")])
     runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
@@ -1213,17 +1291,49 @@ def test_late_disconnect_after_title_or_done_does_not_duplicate_save_or_log_erro
         ) as stream:
             async for ev in stream:
                 seen.append(ev.name)
-                if ev.name == disconnect_after:
+                if ev.name == "done":
                     break
         return seen
 
     with caplog.at_level(logging.ERROR):
         seen = asyncio.run(scenario())
 
-    assert disconnect_after in seen
+    assert "done" in seen
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
     msgs = store.messages("alice", sess.id)
     assert [(m.role, m.status) for m in msgs] == [("user", "complete"), ("assistant", "complete")]
     assert msgs[1].text == "Complete answer."
+    assert store.get_session("alice", sess.id).title == "How did RELIANCE close?"
+    _assert_gate_clear(gate, sess.id)
+
+
+def test_early_disconnect_right_after_title_stores_stopped_and_keeps_title(
+    tmp_path, settings, wh_root, config_root, caplog
+):
+    fake = ScriptedChatModel([AIMessage(content="Complete answer.")])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    async def scenario() -> list[str]:
+        assert gate.claim_session(sess.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+        seen: list[str] = []
+        async with aclosing(
+            runner.run(TurnRequest("alice", sess.id, "How did RELIANCE close?", None), ticket)
+        ) as stream:
+            async for ev in stream:
+                seen.append(ev.name)
+                if ev.name == "title":
+                    break
+        return seen
+
+    with caplog.at_level(logging.ERROR):
+        seen = asyncio.run(scenario())
+
+    assert seen == ["accepted", "title"]
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+    msgs = store.messages("alice", sess.id)
+    assert [(m.role, m.status) for m in msgs] == [("user", "complete"), ("assistant", "stopped")]
     assert store.get_session("alice", sess.id).title == "How did RELIANCE close?"
     _assert_gate_clear(gate, sess.id)

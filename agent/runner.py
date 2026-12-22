@@ -263,23 +263,24 @@ class TurnRunner:
                 status="complete",
                 context=req.context,
             )
+            title = make_title(req.text)
+            title_updated = bool(title) and self._store.set_title_if_default(
+                req.username, req.session_id, title
+            )
             accepted_at = self._clock()
             accepted_emitted = True
             yield ChatEvent(
                 "accepted",
                 {"user_message": message_wire(user_msg), "assistant_message_id": assistant_id},
             )
+            if title_updated:
+                yield ChatEvent("title", {"title": title})
 
             async for ahead in ticket.wait():
                 yield ChatEvent("status", {"phase": "queued", "ahead": ahead})
 
             async for event in self._execute_admitted(req, user_msg.id, state):
                 yield event
-
-            title = make_title(req.text)
-            title_updated = bool(title) and self._store.set_title_if_default(
-                req.username, req.session_id, title
-            )
 
             assistant_msg = self._save_assistant(
                 req,
@@ -291,9 +292,6 @@ class TurnRunner:
                 accepted_at=accepted_at,
             )
             saved_assistant = True
-
-            if title_updated:
-                yield ChatEvent("title", {"title": title})
 
             yield ChatEvent("done", {"message": message_wire(assistant_msg)})
 

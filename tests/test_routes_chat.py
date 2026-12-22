@@ -304,6 +304,7 @@ def test_send_streams_events_in_order(chat, models):
         for name, data in events[:first_token]
     ] == [
         "accepted",
+        "title",
         ("status", "thinking"),
         ("step", "running"),
         ("step", "done"),
@@ -311,7 +312,7 @@ def test_send_streams_events_in_order(chat, models):
         ("status", "writing"),
     ]
     assert set(names[first_token : last_token + 1]) == {"token"}
-    assert names[last_token + 1 :] == ["title", "done"]
+    assert names[last_token + 1 :] == ["done"]
 
     accepted, done = events[0][1], events[-1][1]
     user_message = ChatMessageOut.model_validate(accepted["user_message"])
@@ -597,7 +598,7 @@ def test_a_hang_up_while_the_response_is_backed_up_frees_the_chat_and_the_slot(
 
             stored = app.state.chat_store.messages("dev", sid)
             assert [(m.role, m.status) for m in stored] == [("user", "complete"), ("assistant", "stopped")]
-            assert stored[1].text.startswith("w0 w1")
+            assert stored[1].text.startswith("w0 ")
             await assert_chat_and_slot_are_free(client, sid, other)
 
     asyncio.run(scenario())
