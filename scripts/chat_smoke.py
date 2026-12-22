@@ -1,11 +1,12 @@
 """Live golden-question check of the Assistant against the real Ollama.
 
-    python scripts/chat_smoke.py [--only N] [--repeat 2] [--cold]
+    python scripts/chat_smoke.py [--only N] [--repeat 2] [--cold] [--rescore LOG.jsonl]
 
 Starts the app in this process (uvicorn in a background thread on a free port, dev auth, the real
 warehouse from ``.env``), drives it over real HTTP (one chat per question, one POST, read the
 stream) and checks every answer against the numbers the tools returned. ``--cold`` unloads the
 model first and runs with ``CHAT_WARMUP=true`` so the first question arrives while it loads.
+``--rescore LOG.jsonl`` re-checks an existing smoke log offline without Ollama.
 
 Writes ``docs/superpowers/reports/chat-smoke-<timestamp>.jsonl`` (every stream event and every raw
 tool payload, with monotonic milliseconds) and prints a table per question. Exit code 1 when any
@@ -65,42 +66,55 @@ _MONTH = (
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?"
     r"|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 )
+_DAY_NUM = r"(?:3[01]|[12]\d|0?[1-9])"
+_MONTH_NUM = r"(?:1[0-2]|0?[1-9])"
 _DATE_RE = re.compile(
     "|".join(
         [
-            r"\b\d{4}-\d{2}-\d{2}\b",
-            rf"\b\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH}\b\.?(?:,?\s+\d{{4}})?",
-            rf"\b{_MONTH}\b\.?\s+\d{{1,2}}(?:st|nd|rd|th)?\b(?:,?\s+\d{{4}})?",
-            r"\b\d{1,2}/\d{1,2}/\d{2,4}\b",
+            rf"\b\d{{4}}-{_MONTH_NUM}-{_DAY_NUM}\b",
+            rf"\b{_DAY_NUM}(?:st|nd|rd|th)?\s+{_MONTH}\b\.?(?:,?\s+\d{{4}})?",
+            rf"\b{_MONTH}\b\.?\s+{_DAY_NUM}(?:st|nd|rd|th)?\b(?:,?\s+\d{{4}})?",
+            rf"\b{_DAY_NUM}/{_MONTH_NUM}/(?:\d{{4}}|\d{{2}})\b",
+            rf"\b{_MONTH_NUM}/{_DAY_NUM}/(?:\d{{4}}|\d{{2}})\b",
         ]
     )
 )
 _NOISE_RE = re.compile(
     "|".join(
         [
-            r"\b\d{1,2}:\d{2}(?::\d{2})?\b",  # a time of day
+            r"\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\b",  # a clock time
             r"(?m:^[ \t]*(?:[#>*_+\-][ \t]*)*\d{1,3}[.)](?=[\s*_]))",  # a numbered-list marker, bold or heading too
             r"\[\d{1,3}\]",  # a footnote
         ]
     )
 )
 _NUMBER_RE = re.compile(
-    r"(?:(?P<rupee>₹|Rs\.?|INR)\s*)?"
+    r"(?:(?P<sign>[+\-\u2212])(?P<rupee>₹|Rs\.?|INR)\s*"
+    r"|(?P<rupee2>₹|Rs\.?|INR)\s*(?P<inner_sign>[+\-\u2212])?"
+    r"|(?P<bare_sign>[+\-\u2212]))?"
     r"(?P<num>\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-    r"(?:\s?(?P<pct>%|percent\b|per\s?cent\b))?"
-    r"(?:\s?(?P<scale>lakh\s+crore|crore|lakh|trillion|billion|million|thousand|bn|mn|cr|[kK])\b)?"
+    r"(?:\s?(?P<pct>%|(?i:percent\b|per\s?cent\b)))?"
+    r"(?:\s?(?P<scale>(?i:lakh\s+crores?|crores?|lakhs?|trillions?|billions?|millions?|thousands?|bn|mn|cr)|[lLkK])\b)?"
 )
 _SCALES = {
     "lakh crore": 1e12,
+    "lakh crores": 1e12,
     "crore": 1e7,
+    "crores": 1e7,
     "cr": 1e7,
     "lakh": 1e5,
+    "lakhs": 1e5,
+    "l": 1e5,
     "trillion": 1e12,
+    "trillions": 1e12,
     "billion": 1e9,
+    "billions": 1e9,
     "bn": 1e9,
     "million": 1e6,
+    "millions": 1e6,
     "mn": 1e6,
     "thousand": 1e3,
+    "thousands": 1e3,
     "k": 1e3,
 }
 INDICATOR_CONSTANTS = frozenset({14, 20, 50, 52, 70, 30, 200})
@@ -116,11 +130,23 @@ _COUNT_AFTER_RE = re.compile(rf"^[\s\-]?(?:(?:more|other|different)\s+)?(?P<noun
 _DURATION_AFTER_RE = re.compile(
     r"^[\s\-]?(?:trading\s+)?(?:month|week|year|day|session|quarter|hour|minute)s?\b", re.IGNORECASE
 )
+_COMPACT_PERIOD_RE = re.compile(r"^(?:[dwmyh]|wk|mo|yr)s?$", re.IGNORECASE)
+_CLAUSE_BREAK_RE = re.compile(r"\n|[.;:|()\[\]\u2014\u2013]|,\s+|\b(?:while|whereas|but|versus|vs\.?|against)\b", re.IGNORECASE)
+_DIR_WORD_RE = re.compile(
+    r"\b(?:(?P<pos>up|rose|gained|above)|(?P<neg>down|fell|lost|below))\b", re.IGNORECASE
+)
+_TRAILING_DIR_RE = re.compile(
+    r"^(?:\s?(?:%|percent\b|per\s?cent\b))?(?:\s*(?:pts|points?|pp|bps))?\s+(?:(?P<pos>up|above)|(?P<neg>down|below))\b",
+    re.IGNORECASE,
+)
+_LEVEL_PREP_RE = re.compile(r"\b(?:from|to)\b|\bof\s*$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
 class Found:
-    """One number in an answer. ``scaled`` is set when a unit word (crore, lakh, million...) follows."""
+    """One number in an answer. ``scaled`` is set when a unit word (crore, lakh, L, k...) follows.
+    ``sign`` is ``+1`` or ``-1`` when an explicit sign or clause direction word applies, else ``None``.
+    """
 
     value: float
     text: str
@@ -128,6 +154,8 @@ class Found:
     rupee: bool = False
     scaled: float | None = None
     start: int = 0
+    sign: int | None = None
+    sign_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,34 +179,102 @@ def _blank(match: re.Match[str]) -> str:
 
 
 def _clean(text: str) -> str:
-    """The text with dates, times, list markers and footnote numbers blanked out (offsets are kept)."""
+    """The text with dates, clock times, numbered-list markers and footnotes blanked out (offsets kept)."""
     return _NOISE_RE.sub(_blank, _DATE_RE.sub(_blank, text))
 
 
+def _clause_direction(cleaned: str, start: int, end: int, *, bare_integer: bool, rupee: bool) -> int | None:
+    """Direction (+1 or -1) stated for a number within its clause, or None if unsigned/neutral.
+
+    Scans back to the nearest clause delimiter for the last direction word (``up``, ``rose``, ``gained``,
+    ``above`` / ``down``, ``fell``, ``lost``, ``below``). Prepositions introducing price endpoints or
+    reference levels (``from``, ``to``, ``of``; and ``above``/``below`` directly before a ``₹`` price)
+    do not flip a level's sign. Bare integers followed by ``up``/``down`` (e.g. ``1 down`` in market
+    breadth) stay unsigned so non-negative counts are not negated.
+    """
+    before = cleaned[:start]
+    clause_start = 0
+    for sep in _CLAUSE_BREAK_RE.finditer(before):
+        clause_start = sep.end()
+    clause_before = before[clause_start:]
+    matches = list(_DIR_WORD_RE.finditer(clause_before))
+    if matches:
+        last = matches[-1]
+        gap = clause_before[last.end() :]
+        word = last.group(0).lower()
+        if not _LEVEL_PREP_RE.search(gap) and not (rupee and word in ("above", "below")):
+            return 1 if last.group("pos") else -1
+    if not bare_integer:
+        after_end = len(cleaned)
+        for sep in _CLAUSE_BREAK_RE.finditer(cleaned[end:]):
+            after_end = end + sep.start()
+            break
+        trailing = _TRAILING_DIR_RE.match(cleaned[end:after_end])
+        if trailing is not None:
+            return 1 if trailing.group("pos") else -1
+    return None
+
+
 def _scan(text: str) -> list[_Token]:
-    """Every number in ``text``, classified. Years, indicator constants, counts and durations are not values."""
+    """Every number in ``text``, classified.
+
+    Skipped contexts (kept narrow to non-figure tokens): blanked dates, clock times, list markers and
+    footnotes; digits attached to a preceding word (``nifty50``, ``FY26``); years (bare integers
+    2000-2030); indicator constants (14, 20, 50, 52, 70, 30, 200) next to ``RSI``, ``SMA``, ``EMA``,
+    ``Nifty``, ``week``, ``session`` or ``day``; counts (``top 5``, ``3 funds``); and durations
+    (``3 months``, ``52-week``, ``14-day``, or bare integers with compact period codes ``3m`` / ``1y``).
+    Numbers with unit suffixes such as ``pts``, ``points``, ``pp``, ``bps``, ``x``, ``cr``, ``L``, ``k``
+    stay checked.
+    """
     cleaned = _clean(text)
     tokens: list[_Token] = []
     for match in _NUMBER_RE.finditer(cleaned):
         start, end = match.start(), match.end()
-        rupee, raw, pct, scale = match.group("rupee"), match.group("num"), match.group("pct"), match.group("scale")
-        if start > 0 and (cleaned[start - 1].isalnum() or cleaned[start - 1] == "_"):
-            continue  # digits attached to a word: nifty50, FY26, Q3
-        if not pct and not scale and end < len(cleaned) and cleaned[end].isalpha():
-            nxt = cleaned[end + 1 : end + 2]
-            if not (cleaned[end] == "x" and not nxt.isalpha()):  # 2.5x is a ratio; 3m and 1y are periods
+        sign_tok = match.group("sign") or match.group("inner_sign") or match.group("bare_sign")
+        rupee = match.group("rupee") or match.group("rupee2")
+        raw, pct, scale = match.group("num"), match.group("pct"), match.group("scale")
+
+        attached_left = start > 0 and (cleaned[start - 1].isalnum() or cleaned[start - 1] == "_")
+        if attached_left:
+            # A hyphen between two numbers or words (e.g. "10-20%") is a separator, not a unary sign;
+            # skip only when the digits themselves attach to a word ("nifty50", "FY26").
+            if not (sign_tok and not rupee):
                 continue
+            explicit_sign = None
+            text_start = match.start("num")
+        else:
+            explicit_sign = (1 if sign_tok == "+" else -1) if sign_tok else None
+            text_start = start
+
+        bare_integer = not (rupee or pct or scale or "." in raw or "," in raw)
+        if bare_integer and not pct and not scale and end < len(cleaned) and cleaned[end].isalpha():
+            suffix_match = re.match(r"[A-Za-z]+", cleaned[end:])
+            if suffix_match and _COMPACT_PERIOD_RE.match(suffix_match.group(0)):
+                found = Found(value=float(raw), text=cleaned[text_start:end].strip(), start=text_start)
+                tokens.append(_Token("duration", found))
+                continue
+
         value = float(raw.replace(",", ""))
         scale_name = re.sub(r"\s+", " ", scale.lower()) if scale else None
         scaled = value * _SCALES[scale_name] if scale_name else None
+        dir_sign = _clause_direction(cleaned, text_start, end, bare_integer=bare_integer, rupee=bool(rupee))
+        sign_conflict = explicit_sign is not None and dir_sign is not None and explicit_sign != dir_sign
+        sign = explicit_sign if explicit_sign is not None else dir_sign
+
         found = Found(
-            value=value, text=match.group(0).strip(), percent=bool(pct), rupee=bool(rupee), scaled=scaled, start=start
+            value=value,
+            text=cleaned[text_start:end].strip(),
+            percent=bool(pct),
+            rupee=bool(rupee),
+            scaled=scaled,
+            start=text_start,
+            sign=sign,
+            sign_conflict=sign_conflict,
         )
-        bare_integer = not (rupee or pct or scale or "." in raw or "," in raw)
         if not bare_integer:
             tokens.append(_Token("value", found))
             continue
-        before, after = cleaned[max(0, start - 24) : start], cleaned[end : end + 24]
+        before, after = cleaned[max(0, text_start - 24) : text_start], cleaned[end : end + 24]
         number = int(value)
         if 2000 <= number <= 2030:
             tokens.append(_Token("year", found))
@@ -196,11 +292,9 @@ def _scan(text: str) -> list[_Token]:
 
 
 def extract_numbers(text: str) -> list[Found]:
-    """The prices, NAVs and percentages in ``text``: Indian grouping (``1,23,456.78``) and ``%`` included.
-
-    Only a year (a bare integer 2000-2030) and an indicator constant (14, 20, 50, 52, 70, 30, 200 beside
-    RSI, SMA, EMA, Nifty, week, session or day) are ignored. Counts (``top 5``, ``3 funds``) go to
-    ``extract_counts``; a bare integer followed by a duration (``3 months``) is a period, not a value.
+    """The prices, NAVs, percentages and unit-bearing figures (``pts``, ``pp``, ``bps``, ``x``, ``cr``, ``L``, ``k``)
+    in ``text``. See ``_scan`` for the exact non-figure exclusions (dates, times, list markers, footnotes,
+    word-attached identifiers, years, indicator constants, counts and durations).
     """
     return [token.found for token in _scan(text) if token.kind == "value"]
 
@@ -227,13 +321,14 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class Leaf:
-    """A number in a tool payload: its magnitude, the key it sat under and the entity (dict) it belonged to."""
+    """A number in a tool payload: its signed value, the key it sat under and the entity (dict) it belonged to."""
 
     value: float
     key: str
     family: str
     entity: str
     pairable: bool = True
+    signed: bool = True
 
 
 _PRICE_KEYS = frozenset(
@@ -242,6 +337,14 @@ _PRICE_KEYS = frozenset(
         "week_52_high", "week_52_low", "atr_14", "change",
     }
 )  # fmt: skip
+_RETURN_KEYS = frozenset(
+    {"return_pct", "nifty_return_pct", "change_pct", "predicted_return_pct", "baseline_return_pct"}
+)
+_DELIVERY_KEYS = frozenset({"delivery_pct", "delivery_avg_20_pct"})
+_ACCURACY_KEYS = frozenset({"test_direction_accuracy_pct", "baseline_direction_accuracy_pct"})
+_MAE_KEYS = frozenset({"test_mae_return_pct", "baseline_mae_return_pct"})
+_BREADTH_KEYS = frozenset({"up", "down", "unchanged"})
+_SENTIMENT_KEYS = frozenset({"bullish", "bearish", "neutral", "total"})
 _TEXT_SKIP_KEYS = frozenset(
     {"url", "ticker", "as_of", "date", "from", "to", "nav_date", "history_start", "published_at_ist", "symbol", "code"}
 )
@@ -251,10 +354,24 @@ GROUNDING_REL = 0.005
 
 
 def _family(key: str) -> str:
-    if key.endswith(("_pct", "_pts")) or key in ("pct", "pts"):
-        return "pct"
+    """Group semantically comparable fields within one entity (prices, returns, delivery %, accuracy, etc.).
+
+    Keeping return % separate from delivery % and volatility % avoids pairing unrelated percentages.
+    """
     if key in _PRICE_KEYS or key.startswith(("sma_", "ema_")):
         return "price"
+    if key in _RETURN_KEYS or key.startswith(("ret_", "cagr_")):
+        return "return"
+    if key in _DELIVERY_KEYS:
+        return "delivery"
+    if key in _ACCURACY_KEYS:
+        return "accuracy"
+    if key in _MAE_KEYS:
+        return "mae"
+    if key in _BREADTH_KEYS:
+        return "breadth"
+    if key in _SENTIMENT_KEYS:
+        return "sentiment"
     return key
 
 
@@ -263,14 +380,16 @@ def _walk(node: Any, key: str, entity: str, out: list[Leaf], *, pairable: bool =
         return
     if isinstance(node, (int, float)):
         if math.isfinite(node):
-            out.append(Leaf(abs(float(node)), key, _family(key), entity, pairable))
+            out.append(Leaf(float(node), key, _family(key), entity, pairable, signed=True))
             if key in FRACTION_KEYS:  # 0..1 in the contract; an answer shows it as a percentage
-                out.append(Leaf(abs(float(node)) * 100.0, key, "", entity, False))
+                out.append(Leaf(float(node) * 100.0, key, "", entity, False, signed=True))
     elif isinstance(node, str):
         if key in _TEXT_SKIP_KEYS:
             return
-        for token in _scan(node):  # every number in a headline or note counts, whatever it is
-            out.append(Leaf(token.found.value, key, "", entity, False))
+        for token in _scan(node):  # every number in a headline or note counts, scaled to raw units when scaled
+            val = token.found.scaled if token.found.scaled is not None else token.found.value
+            signed = token.found.sign is not None
+            out.append(Leaf((token.found.sign or 1) * val, key, "", entity, False, signed=signed))
     elif isinstance(node, dict):
         for child_key, child in node.items():
             _walk(child, child_key, f"{entity}/{key}" if key else entity, out, pairable=pairable and child_key != "points")
@@ -280,7 +399,7 @@ def _walk(node: Any, key: str, entity: str, out: list[Leaf], *, pairable: bool =
 
 
 def tool_values(calls: Iterable[ToolCall]) -> list[Leaf]:
-    """Every number any tool returned (magnitudes), including numbers inside tool text."""
+    """Every number any tool returned, preserving sign, including numbers inside tool text."""
     leaves: list[Leaf] = []
     for index, call in enumerate(calls):
         try:
@@ -291,68 +410,98 @@ def tool_values(calls: Iterable[ToolCall]) -> list[Leaf]:
     return leaves
 
 
-def _close(candidate: float, reference: float) -> bool:
-    gap = abs(abs(candidate) - abs(reference))
+def _close_signed(target: float, sign: int | None, reference: float, *, ref_signed: bool = True) -> bool:
+    """Match ``target`` against ``reference`` within 0.05 abs or 0.5% rel.
+
+    Sign-aware when the answer states a sign or direction word (``sign`` is +1 or -1) and ``reference``
+    is signed; a bare unsigned number with no direction word (``sign is None``) may match by absolute value.
+    """
+    if sign is not None and ref_signed:
+        cand = sign * target
+        if cand * reference < 0:
+            return False
+        gap = abs(cand - reference)
+    else:
+        gap = abs(target - abs(reference))
     return gap <= GROUNDING_ABS or gap <= GROUNDING_REL * abs(reference)
 
 
-def _matches(candidate: float, values: Iterable[float]) -> bool:
-    return any(_close(candidate, value) for value in values)
-
-
-def _derived(first: float, second: float) -> list[float]:
-    """The difference, the ratios and the percentage change of two values."""
-    out = [abs(first - second)]
+def _derived_entries(first: float, second: float) -> list[tuple[float, str]]:
+    """Allowed derived forms for tool pair ``(first, second)``: a-b, a/b, a/b*100 and (a-b)/b*100."""
+    out: list[tuple[float, str]] = []
     for top, bottom in ((first, second), (second, first)):
+        out.append((top - bottom, "diff"))
         if abs(bottom) > 1e-9:
             ratio = top / bottom
-            out += [ratio, abs(ratio - 1.0) * 100.0, ratio * 100.0]
+            out.append((ratio, "ratio"))
+            out.append((ratio * 100.0, "pct_ratio"))
+            out.append((((top - bottom) / bottom) * 100.0, "pct_change"))
     return out
 
 
-def _pool_derived(pool: Sequence[Leaf]) -> list[float]:
-    """Derived values of pool pairs that a reader could compare: the same kind of number in one entity (a
-    stock's close and its prev_close), or the same field across entities (two stocks' one-year returns)."""
+def _pool_derived_pairs(pool: Sequence[Leaf]) -> list[tuple[float, str, str, int, int]]:
+    """Derived values strictly from pairs of raw tool values (same entity+family, or same key across entities)."""
     pairable = [leaf for leaf in pool if leaf.pairable and leaf.family]
     unique = {(leaf.family, leaf.entity, leaf.key, round(leaf.value, 6)): leaf for leaf in pairable}
     leaves = list(unique.values())
-    out: list[float] = []
+    out: list[tuple[float, str, str, int, int]] = []
     for index, first in enumerate(leaves):
         for second in leaves[index + 1 :]:
             same_entity = first.entity == second.entity and first.family == second.family
             same_field = first.entity != second.entity and first.key == second.key
             if same_entity or same_field:
-                out += _derived(first.value, second.value)
+                pair_family = first.family if same_entity else first.key
+                for val, kind in _derived_entries(first.value, second.value):
+                    out.append((val, kind, pair_family, id(first), id(second)))
     return out
 
 
 def grade_numbers(answer: str, pool: Sequence[Leaf]) -> tuple[list[Found], list[Found]]:
     """``(ungrounded, derived_unshown)`` for the numbers in ``answer``.
 
-    A number is grounded when it matches a tool value within 0.05 absolute or 0.5% relative (signs are
-    ignored; a unit word such as crore or lakh scales it first), or is the difference or a ratio of two
-    tool values. A derived figure whose operands the answer does not show, and that only a same-kind pool
-    pair explains, is returned second so a reviewer sees it: it is not hard.
+    Approach for scaled units (``crore``, ``lakh`` / ``L``, ``k``, ...): warehouse tool outputs are in raw
+    rupees/shares, so when a number in the answer carries a scale word it is scaled to raw rupees/units
+    before matching (never checked unscaled, which would falsely match unrelated ratios like P/E).
+
+    Matching is sign-aware when the answer states a leading sign or clause direction word, while a bare
+    unsigned number matches by absolute value. Derived values come strictly from pairs of raw tool leaves
+    (``a-b``, ``a/b``, ``a/b*100``, ``(a-b)/b*100``), never from numbers in the answer. A derived match
+    whose tool operands were not both shown in the answer goes to ``derived_unshown`` (soft review flag).
     """
-    values = [leaf.value for leaf in pool]
-    direct: list[Found] = []
+    direct_ids: set[int] = set()
     pending: list[Found] = []
     for found in extract_numbers(answer):
-        candidates = [found.value] + ([found.scaled] if found.scaled is not None else [])
-        (direct if any(_matches(candidate, values) for candidate in candidates) else pending).append(found)
+        if found.sign_conflict:
+            pending.append(found)
+            continue
+        target = found.scaled if found.scaled is not None else found.value
+        matched_ids = [
+            id(leaf) for leaf in pool if _close_signed(target, found.sign, leaf.value, ref_signed=leaf.signed)
+        ]
+        if matched_ids:
+            direct_ids.update(matched_ids)
+        else:
+            pending.append(found)
     if not pending:
         return [], []
-    shown = sorted({round(found.value, 6) for found in direct})
-    shown_derived = [value for index, first in enumerate(shown) for second in shown[index + 1 :] for value in _derived(first, second)]
-    pool_derived: list[float] | None = None
+    derived_pairs = _pool_derived_pairs(pool)
     ungrounded: list[Found] = []
     unshown: list[Found] = []
     for found in pending:
-        if _matches(found.value, shown_derived):
+        if found.sign_conflict:
+            ungrounded.append(found)
             continue
-        if pool_derived is None:
-            pool_derived = _pool_derived(pool)
-        (unshown if _matches(found.value, pool_derived) else ungrounded).append(found)
+        target = found.scaled if found.scaled is not None else found.value
+        hits = [
+            (id_a, id_b)
+            for val, kind, pair_family, id_a, id_b in derived_pairs
+            if not (found.percent and pair_family == "price" and kind == "diff")
+            and _close_signed(target, found.sign, val, ref_signed=True)
+        ]
+        if not hits:
+            ungrounded.append(found)
+        elif not any(id_a in direct_ids and id_b in direct_ids for id_a, id_b in hits):
+            unshown.append(found)
     return ungrounded, unshown
 
 
@@ -896,15 +1045,102 @@ def select_questions(questions: list[Question], only: int | None) -> list[Questi
     return [q for q in questions if q is target or (target.chat is not None and q.chat == target.chat)]
 
 
+def rescore_log(
+    log_path: Path,
+    *,
+    questions_path: Path = QUESTIONS_PATH,
+) -> tuple[list[TurnResult], list[str]]:
+    """Re-evaluate an existing smoke ``.jsonl`` log offline using the current flag and gate rules."""
+    questions_by_id = {q.id: q for q in load_questions(questions_path)}
+    events_by_qr: dict[tuple[int, int], list[Event]] = {}
+    calls_by_qr: dict[tuple[int, int], list[ToolCall]] = {}
+    result_rows: list[dict[str, Any]] = []
+    meta: dict[str, Any] = {}
+    loads: dict[str, int] = {"load_started": 0, "load_finished": 0}
+
+    for raw_line in log_path.read_text(encoding="utf-8").splitlines():
+        if not raw_line.strip():
+            continue
+        row = json.loads(raw_line)
+        kind = row.get("kind")
+        if kind == "meta":
+            meta = row
+        elif kind == "event":
+            events_by_qr.setdefault((row["q"], row["run"]), []).append((row["name"], row["data"]))
+        elif kind == "tool":
+            calls_by_qr.setdefault((row["q"], row["run"]), []).append(
+                ToolCall(row["tool"], row.get("args") or {}, row["output"])
+            )
+        elif kind == "result":
+            result_rows.append(row)
+        elif kind == "ps_after" and isinstance(row.get("loads"), dict):
+            loads = row["loads"]
+
+    think = bool((meta.get("settings") or {}).get("think", False))
+    cold_meta = bool(meta.get("cold", False))
+    results: list[TurnResult] = []
+    for row in result_rows:
+        key = (row["q"], row["run"])
+        question = questions_by_id.get(row["q"]) or Question(id=row["q"], text="")
+        events = events_by_qr.get(key, [])
+        calls = calls_by_qr.get(key, [])
+        metrics = row.get("metrics") or {}
+        cold_turn = bool(row.get("cold", False))
+        flags = check_turn(question, events, calls, think=think)
+        gates = gate_results(metrics, cold=cold_turn)
+        results.append(
+            TurnResult(
+                question=question,
+                run=row["run"],
+                cold=cold_turn,
+                events=events,
+                calls=calls,
+                metrics=metrics,
+                flags=flags,
+                gates=gates,
+                answer=_answer_text(events) or str(row.get("answer", "")),
+            )
+        )
+
+    run_flags: list[str] = []
+    first_phases = results[0].metrics.get("phases", []) if results else []
+    if cold_meta:
+        if "loading_model" not in first_phases:
+            run_flags.append(f"cold run never showed loading_model (phases: {first_phases})")
+        if loads.get("load_started") != 1 or loads.get("load_finished") != 1:
+            run_flags.append(
+                f"model loaded {loads.get('load_started')} time(s) started / {loads.get('load_finished')} finished; expected exactly 1"
+            )
+    elif loads.get("load_started") or loads.get("load_finished"):
+        run_flags.append(f"model (re)loaded during the warm pass: {loads}")
+    return results, run_flags
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--only", type=int, help="run question N (a follow-up runs with its chat)")
     parser.add_argument("--repeat", type=int, default=1, help="passes over the question set (default 1)")
     parser.add_argument("--cold", action="store_true", help="unload the model first and run with CHAT_WARMUP=true")
+    parser.add_argument("--rescore", type=Path, metavar="LOG.jsonl", help="re-score a smoke log offline without Ollama")
     parser.add_argument("--questions", type=Path, default=QUESTIONS_PATH)
     parser.add_argument("--out-dir", type=Path, default=REPORTS_DIR)
     args = parser.parse_args(argv)
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    if args.rescore is not None:
+        results, run_flags = rescore_log(args.rescore, questions_path=args.questions)
+        for result in results:
+            print_result(result)
+        hard_turns = sum(bool(r.flags.hard or r.gates["hard"]) for r in results)
+        soft_count = sum(len(r.flags.soft) + len(r.gates["soft"]) for r in results)
+        for flag in run_flags:
+            print(f"RUN-HARD: {flag}")
+        print(
+            f"SUMMARY: {len(results)} turns, {hard_turns} with hard flags or gate misses, {soft_count} soft flags, "
+            f"{len(run_flags)} run-level failures; log {args.rescore}"
+        )
+        return 1 if hard_turns or run_flags else 0
 
     questions = select_questions(load_questions(args.questions), args.only)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

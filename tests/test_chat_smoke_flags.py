@@ -14,6 +14,7 @@ from scripts.chat_smoke import (
     gate_results,
     grade_numbers,
     load_questions,
+    main,
     tool_values,
     ungrounded_numbers,
 )
@@ -65,9 +66,20 @@ def test_indicator_constants_are_ignored_only_beside_their_indicator_word():
 
 
 def test_dates_times_list_markers_and_attached_digits_are_not_numbers():
-    text = "As of 2026-12-19 (19 Dec 2026, 15:30 IST):\n1. RELIANCE\n2) TCS [1]\nnifty50 and FY26 and 3m"
+    text = "As of 2026-12-19 (19 Dec 2026, 15:30 IST, 09:15:30):\n1. RELIANCE\n2) TCS [1]\nnifty50 and FY26 and 3m and 1y and 3 months and 52-week and 14-day"
     assert _values(text) == []
     assert _values("On Dec 19 it closed at ₹1,450.00") == [1450.0]
+
+
+def test_numbers_attached_to_units_are_checked_not_skipped():
+    assert _values("excess 15.86pts and 11.72pp and 25bps and 2.5x and 15.86points") == [15.86, 11.72, 25.0, 2.5, 15.86]
+    assert _values("closed at ₹1,450.60each") == [1450.6]
+    lakh = extract_numbers("revenue ₹12.5L")
+    assert len(lakh) == 1 and lakh[0].value == 12.5 and lakh[0].scaled == pytest.approx(12.5e5)
+    crore = extract_numbers("cap ₹12.5cr")
+    assert len(crore) == 1 and crore[0].value == 12.5 and crore[0].scaled == pytest.approx(12.5e7)
+    k = extract_numbers("fee ₹1.5k")
+    assert len(k) == 1 and k[0].value == 1.5 and k[0].scaled == pytest.approx(1500.0)
 
 
 def test_list_markers_survive_bold_and_heading_decoration():
@@ -103,7 +115,56 @@ def test_a_number_matches_a_tool_value_within_005_absolute_or_half_a_percent():
     assert ungrounded_numbers("closed at ₹1,450 (up 1.25%)", pool) == []
     assert ungrounded_numbers("closed at ₹1,500", pool) != []
     assert [n.value for n in ungrounded_numbers("up 1.3%", pool)] == [1.3]
-    assert ungrounded_numbers("down 1.23%", pool) == []  # sign is not part of the match
+    # Direction-aware: "down 1.23%" against +1.23 is a direction error and must fail.
+    assert [n.value for n in ungrounded_numbers("down 1.23%", pool)] == [1.23]
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "RELIANCE is down 15.91%",
+        "RELIANCE fell 15.91%",
+        "RELIANCE lost 15.91%",
+        "return was below 15.91%",
+        "return was −15.91%",
+        "return was -15.91%",
+        "15.91%",  # bare unsigned number with no direction word matches by absolute value
+    ],
+)
+def test_matching_negative_tool_value_accepts_matching_sign_direction_or_unsigned(phrase):
+    pool = tool_values([_call("get_price_history", {"return_pct": -15.91})])
+    assert ungrounded_numbers(phrase, pool) == []
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "RELIANCE is up 15.91%",
+        "RELIANCE rose 15.91%",
+        "RELIANCE gained 15.91%",
+        "return was above 15.91%",
+        "return was +15.91%",
+    ],
+)
+def test_opposite_sign_or_direction_against_negative_tool_value_is_flagged(phrase):
+    pool = tool_values([_call("get_price_history", {"return_pct": -15.91})])
+    assert [n.value for n in ungrounded_numbers(phrase, pool)] == [15.91]
+
+
+def test_direction_matching_is_clause_scoped_and_ignores_price_endpoints():
+    pool = tool_values(
+        [
+            _call(
+                "get_price_history",
+                {"return_pct": -16.56, "nifty_return_pct": 10.81, "start_close": 3227.4, "end_close": 2693.0},
+            ),
+            _call("get_market_overview", {"breadth": {"up": 1, "down": 1, "unchanged": 48}}),
+        ]
+    )
+    ok = "While the Nifty 50 was up 10.81%, TCS fell 16.56% from ₹3,227.40 to ₹2,693.00. Market breadth: 1 up, 1 down."
+    assert ungrounded_numbers(ok, pool) == []
+    bad = "While the Nifty 50 was down 10.81%, TCS rose 16.56%."
+    assert [n.value for n in ungrounded_numbers(bad, pool)] == [10.81, 16.56]
 
 
 def test_a_difference_or_a_ratio_of_two_tool_values_is_grounded():
@@ -112,7 +173,9 @@ def test_a_difference_or_a_ratio_of_two_tool_values_is_grounded():
     )
     assert ungrounded_numbers("beat the Nifty by 6.1 points", pool) == []  # 10.2 - 4.1
     assert ungrounded_numbers("a ratio of 1.25", pool) == []  # 125 / 100
-    assert ungrounded_numbers("it gained 25%", pool) == []  # 125 / 100 - 1
+    assert ungrounded_numbers("ratio is 125%", pool) == []  # 125 / 100 * 100
+    assert ungrounded_numbers("it gained 25%", pool) == []  # (125 - 100) / 100 * 100
+    assert [n.value for n in ungrounded_numbers("it fell 25%", pool)] == [25.0]  # (100 - 125)/125*100 is -20%, not -25%
     assert ungrounded_numbers("it beat it by 7 points", pool) != []
 
 
@@ -122,12 +185,20 @@ def test_derived_values_only_pair_values_of_the_same_kind():
     assert [n.value for n in ungrounded_numbers("a gap of 130.0", pool)] == [130.0]
 
 
+def test_answer_own_numbers_never_justify_a_fabricated_derived_value():
+    pool = tool_values([_call("get_stock", {"close": 150.0, "ret_1d_pct": 20.0, "pe": 10.0, "rsi_14": 60.0})])
+    # Under the old shown_derived rule, pairing numbers shown in the answer let 150-20=130, 60-10=50, 60/10=6 pass.
+    ungrounded, _ = grade_numbers(
+        "close 150.0, return 20.0%, P/E 10.0, RSI 60.0: gap 130.0, spread 50.0, ratio 6.0", pool
+    )
+    assert [n.value for n in ungrounded] == [130.0, 50.0, 6.0]
+
+
 def test_a_derived_figure_between_shown_operands_is_grounded_and_an_unshown_one_is_reviewed():
-    pool = tool_values([_call("get_stock", {"close": 150.0, "ret_1d_pct": 20.0})])
-    # Both operands are in the answer, so any difference or ratio of them is grounded.
-    assert grade_numbers("a close of 150.0 and a return of 20.0%, a gap of 130.0", pool) == ([], [])
-    # Same-kind pool values explain a figure whose operands the answer leaves out: soft, never silent.
     pool = tool_values([_call("get_price_history", {"return_pct": 10.2, "nifty_return_pct": 4.1})])
+    # Both same-family pool operands are shown in the answer: cleanly grounded.
+    assert grade_numbers("TCS returned 10.2% vs Nifty 4.1%, beating it by 6.1 points", pool) == ([], [])
+    # Same-kind pool values explain a figure whose operands the answer leaves out: soft, never silent.
     ungrounded, review = grade_numbers("it beat the Nifty by 6.1 points", pool)
     assert ungrounded == [] and [n.value for n in review] == [6.1]
     flags = check_turn(
@@ -136,6 +207,50 @@ def test_a_derived_figure_between_shown_operands_is_grounded_and_an_unshown_one_
         [_call("get_price_history", {"source": STOCK_SOURCE, "as_of": "2026-12-19", "return_pct": 10.2, "nifty_return_pct": 4.1})],
     )
     assert flags.hard == [] and any("derived-only" in flag for flag in flags.soft)
+
+
+def test_fabrication_rate_against_a_nine_value_answer_stays_low():
+    """With 9 real fields from get_stock (close, 2 returns, 2 delivery stats, RSI, P/E, volatility, 52w high),
+    the old rule crossed all 36 answer-value pairs and accepted 101/300 (33.7%) fabricated percentages.
+    Restricting derivations to same-family/same-key pool pairs leaves only 3 genuine pairs (price, return,
+    delivery), keeping the accidental pass rate below 10% (30/300; observed ~5.7%)."""
+    pool = tool_values(
+        [
+            _call(
+                "get_stock",
+                {
+                    "close": 2693.0,
+                    "ret_1d_pct": 0.97,
+                    "ret_1y_pct": -16.06,
+                    "rsi_14": 65.82,
+                    "delivery_pct": 43.45,
+                    "delivery_avg_20_pct": 42.07,
+                    "pe": 18.86,
+                    "volatility_20d_pct": 36.02,
+                    "week_52_high": 3295.6,
+                },
+            )
+        ]
+    )
+    base = (
+        "TCS closed at ₹2,693.00 (+0.97% 1d, -16.06% 1y), RSI 65.82, delivery 43.45% "
+        "(20-day avg 42.07%), P/E 18.86, 20d volatility 36.02%, 52w high ₹3,295.60."
+    )
+    fabricated = [i * 0.4 for i in range(1, 301)]
+    passed = sum(1 for v in fabricated if not ungrounded_numbers(f"{base} Extra metric {v:.1f}%.", pool))
+    assert passed < 30, f"too many fabricated percentages passed: {passed}/300"
+
+
+def test_attached_unit_suffixes_are_checked_and_flag_when_ungrounded():
+    pool = tool_values(
+        [
+            _call("get_price_history", {"excess_pts": -15.86, "return_pct": -16.56, "nifty_return_pct": -0.70}),
+            _call("get_stock", {"close": 1450.0, "market_cap": 1.25e6, "prev_close": 125000000.0, "atr_14": 1500.0}),
+        ]
+    )
+    assert ungrounded_numbers("lagged by -15.86pts (or 15.86pp), cap ₹12.5L, prev ₹12.5cr, atr ₹1.5k", pool) == []
+    assert [n.value for n in ungrounded_numbers("lagged by 14.99pts", pool)] == [14.99]
+    assert [n.value for n in ungrounded_numbers("spread of 11.72pp", pool)] == [11.72]
 
 
 def test_a_fraction_field_may_be_quoted_as_a_percentage():
@@ -402,3 +517,56 @@ def test_the_golden_set_covers_every_required_question():
     assert [question.text for question in follow_up] == ["How did RELIANCE do against the Nifty this year?", "And TCS?"]
     assert next(q for q in questions if q.text == "What is AAPL trading at?").untracked == "AAPL"
     assert next(q for q in questions if q.text == "What does the model expect for ITC next session?").model_estimate
+
+
+# ---- offline log rescore -----------------------------------------------------------------
+
+
+def test_rescore_cli_rechecks_jsonl_log_without_ollama(tmp_path, capsys):
+    log_path = tmp_path / "smoke.jsonl"
+
+    def write_log(answer_text: str) -> None:
+        events = _turn(answer_text, tools=("get_price_history",))
+        rows = [
+            {"t_ms": 0, "kind": "meta", "cold": False, "repeat": 1, "questions": [1], "settings": {"think": False}},
+            {
+                "t_ms": 1,
+                "kind": "tool",
+                "q": 1,
+                "run": 1,
+                "tool": "get_price_history",
+                "args": {"symbol": "RELIANCE", "period": "ytd"},
+                "output": json.dumps({"source": STOCK_SOURCE, "as_of": "2026-12-09", "return_pct": -15.91}),
+            },
+            *[
+                {"t_ms": idx + 2, "kind": "event", "q": 1, "run": 1, "name": name, "data": data, "ms": (idx + 1) * 100}
+                for idx, (name, data) in enumerate(events)
+            ],
+            {
+                "t_ms": 100,
+                "kind": "result",
+                "q": 1,
+                "run": 1,
+                "cold": False,
+                "metrics": {"accepted_ms": 100, "first_event_ms": 200, "first_token_ms": 500, "total_ms": 800, "phases": ["thinking", "writing"]},
+                "tools": ["get_price_history"],
+                "sources": [{"table": STOCK_SOURCE, "as_of": "2026-12-09"}],
+                "hard": [],
+                "soft": [],
+                "gate_hard": [],
+                "gate_soft": [],
+                "answer": answer_text,
+            },
+            {"t_ms": 110, "kind": "ps_after", "ps": [], "loads": {"load_started": 0, "load_finished": 0}},
+        ]
+        log_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    write_log("RELIANCE fell 15.91% YTD on 2026-12-09.")
+    assert main(["--rescore", str(log_path)]) == 0
+    assert "0 with hard flags or gate misses" in capsys.readouterr().out
+
+    write_log("RELIANCE was up 15.91% YTD on 2026-12-09, and lagged by 11.72pp.")
+    assert main(["--rescore", str(log_path)]) == 1
+    out = capsys.readouterr().out
+    assert "1 with hard flags or gate misses" in out
+    assert "15.91" in out and "11.72" in out
