@@ -32,7 +32,10 @@ HISTORY_TEXT_CHARS = 2000
 TITLE_LIMIT = 60
 # Added to a follow-up question for the model only (never stored or shown). Found live: with earlier
 # answers in the history the model often wrote a made-up table for "And TCS?" without calling a tool.
-FOLLOW_UP_REMINDER = "(Answer from fresh tool results for this question only.)"
+FOLLOW_UP_REMINDER = (
+    "(Answer from fresh tool calls made in this turn only; never copy any number from earlier replies "
+    "or write a Steps: line.)"
+)
 
 MODEL_UNAVAILABLE_MESSAGE = (
     "The assistant's model isn't reachable right now. Try again once Ollama is running."

@@ -282,26 +282,34 @@ def test_prompt_has_no_dollar_confidence_or_us_ticker():
 
 def test_prompt_makes_every_question_a_fresh_lookup_and_forbids_copying_steps_lines():
     """Found live: asked "And TCS?" after a RELIANCE answer, the model wrote its own ``Steps:`` line and
-    invented TCS figures instead of calling a tool."""
+    invented TCS figures instead of calling a tool, or copied RELIANCE figures into a comparison table without
+    fetching RELIANCE again in that turn."""
     text = " ".join(SYSTEM_PROMPT.split())
     assert "Steps:" in text
     assert 'Never write a "Steps:" line yourself' in text
-    assert "never reuse or guess figures from an earlier reply" in text
-    assert "call the tools again" in text
+    assert "never reuse, copy, or guess figures from an earlier reply" in text
+    assert "to compare against the previous stock" in text
+    assert "call the tools again in this turn" in text
 
 
 def test_prompt_forbids_invented_example_numbers_in_general_answers():
-    """Found live: "What does delivery % tell me?" got "high delivery (e.g., 60-80%+)", figures no tool returned."""
+    """Found live: "What does delivery % tell me?" got "60-80%+" and "What are the risks of buying after a
+    big delivery spike?" got "overbought (above 70)" because the prompt itself mentioned RSI 70 or 30."""
     text = " ".join(SYSTEM_PROMPT.split())
-    assert "do not invent example percentages, thresholds, ranges or prices" in text
-    assert "RSI 70 or 30" in text
+    assert "do not invent example percentages, thresholds, ranges, indicator levels, or prices" in text
+    assert "describe concepts such as overbought or oversold in words without numbers" in text
+    assert "70" not in text
+    assert "30" not in text
 
 
 def test_prompt_asks_for_figures_exactly_as_the_tools_return_them():
-    """Found live: a comparison ended "a similar ~15-16 pt margin" where the tools had -15.21 and -15.86."""
+    """Found live: comparisons and summaries rounded -15.91% to "nearly 16%" / "about 16%" and
+    differences like 11.72 to "roughly 12 points"."""
     text = " ".join(SYSTEM_PROMPT.split())
-    assert "Quote figures exactly as the tools return them" in text
-    assert "do not round them or turn them into ranges or approximations" in text
+    assert "Quote figures and differences exactly as the tools return them" in text
+    assert "in prose summaries as well as tables" in text
+    assert "do not round them, paraphrase them" in text
+    assert "turn them into ranges or approximations" in text
 
 
 def test_prompt_ends_with_the_rule_that_a_follow_up_starts_with_a_tool_call():

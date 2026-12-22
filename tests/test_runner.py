@@ -377,6 +377,7 @@ def test_history_is_last_10_messages_cut_to_2000_with_steps_lines(tmp_path, sett
 
     assert isinstance(sent[-1], HumanMessage)
     assert sent[-1].content == f"Latest question?\n\n{FOLLOW_UP_REMINDER}"
+    assert "never copy any number from earlier replies" in FOLLOW_UP_REMINDER
     # The reminder is for the model only: what is stored (and replayed next turn) is what the user typed.
     assert store.messages("alice", sess.id)[-2].text == "Latest question?"
 
