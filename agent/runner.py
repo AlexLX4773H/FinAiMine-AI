@@ -38,7 +38,7 @@ FOLLOW_UP_REMINDER = (
 )
 
 MODEL_UNAVAILABLE_MESSAGE = (
-    "The assistant's model isn't reachable right now. Try again once Ollama is running."
+    "The assistant's model isn't running, so this answer couldn't start. Try again when it's back."
 )
 TIMEOUT_MESSAGE = "The answer took too long and was stopped."
 INTERNAL_MESSAGE = "Something went wrong. Try again."

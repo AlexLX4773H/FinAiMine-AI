@@ -743,7 +743,10 @@ def test_model_unreachable_ends_with_model_unavailable_and_keeps_the_chat_usable
     err = events1[-1]
     assert err.name == "error"
     assert err.data["code"] == "model_unavailable"
-    assert err.data["message"] == "The assistant's model isn't reachable right now. Try again once Ollama is running."
+    assert (
+        err.data["message"]
+        == "The assistant's model isn't running, so this answer couldn't start. Try again when it's back."
+    )
     assert err.data["partial"]["status"] == "failed"
     assert err.data["partial"]["text"] == "Partial "
 
