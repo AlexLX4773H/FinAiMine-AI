@@ -591,6 +591,152 @@ def test_think_tags_never_reach_tokens_or_the_store(tmp_path, settings, wh_root,
     assert store.messages("alice", sess.id)[1].text == "Answer"
 
 
+def _chunked_model(
+    responses: list[object],
+    chunks_by_call: dict[int, list[str]],
+    **kwargs,
+) -> ScriptedChatModel:
+    class _ChunkedModel(ScriptedChatModel):
+        def _chunks_for(self, msg, call_num):
+            parts = chunks_by_call.get(call_num)
+            if parts is None:
+                return super()._chunks_for(msg, call_num)
+            return [ChatGenerationChunk(message=AIMessageChunk(content=p, id=msg.id)) for p in parts]
+
+    return _ChunkedModel(responses, **kwargs)
+
+
+def test_orphan_close_think_drops_earlier_reasoning_and_matches_normal_whitespace(
+    tmp_path, settings, wh_root, config_root
+):
+    orphan_fake = _chunked_model(
+        [AIMessage(content="")],
+        {1: ["Reasoning line one.\n", "More reasoning</th", "ink>\n\nThe answer."]},
+    )
+    normal_fake = _chunked_model(
+        [AIMessage(content="")],
+        {1: ["<think>Reasoning line one.\n", "More reasoning</th", "ink>\n\nThe answer."]},
+    )
+
+    runner1, store1, gate1 = _make_runner(tmp_path / "orphan", settings, wh_root, config_root, lambda: orphan_fake)
+    sess1 = store1.create_session("alice", None)
+    events1 = asyncio.run(_collect_turn(runner1, gate1, "alice", sess1.id, "Question?"))
+    _assert_ends_with_single_done_or_error(events1)
+
+    runner2, store2, gate2 = _make_runner(tmp_path / "normal", settings, wh_root, config_root, lambda: normal_fake)
+    sess2 = store2.create_session("alice", None)
+    events2 = asyncio.run(_collect_turn(runner2, gate2, "alice", sess2.id, "Question?"))
+    _assert_ends_with_single_done_or_error(events2)
+
+    expected = "\n\nThe answer."
+    assert store1.messages("alice", sess1.id)[1].text == expected
+    assert events1[-1].name == "done"
+    assert events1[-1].data["message"]["text"] == expected
+    assert store2.messages("alice", sess2.id)[1].text == expected
+
+
+def test_orphan_close_think_in_second_round_keeps_first_round_text(
+    tmp_path, settings, wh_root, config_root
+):
+    for idx, round_two_tail in enumerate(("ink>\n\nRELIANCE closed at ₹2,936.25.", "ink>RELIANCE closed at ₹2,936.25.")):
+        fake = _chunked_model(
+            [
+                AIMessage(
+                    content="Let me check RELIANCE.",
+                    tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id=f"c_{idx}")],
+                ),
+                AIMessage(content=""),
+            ],
+            {2: ["Round two reasoning.\n", "More</th", round_two_tail]},
+        )
+        runner, store, gate = _make_runner(tmp_path / f"r_{idx}", settings, wh_root, config_root, lambda f=fake: f)
+        sess = store.create_session("alice", None)
+
+        events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Check RELIANCE"))
+        _assert_ends_with_single_done_or_error(events)
+
+        expected = "Let me check RELIANCE.\n\nRELIANCE closed at ₹2,936.25."
+        assert store.messages("alice", sess.id)[1].text == expected
+        assert events[-1].name == "done"
+        assert events[-1].data["message"]["text"] == expected
+        assert [ev for ev in events if ev.name == "status" and ev.data["phase"] == "writing"] != []
+        assert sum(1 for ev in events if ev.name == "status" and ev.data["phase"] == "writing") == 2
+
+
+def test_normal_think_span_still_works_with_orphan_close_support(
+    tmp_path, settings, wh_root, config_root
+):
+    fake = _chunked_model(
+        [AIMessage(content="")],
+        {1: ["Before ", "<thi", "nk>hidden</th", "ink>", "\n\nAfter."]},
+    )
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Question?"))
+    _assert_ends_with_single_done_or_error(events)
+
+    assert not any(ev.name == "reasoning" for ev in events)
+    assert "".join(ev.data["text"] for ev in events if ev.name == "token") == "Before \n\nAfter."
+    assert store.messages("alice", sess.id)[1].text == "Before \n\nAfter."
+    assert events[-1].data["message"]["text"] == "Before \n\nAfter."
+
+
+def test_stopped_and_failed_turns_after_orphan_close_save_only_post_close_text(
+    tmp_path, settings, wh_root, config_root
+):
+    chunks = ["Reasoning before</th", "ink>\n\nPost-close ", "part one ", "never sent"]
+    hold = asyncio.Event()
+    held_after_three = asyncio.Event()
+    stop_fake = _chunked_model(
+        [ScriptedStep(message=AIMessage(content=""), gate=hold, started=held_after_three, hold_after_chunks=3)],
+        {1: chunks},
+    )
+    runner_stop, store_stop, gate_stop = _make_runner(
+        tmp_path / "stop", settings, wh_root, config_root, lambda: stop_fake
+    )
+    sess_stop = store_stop.create_session("alice", None)
+
+    async def stop_scenario() -> None:
+        assert gate_stop.claim_session(sess_stop.id) is True
+        ticket = gate_stop.try_join()
+        assert ticket is not None
+        seen_tokens: list[str] = []
+
+        async def consume() -> None:
+            async for ev in runner_stop.run(TurnRequest("alice", sess_stop.id, "Stop me", None), ticket):
+                if ev.name == "token":
+                    seen_tokens.append(ev.data["text"])
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(held_after_three.wait(), 5)
+        while "part one " not in seen_tokens:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(stop_scenario())
+    stopped_msgs = store_stop.messages("alice", sess_stop.id)
+    assert stopped_msgs[1].status == "stopped"
+    assert stopped_msgs[1].text == "\n\nPost-close part one "
+
+    fail_fake = _chunked_model(
+        [ScriptedStep(message=AIMessage(content=""), error=RuntimeError("boom"), error_after_chunks=3)],
+        {1: chunks},
+    )
+    runner_fail, store_fail, gate_fail = _make_runner(
+        tmp_path / "fail", settings, wh_root, config_root, lambda: fail_fake
+    )
+    sess_fail = store_fail.create_session("alice", None)
+    fail_events = asyncio.run(_collect_turn(runner_fail, gate_fail, "alice", sess_fail.id, "Fail me"))
+    _assert_ends_with_single_done_or_error(fail_events)
+    assert fail_events[-1].name == "error"
+    assert fail_events[-1].data["partial"]["status"] == "failed"
+    assert fail_events[-1].data["partial"]["text"] == "\n\nPost-close part one "
+    assert store_fail.messages("alice", sess_fail.id)[1].text == "\n\nPost-close part one "
+
+
 def test_reasoning_events_only_when_ollama_think_is_true(tmp_path, settings, wh_root, config_root):
     think_settings = replace(settings, ollama_think=True)
     fake = ScriptedChatModel(

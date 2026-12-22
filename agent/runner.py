@@ -76,6 +76,7 @@ class _TurnState:
     seen_sources: set[tuple[str, str | None]] = field(default_factory=set)
     pending_calls: dict[str, tuple[str, dict[str, Any], int]] = field(default_factory=dict)
     rounds_after_human: int = 0
+    round_token_start: int = 0
     writing_emitted: bool = False
     think_filter: "_ThinkFilter" = field(default_factory=lambda: _ThinkFilter())
     producer: asyncio.Task[None] | None = None
@@ -88,25 +89,39 @@ class _ThinkFilter:
         self._in_think = False
         self._buf = ""
 
-    def feed(self, chunk: str) -> str:
-        """Consume ``chunk`` and return text known to sit outside ``<think>...</think>``."""
+    def feed(self, chunk: str) -> tuple[str, bool]:
+        """Consume ``chunk`` and return ``(visible_text, orphan_close)``.
+
+        When ``</think>`` arrives while not inside a think span (e.g. Qwen3 opened ``<think>``
+        inside the prompt), any text gathered earlier in this call is discarded and ``orphan_close``
+        is ``True`` so the caller can drop earlier text from the same model round.
+        """
         self._buf += chunk
         out: list[str] = []
+        orphan_close = False
         while self._buf:
             if not self._in_think:
-                idx = self._buf.find(_OPEN_THINK)
-                if idx != -1:
-                    if idx > 0:
-                        out.append(self._buf[:idx])
-                    self._buf = self._buf[idx + len(_OPEN_THINK) :]
+                open_idx = self._buf.find(_OPEN_THINK)
+                close_idx = self._buf.find(_CLOSE_THINK)
+                if close_idx != -1 and (open_idx == -1 or close_idx < open_idx):
+                    out.clear()
+                    orphan_close = True
+                    self._buf = self._buf[close_idx + len(_CLOSE_THINK) :]
+                    continue
+                if open_idx != -1:
+                    if open_idx > 0:
+                        out.append(self._buf[:open_idx])
+                    self._buf = self._buf[open_idx + len(_OPEN_THINK) :]
                     self._in_think = True
                     continue
                 tail_idx = self._buf.rfind("<")
-                if tail_idx != -1 and _OPEN_THINK.startswith(self._buf[tail_idx:]):
-                    if tail_idx > 0:
-                        out.append(self._buf[:tail_idx])
-                    self._buf = self._buf[tail_idx:]
-                    break
+                if tail_idx != -1:
+                    tail = self._buf[tail_idx:]
+                    if _OPEN_THINK.startswith(tail) or _CLOSE_THINK.startswith(tail):
+                        if tail_idx > 0:
+                            out.append(self._buf[:tail_idx])
+                        self._buf = tail
+                        break
                 out.append(self._buf)
                 self._buf = ""
                 break
@@ -122,7 +137,7 @@ class _ThinkFilter:
                 break
             self._buf = ""
             break
-        return "".join(out)
+        return "".join(out), orphan_close
 
     def flush(self) -> str:
         """Flush buffered text at a round/stream boundary, discarding any unclosed ``<think>``."""
@@ -571,6 +586,7 @@ class TurnRunner:
         if not state.writing_emitted:
             state.writing_emitted = True
             events.append(ChatEvent("status", {"phase": "writing"}))
+        if len(state.tokens) == state.round_token_start:
             # Text written before a tool call ("Let me check that.") and the answer after it are one
             # message; without a break they run together ("that.RELIANCE closed...").
             previous = state.tokens[-1] if state.tokens else ""
@@ -604,7 +620,12 @@ class TurnRunner:
         content = msg.content if isinstance(msg.content, str) else ""
         if content:
             active = True
-            piece = content if self._settings.ollama_think else state.think_filter.feed(content)
+            if self._settings.ollama_think:
+                piece = content
+            else:
+                piece, orphan_close = state.think_filter.feed(content)
+                if orphan_close:
+                    del state.tokens[state.round_token_start :]
             events.extend(self._emit_token_text(piece, state))
 
         if getattr(msg, "tool_call_chunks", None):
@@ -702,6 +723,7 @@ class TurnRunner:
             events.append(ChatEvent("step", dict(done_step)))
 
         if has_results:
+            state.round_token_start = len(state.tokens)
             state.writing_emitted = False
             events.append(ChatEvent("status", {"phase": "thinking"}))
         return events, has_results
