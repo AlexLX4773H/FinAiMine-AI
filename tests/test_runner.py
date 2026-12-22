@@ -289,10 +289,10 @@ def test_loading_model_status_when_not_loaded(tmp_path, settings, wh_root, confi
     _assert_ends_with_single_done_or_error(events)
 
     phases = [ev.data["phase"] for ev in events if ev.name == "status"]
-    assert phases == ["loading_model", "thinking", "writing"]
+    assert phases == ["loading_model", "writing"]
 
 
-def test_cold_model_delays_thinking_until_first_model_chunk(tmp_path, settings, wh_root, config_root):
+def test_cold_model_skips_thinking_when_first_item_is_a_token(tmp_path, settings, wh_root, config_root):
     chunk_gate = asyncio.Event()
     model_called = asyncio.Event()
     fake = ScriptedChatModel(
@@ -333,12 +333,11 @@ def test_cold_model_delays_thinking_until_first_model_chunk(tmp_path, settings, 
         for ev in events
     ]
     loading_idx = summary.index(("status", "loading_model"))
-    thinking_idx = summary.index(("status", "thinking"))
+    writing_idx = summary.index(("status", "writing"))
     first_token_idx = summary.index("token")
-    assert loading_idx < thinking_idx < first_token_idx
+    assert loading_idx < writing_idx < first_token_idx
     assert [ev.data["phase"] for ev in events if ev.name == "status"] == [
         "loading_model",
-        "thinking",
         "writing",
     ]
 
@@ -385,14 +384,32 @@ def test_cold_model_with_prefetch_keeps_loading_row_open_until_first_chunk(
     _assert_ends_with_single_done_or_error(events)
     assert [ev.data["phase"] for ev in events if ev.name == "status"] == [
         "loading_model",
-        "thinking",
         "writing",
     ]
     prefetch_done_idx = next(i for i, ev in enumerate(events) if ev.name == "step" and ev.data["state"] == "done")
     loading_idx = next(i for i, ev in enumerate(events) if ev.name == "status" and ev.data["phase"] == "loading_model")
-    thinking_idx = next(i for i, ev in enumerate(events) if ev.name == "status" and ev.data["phase"] == "thinking")
-    assert prefetch_done_idx < loading_idx < thinking_idx
+    writing_idx = next(i for i, ev in enumerate(events) if ev.name == "status" and ev.data["phase"] == "writing")
+    first_token_idx = next(i for i, ev in enumerate(events) if ev.name == "token")
+    assert prefetch_done_idx < loading_idx < writing_idx < first_token_idx
     assert any(isinstance(m, ToolMessage) and m.name == "get_stock" for m in fake.calls[0].messages)
+
+
+def test_cold_model_skips_thinking_after_suppressed_think_span_before_token(
+    tmp_path, settings, wh_root, config_root
+):
+    fake = _chunked_model(
+        [AIMessage(content="")],
+        {1: ["<think>plan</think>", "Loaded now."]},
+    )
+    runner, store, gate = _make_runner(
+        tmp_path, settings, wh_root, config_root, lambda: fake, loaded=False, available=True
+    )
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Ping"))
+    _assert_ends_with_single_done_or_error(events)
+    assert [ev.data["phase"] for ev in events if ev.name == "status"] == ["loading_model", "writing"]
+    assert events[-1].data["message"]["text"] == "Loaded now."
 
 
 def test_cold_model_tool_call_delays_thinking_until_first_chunk(tmp_path, settings, wh_root, config_root):

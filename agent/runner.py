@@ -229,6 +229,17 @@ def _finalize_unfinished_steps(steps: list[dict[str, Any]]) -> list[dict[str, An
     return [{**s, "state": "failed"} if s.get("state") == "running" else dict(s) for s in steps]
 
 
+def _is_tool_call_chunk(mode: str, data: Any) -> bool:
+    if mode != "messages":
+        return False
+    msg, meta = data
+    return (
+        meta.get("langgraph_node") == "agent"
+        and isinstance(msg, AIMessage)
+        and bool(getattr(msg, "tool_call_chunks", None))
+    )
+
+
 def _error_for(exc: Exception) -> tuple[str, str]:
     if isinstance(exc, (httpx.ConnectError, ollama.ResponseError, ConnectionError)):
         return "model_unavailable", MODEL_UNAVAILABLE_MESSAGE
@@ -500,8 +511,11 @@ class TurnRunner:
                 else:
                     continue
                 if awaiting_first_item:
-                    awaiting_first_item = False
-                    yield ChatEvent("status", {"phase": "thinking"})
+                    if any(ev.name == "token" for ev in events):
+                        awaiting_first_item = False
+                    elif events or _is_tool_call_chunk(mode, data):
+                        awaiting_first_item = False
+                        yield ChatEvent("status", {"phase": "thinking"})
                 if active:
                     reset_idle()
                 for event in events:
