@@ -18,9 +18,9 @@ WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 def whoami(request: httpx.Request) -> httpx.Response:
     cookie = request.headers.get("cookie", "")
-    if cookie == "finaimine_session=good":
+    if cookie == "finaimine_ui_session=good":
         return httpx.Response(200, json={"user": "alex", "role": "reader"})
-    if cookie == "finaimine_session=boom":
+    if cookie == "finaimine_ui_session=boom":
         return httpx.Response(500, json={"detail": "boom"})
     return httpx.Response(401, json={"detail": "login required"})
 
@@ -117,7 +117,7 @@ def test_every_api_route_requires_sign_in(session_client, client):
     } <= documented
     assert not any(path in ("/api/chat", "/api/stocks/{ticker}/chat") for _, path in documented)
 
-    session_client.cookies.set("finaimine_session", "stale")  # a cookie the workspace answers 401 for
+    session_client.cookies.set("finaimine_ui_session", "stale")  # a cookie the workspace answers 401 for
     for method, path in sorted(documented):
         resp = request_endpoint(session_client, method, path)
         assert resp.status_code == 401, f"{method} {path} answered {resp.status_code}"
@@ -125,7 +125,7 @@ def test_every_api_route_requires_sign_in(session_client, client):
 
 
 def test_only_the_health_check_answers_without_sign_in(session_client):
-    session_client.cookies.set("finaimine_session", "stale")
+    session_client.cookies.set("finaimine_ui_session", "stale")
     answering = set()
     for method, path in sorted(walked_endpoints(session_client.app)):
         if request_endpoint(session_client, method, path).status_code != 401:
@@ -156,7 +156,7 @@ JSON_WRITES = [
     ("DELETE", "/api/chat/sessions/abc", b"{}"),
     ("POST", "/api/chat/sessions/abc/messages", b'{"text": "hi"}'),
 ]
-GOOD = {"Cookie": "finaimine_session=good"}
+GOOD = {"Cookie": "finaimine_ui_session=good"}
 
 
 def write(client: TestClient, method: str, path: str, body: bytes, headers: dict[str, str]) -> httpx.Response:
@@ -192,6 +192,18 @@ def test_sign_in_is_checked_before_the_write_rules(session_client, method, path,
     assert write(session_client, method, path, body, headers).status_code == 401
 
 
+@pytest.mark.parametrize(("method", "path", "body"), JSON_WRITES)
+def test_write_with_stale_expected_user_is_412(session_client, method, path, body):
+    headers = {
+        **GOOD,
+        "Content-Type": "application/json",
+        "Origin": UI_ORIGIN,
+        "X-FinAiMine-Expected-User": "someone-else",
+    }
+    response = write(session_client, method, path, body, headers)
+    assert response.status_code == 412 and response.json() == {"detail": "Account changed in another tab."}
+
+
 @pytest.mark.parametrize(
     ("method", "path", "body", "expected_status"),
     [
@@ -215,7 +227,7 @@ def test_every_protected_route_fails_closed_when_data_is_unreachable(wh_root, co
         raise httpx.ConnectError("connection refused", request=request)
 
     offline_client = build_client(wh_root, config_root, tmp_path, unreachable)
-    offline_client.cookies.set("finaimine_session", "good")
+    offline_client.cookies.set("finaimine_ui_session", "good")
 
     health = offline_client.get("/api/health")
     assert health.status_code == 200 and health.json() == {"status": "healthy"}

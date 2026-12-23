@@ -527,21 +527,34 @@ def test_session_watchlist_uses_data_and_never_falls_back_to_stale_preferences(c
     from dataclasses import replace
     import httpx
 
-    ctx = replace(ctx, session_cookie="private-cookie")
+    session_settings = replace(ctx.settings, auth_mode="session", workspace_url="http://workspace.test:8090")
+    ctx = replace(ctx, settings=session_settings, session_cookie="private-cookie")
     assert "private-cookie" not in repr(ctx)
     ctx.state_store.put("alice", "watchlist", {"items": [{"kind": "stock", "id": "WIPRO"}]}, 0)
 
     def read(url, **kwargs):
         assert url == f"{ctx.settings.workspace_url}/api/me/state/watchlist"
-        assert kwargs["cookies"] == {"finaimine_session": "private-cookie"}
+        assert kwargs["cookies"] == {"finaimine_ui_session": "private-cookie"}
+        assert kwargs["headers"] == {"X-FinAiMine-Session-Scope": "ui"}
+        assert kwargs["follow_redirects"] is False
         return httpx.Response(200, request=httpx.Request("GET", "http://data"),
                               json={"value": {"items": [{"kind": "stock", "id": "RELIANCE"}]}})
 
     monkeypatch.setattr(httpx, "get", read)
     assert _call(ctx, "get_my_watchlist")[1]["items"][0]["id"] == "RELIANCE"
 
+    def redirect(*args, **kwargs):
+        return httpx.Response(302, request=httpx.Request("GET", "http://data"), headers={"Location": "/login"})
+
+    monkeypatch.setattr(httpx, "get", redirect)
+    assert "error" in _call(ctx, "get_my_watchlist")[1]
+
     def offline(*args, **kwargs):
         raise httpx.ConnectError("offline")
 
     monkeypatch.setattr(httpx, "get", offline)
     assert "error" in _call(ctx, "get_my_watchlist")[1]
+
+    # Missing session cookie in session mode must fail closed, never fall back to local state_store.
+    no_cookie_ctx = replace(ctx, session_cookie=None)
+    assert "error" in _call(no_cookie_ctx, "get_my_watchlist")[1]

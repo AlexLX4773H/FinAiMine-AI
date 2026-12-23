@@ -22,7 +22,7 @@ JSON = {"Content-Type": "application/json"}
 
 def _whoami(request: httpx.Request) -> httpx.Response:
     cookie = request.headers.get("cookie", "")
-    name = cookie.removeprefix("finaimine_session=")
+    name = cookie.removeprefix("finaimine_ui_session=")
     if name in ("alice", "bob"):
         return httpx.Response(200, json={"user": name, "role": "reader"})
     return httpx.Response(401, json={"detail": "login required"})
@@ -49,7 +49,7 @@ def state_client(wh_root, config_root, state_path) -> TestClient:
     )
     checker = SessionChecker(WORKSPACE, transport=httpx.MockTransport(_whoami))
     client = TestClient(create_app(settings, session_checker=checker))
-    client.cookies.set("finaimine_session", "alice")
+    client.cookies.set("finaimine_ui_session", "alice")
     return client
 
 
@@ -184,10 +184,10 @@ def test_stale_version_is_409_with_current(state_client):
 
 def test_users_are_isolated(state_client):
     assert _put(state_client, "watchlist", ["ALICE"], 0).status_code == 200
-    state_client.cookies.set("finaimine_session", "bob")
+    state_client.cookies.set("finaimine_ui_session", "bob")
     assert state_client.get(_url("watchlist")).json() == {"key": "watchlist", "value": None, "version": 0}
     assert _put(state_client, "watchlist", ["BOB"], 0).json() == {"key": "watchlist", "version": 1}
-    state_client.cookies.set("finaimine_session", "alice")
+    state_client.cookies.set("finaimine_ui_session", "alice")
     assert state_client.get(_url("watchlist")).json() == {"key": "watchlist", "value": ["ALICE"], "version": 1}
 
 
@@ -329,7 +329,7 @@ def test_chunked_body_over_the_limit_is_413_without_reading_it_all(state_client)
         transport = httpx.ASGITransport(app=state_client.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             return await client.put(
-                _url("watchlist"), content=body(), headers={**JSON, "Cookie": "finaimine_session=alice"}
+                _url("watchlist"), content=body(), headers={**JSON, "Cookie": "finaimine_ui_session=alice"}
             )
 
     resp = asyncio.run(send())

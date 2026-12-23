@@ -1,9 +1,10 @@
-"""Sign-in check: ask the workspace app whether a session cookie is valid.
+"""Sign-in check: ask the workspace app whether a UI session cookie is valid.
 
-The workspace (FinAiMine-Data's jobrunner) owns sign-in and sets the ``finaimine_session``
-cookie. This module forwards that cookie to the workspace's ``GET /api/whoami`` and caches the
-answer briefly. The raw cookie is only ever sent in the ``Cookie`` header; it is never stored,
-logged or used as a cache key (the key is its SHA-256).
+The workspace (FinAiMine-Data's jobrunner) owns sign-in and sets the ``finaimine_ui_session``
+cookie for the dashboard UI (separate from the workspace's ``finaimine_session`` cookie). This
+module forwards only ``finaimine_ui_session`` to ``GET /ui/whoami`` and caches the answer briefly.
+The raw cookie is only ever sent in the ``Cookie`` header; it is never stored, logged or used as a
+cache key (the key is its SHA-256).
 """
 
 import hashlib
@@ -17,7 +18,9 @@ from typing import Literal, get_args
 
 import httpx
 
-SESSION_COOKIE = "finaimine_session"
+UI_SESSION_COOKIE = "finaimine_ui_session"
+SESSION_COOKIE = UI_SESSION_COOKIE
+SESSION_SCOPE_HEADER = "X-FinAiMine-Session-Scope"
 Role = Literal["reader", "writer", "contributor", "admin"]
 ROLES = frozenset(get_args(Role))
 # The workspace cookie is a Starlette SessionMiddleware token: base64 data, then itsdangerous's
@@ -38,7 +41,7 @@ class WorkspaceUnavailable(Exception):
 
 
 class SessionChecker:
-    """Validates session cookies against the workspace, caching each answer for ``ttl_s``."""
+    """Validates UI session cookies against the workspace's /ui/whoami, caching each answer for ``ttl_s``."""
 
     def __init__(
         self,
@@ -48,12 +51,11 @@ class SessionChecker:
         clock: Callable[[], float] = time.monotonic,
         max_entries: int = DEFAULT_MAX_ENTRIES,
     ) -> None:
-        self._url = f"{workspace_url.rstrip('/')}/api/whoami"
+        self._url = f"{workspace_url.rstrip('/')}/ui/whoami"
         self._ttl_s = ttl_s
         self._clock = clock
         self._max_entries = max_entries
-        # The workspace re-signs the session and sets the cookie on every valid answer. The jar
-        # refuses all cookies so a refreshed token for one user can never be sent for another.
+        # Refuse cookies in the client jar so a Set-Cookie for one user can never leak to another.
         self._client = httpx.Client(
             transport=transport,
             timeout=WHOAMI_TIMEOUT_S,
@@ -87,7 +89,10 @@ class SessionChecker:
 
     def _ask_workspace(self, cookie: str) -> User | None:
         try:
-            response = self._client.get(self._url, headers={"Cookie": f"{SESSION_COOKIE}={cookie}"})
+            response = self._client.get(
+                self._url,
+                headers={"Cookie": f"{UI_SESSION_COOKIE}={cookie}", SESSION_SCOPE_HEADER: "ui"},
+            )
         except httpx.HTTPError as exc:
             raise WorkspaceUnavailable(f"workspace unreachable: {type(exc).__name__}") from exc
 

@@ -168,7 +168,7 @@ def create_app(
         allow_origins=list(settings.ui_origins),
         allow_credentials=True,
         allow_methods=["GET", "PUT", "POST", "PATCH", "DELETE"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "X-FinAiMine-Session-Scope", "X-FinAiMine-Expected-User"],
     )
     app.add_middleware(PrivateNoStore)
 

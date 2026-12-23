@@ -24,17 +24,17 @@ class FakeWorkspace:
         self.calls += 1
         self.requests.append(request)
         cookie = request.headers.get("cookie", "")
-        if cookie == "finaimine_session=good":
+        if cookie == "finaimine_ui_session=good":
             return httpx.Response(200, json={"user": "alex", "role": "reader"})
-        if cookie == "finaimine_session=bad":
+        if cookie == "finaimine_ui_session=bad":
             return httpx.Response(401, json={"detail": "login required"})
-        if cookie == "finaimine_session=redirect":
+        if cookie == "finaimine_ui_session=redirect":
             return httpx.Response(302, headers={"location": "/login"})
-        if cookie == "finaimine_session=weird-role":
+        if cookie == "finaimine_ui_session=weird-role":
             return httpx.Response(200, json={"user": "alex", "role": "superuser"})
-        if cookie == "finaimine_session=not-an-object":
+        if cookie == "finaimine_ui_session=not-an-object":
             return httpx.Response(200, json=["alex", "reader"])
-        if cookie == "finaimine_session=bad-json":
+        if cookie == "finaimine_ui_session=bad-json":
             return httpx.Response(200, content=b"<html>not json</html>")
         return httpx.Response(500, json={"detail": "boom"})
 
@@ -67,10 +67,31 @@ def session_client(wh_root, config_root, tmp_path, checker) -> TestClient:
 
 
 def test_me_with_good_cookie(session_client):
-    session_client.cookies.set("finaimine_session", "good")
+    session_client.cookies.set("finaimine_ui_session", "good")
     resp = session_client.get("/api/me")
     assert resp.status_code == 200
     assert resp.json() == {"username": "alex", "role": "reader"}
+
+
+def test_workspace_cookie_alone_is_rejected_and_ui_cookie_wins_when_both_present(session_client, workspace):
+    session_client.cookies.set("finaimine_session", "good")
+    resp = session_client.get("/api/me")
+    assert resp.status_code == 401
+    assert workspace.calls == 0
+
+    # Invalid UI cookie + valid workspace cookie -> 401 (no permissive fallback).
+    session_client.cookies.set("finaimine_ui_session", "bad")
+    assert session_client.get("/api/me").status_code == 401
+    assert workspace.calls == 1
+    assert workspace.requests[0].headers["cookie"] == "finaimine_ui_session=bad"
+
+    # Valid UI cookie + workspace cookie -> authenticates strictly from UI cookie.
+    session_client.cookies.set("finaimine_ui_session", "good")
+    ok = session_client.get("/api/me")
+    assert ok.status_code == 200
+    assert ok.json() == {"username": "alex", "role": "reader"}
+    assert workspace.requests[-1].headers["cookie"] == "finaimine_ui_session=good"
+    assert workspace.requests[-1].headers["x-finaimine-session-scope"] == "ui"
 
 
 def test_me_without_cookie_is_401(session_client, workspace):
@@ -81,14 +102,14 @@ def test_me_without_cookie_is_401(session_client, workspace):
 
 
 def test_bad_cookie_is_401_and_cached(session_client, workspace):
-    session_client.cookies.set("finaimine_session", "bad")
+    session_client.cookies.set("finaimine_ui_session", "bad")
     assert session_client.get("/api/me").status_code == 401
     assert session_client.get("/api/me").status_code == 401
     assert workspace.calls == 1
 
 
 def test_workspace_down_is_503_and_not_cached(session_client, workspace):
-    session_client.cookies.set("finaimine_session", "boom")
+    session_client.cookies.set("finaimine_ui_session", "boom")
     for _ in range(2):
         resp = session_client.get("/api/me")
         assert resp.status_code == 503
@@ -110,17 +131,18 @@ def test_cache_key_is_not_the_cookie(checker):
 def test_cookie_goes_only_in_the_cookie_header(checker, workspace):
     checker.check("good")
     request = workspace.requests[0]
-    assert str(request.url) == f"{WORKSPACE}/api/whoami"
-    assert request.headers["cookie"] == "finaimine_session=good"
+    assert str(request.url) == f"{WORKSPACE}/ui/whoami"
+    assert request.headers["cookie"] == "finaimine_ui_session=good"
+    assert request.headers["x-finaimine-session-scope"] == "ui"
 
 
 HOSTILE_COOKIE_HEADERS = [
-    pytest.param(b"finaimine_session=\xff", id="non-ascii-bytes"),
-    pytest.param(b'finaimine_session="\377"', id="quoted-octal-non-ascii"),
-    pytest.param(b"finaimine_session=abc\r\nX-Evil: 1", id="raw-crlf"),
-    pytest.param(b'finaimine_session="abc\015\012X-Evil: 1"', id="quoted-octal-crlf"),
-    pytest.param(b'finaimine_session="abc\073 other=1"', id="quoted-octal-semicolon"),
-    pytest.param(b"finaimine_session=" + b"a" * 5000, id="over-long"),
+    pytest.param(b"finaimine_ui_session=\xff", id="non-ascii-bytes"),
+    pytest.param(b'finaimine_ui_session="\377"', id="quoted-octal-non-ascii"),
+    pytest.param(b"finaimine_ui_session=abc\r\nX-Evil: 1", id="raw-crlf"),
+    pytest.param(b'finaimine_ui_session="abc\015\012X-Evil: 1"', id="quoted-octal-crlf"),
+    pytest.param(b'finaimine_ui_session="abc\073 other=1"', id="quoted-octal-semicolon"),
+    pytest.param(b"finaimine_ui_session=" + b"a" * 5000, id="over-long"),
 ]
 
 
@@ -159,7 +181,7 @@ def test_set_cookie_from_the_workspace_is_never_kept():
         return httpx.Response(
             200,
             json={"user": "alex", "role": "reader"},
-            headers={"Set-Cookie": "finaimine_session=REFRESHED; Path=/; Max-Age=604800"},
+            headers={"Set-Cookie": "finaimine_ui_session=REFRESHED; Path=/; Max-Age=604800"},
         )
 
     checker = SessionChecker(WORKSPACE, transport=httpx.MockTransport(refresh))
@@ -182,7 +204,7 @@ def test_close_closes_the_client(checker):
 
 
 def test_503_cause_is_logged_without_the_cookie(session_client, caplog):
-    session_client.cookies.set("finaimine_session", "boom")
+    session_client.cookies.set("finaimine_ui_session", "boom")
     with caplog.at_level("WARNING", logger="api.deps"):
         assert session_client.get("/api/me").status_code == 503
     assert "workspace answered 500" in caplog.text
@@ -296,6 +318,6 @@ def test_cors_allows_ui_origin_with_credentials(session_client):
     )
     assert "access-control-allow-origin" not in evil.headers
 
-    session_client.cookies.set("finaimine_session", "good")
+    session_client.cookies.set("finaimine_ui_session", "good")
     simple = session_client.get("/api/me", headers={"Origin": "http://evil.example"})
     assert "access-control-allow-origin" not in simple.headers

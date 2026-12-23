@@ -5,19 +5,20 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from starlette.requests import HTTPConnection
 
 from agent.gate import RunGate
 from agent.runner import TurnRunner
 from config.settings import Settings
-from core.auth import SESSION_COOKIE, User, WorkspaceUnavailable
+from core.auth import UI_SESSION_COOKIE, User, WorkspaceUnavailable
 from core.chat_store import ChatStore
 from core.state_store import StateStore
 from core.universe import Universe, load_universe
 from core.warehouse import Warehouse
 
 logger = logging.getLogger(__name__)
+EXPECTED_USER_HEADER = "X-FinAiMine-Expected-User"
 
 
 def get_settings(request: HTTPConnection) -> Settings:
@@ -55,14 +56,15 @@ def get_universe(request: Request) -> Universe:
 
 
 def current_user(request: HTTPConnection) -> User:
-    """The signed-in user. A plain ``def``, so FastAPI runs the blocking check in its threadpool.
+    """The signed-in UI user (reads ``finaimine_ui_session`` only; never ``finaimine_session``).
 
+    A plain ``def``, so FastAPI runs the blocking check in its threadpool.
     Takes an ``HTTPConnection``, the base of both ``Request`` and ``WebSocket``.
     """
     if get_settings(request).auth_mode == "dev":
         return User("dev", "admin")
     try:
-        user = request.app.state.session_checker.check(request.cookies.get(SESSION_COOKIE))
+        user = request.app.state.session_checker.check(request.cookies.get(UI_SESSION_COOKIE))
     except WorkspaceUnavailable as exc:
         logger.warning("sign-in check failed: %s", exc)
         raise HTTPException(503, "Can't check your sign-in right now.") from None
@@ -87,8 +89,8 @@ def origin_allowed(conn: HTTPConnection) -> bool:
     return origin is None or origin == own_origin(conn) or origin in get_settings(conn).ui_origins
 
 
-def require_json_write(request: Request) -> None:
-    """Refuse cross-site writes before the endpoint touches the body.
+def require_json_write(request: Request, user: User = Depends(current_user)) -> None:
+    """Refuse cross-site writes and stale-tab account mismatches before the endpoint touches the body.
 
     Other apps on the same host count as same-site, so SameSite cookies don't stop them, and a
     ``text/plain`` request skips the CORS preflight. Requiring JSON and a known Origin closes both.
@@ -99,6 +101,11 @@ def require_json_write(request: Request) -> None:
         raise HTTPException(415, "Send JSON.")
     if not origin_allowed(request):
         raise HTTPException(403, "Origin not allowed.")
+    expected_raw = request.headers.get(EXPECTED_USER_HEADER)
+    if expected_raw is not None:
+        expected = expected_raw.strip().lower()
+        if not expected or expected != user.username.lower():
+            raise HTTPException(412, "Account changed in another tab.")
 
 
 def today_ist() -> date:

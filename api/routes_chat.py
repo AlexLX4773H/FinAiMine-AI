@@ -40,7 +40,7 @@ from api.deps import (
     require_json_write,
 )
 from config.settings import Settings
-from core.auth import SESSION_COOKIE, User
+from core.auth import UI_SESSION_COOKIE, User
 from core.chat_store import BadCursor, ChatStore, SessionRecord
 from core.chat_wire import message_wire, session_wire
 from core.universe import Universe
@@ -227,7 +227,7 @@ async def begin_turn(
         ticket=ticket,
         request=TurnRequest(
             username=user.username, session_id=session_id, text=body.text, context=context,
-            session_cookie=request.cookies.get(SESSION_COOKIE),
+            session_cookie=request.cookies.get(UI_SESSION_COOKIE),
         ),
     )
     try:

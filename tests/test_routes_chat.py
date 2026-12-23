@@ -68,7 +68,7 @@ class Models:
 
 def whoami(request: httpx.Request) -> httpx.Response:
     cookie = request.headers.get("cookie", "")
-    users = {"finaimine_session=alice": "alice", "finaimine_session=bob": "bob"}
+    users = {"finaimine_ui_session=alice": "alice", "finaimine_ui_session=bob": "bob"}
     if cookie in users:
         return httpx.Response(200, json={"user": users[cookie], "role": "reader"})
     return httpx.Response(401, json={"detail": "login required"})
@@ -148,7 +148,7 @@ def send(client: TestClient, session_id: str, text: str = "Hello", **body) -> ht
 
 
 def as_user(name: str) -> dict[str, str]:
-    return {"Cookie": f"finaimine_session={name}", "Origin": UI_ORIGIN}
+    return {"Cookie": f"finaimine_ui_session={name}", "Origin": UI_ORIGIN}
 
 
 # ---- sessions ----------------------------------------------------------------------------
@@ -245,7 +245,7 @@ def test_other_users_session_is_404_everywhere(tmp_path, wh_root, config_root, m
 
 def test_writes_need_json_and_an_allowed_origin(tmp_path, wh_root, config_root, models):
     client = TestClient(build_app(tmp_path, wh_root, config_root, models, auth="session"))
-    alice = {"Cookie": "finaimine_session=alice"}
+    alice = {"Cookie": "finaimine_ui_session=alice"}
     sid = client.post("/api/chat/sessions", json={}, headers={**alice, "Origin": UI_ORIGIN}).json()["id"]
     writes = [
         ("POST", "/api/chat/sessions", b"{}"),
