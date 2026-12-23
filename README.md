@@ -44,7 +44,7 @@ Set these in `.env` for local runs (see [`.env.example`](.env.example)), or in `
 | `HOST`, `PORT` | `0.0.0.0`, `8000` | only used by `python main.py`; pass `--host` and `--port` to uvicorn |
 | `LLM_PROVIDER` | `ollama` | only `ollama` is supported; `openai` is reserved and raises at start-up |
 | `OLLAMA_URL` | `http://localhost:11434` | in Docker: `http://host.docker.internal:11434` |
-| `OLLAMA_MODEL` | `qwen3.5:latest` | Ollama model tag |
+| `OLLAMA_MODEL` | `qwen3.5:9b` | Only Qwen3.5 9B is supported. The old Qwen3.5 aliases resolve to this exact tag. |
 | `OLLAMA_KEEP_ALIVE` | `30m` | how long Ollama keeps the model loaded after a turn |
 | `OLLAMA_NUM_CTX` | `16384` | context window per request |
 | `OLLAMA_THINK` | `false` | `true` streams `reasoning` events; `false` strips `<think>…</think>` blocks |
@@ -71,7 +71,7 @@ Set these in `.env` for local runs (see [`.env.example`](.env.example)), or in `
 
 ### Start order
 
-1. **Ollama on the host:** ensure Ollama is running (`ollama serve`) with the configured model pulled (`ollama pull qwen3.5:latest`).
+1. **Ollama on the host:** ensure Ollama is running (`ollama serve`) with the configured model pulled (`ollama pull qwen3.5:9b`).
 2. **FinAiMine-Data:** start the Data stack (`FinAiMine-Data/deploy/casaos`) first so the `finaimine-net` network, `finaimine_finaimine-warehouse` / `finaimine_finaimine-config` volumes, and `finaimine-jobs` (`http://finaimine-jobs:8090`) exist.
 3. **FinAiMine-AI:** copy [`deploy/.env.example`](deploy/.env.example) to `deploy/.env`. Both `FINAIMINE_WAREHOUSE_DIR` and `FINAIMINE_CONFIG_DIR` are empty by default so Compose mounts the Data stack's external volumes; leave them empty for that setup, or set host directory paths (commented Windows and Linux examples are in the file) to bind-mount them instead. Use the same warehouse and config mounts as the Data stack. For example, if Data uses `C:/FinAiMine/delta_warehouse`, set that same `FINAIMINE_WAREHOUSE_DIR` in AI and set `DELTA_WAREHOUSE_PATH` to it for host runs. Compare the sources for `/data/delta_warehouse` with `docker inspect` if dates differ. Then start the container from `deploy/`:
 
@@ -120,15 +120,13 @@ Run the tests with `python -m pytest -q` (install `requirements-dev.txt` first; 
 
 ## Chat agent
 
-A LangGraph (`StateGraph`) tool-calling agent on local Ollama (`qwen3.5:latest`), serving session management and streamed `text/event-stream` turns per the [API contract](../FinAiMine-UI/docs/superpowers/specs/2026-12-10-platform-api-contract.md). It has nine tools backed by the shared `Warehouse` and per-user `StateStore`: `find_securities`, `get_stock`, `get_price_history`, `compare_stocks`, `screen_stocks`, `get_market_overview`, `get_news`, `get_funds`, and `get_my_watchlist`.
+A LangGraph (`StateGraph`) tool-calling agent on local Ollama (`qwen3.5:9b`), serving session management and streamed `text/event-stream` turns per the [API contract](../FinAiMine-UI/docs/superpowers/specs/2026-12-10-platform-api-contract.md). It has nine tools backed by the shared `Warehouse` and per-user `StateStore`: `find_securities`, `get_stock`, `get_price_history`, `compare_stocks`, `screen_stocks`, `get_market_overview`, `get_news`, `get_funds`, and `get_my_watchlist`.
 
 - **NSE and rupees only:** all stock symbols are NSE symbols (`RELIANCE`, `TCS`, index `nifty50`) and prices are in Indian rupees (`₹`). There is no live data source and no yfinance fallback; missing values stay `null` and are reported plainly.
-- **Measured model speed:** from [`docs/superpowers/reports/2026-12-22-chat-smoke.md`](docs/superpowers/reports/2026-12-22-chat-smoke.md) on `qwen3.8:latest` (27B `Q4_K_M`, partly CPU-offloaded on a 10 GB RTX 3080):
-  - Warm runs: first token `2.9–20.1 s`, total `21.6–158 s`.
-  - Cold run: first token `33 s` (`33.4 s`), total `110 s` (`110.2 s`).
-- **`OLLAMA_MODEL` trade-off:** the default Qwen3.5 9B ran fully on a 10 GB RTX 3080 at 16K context. Across 24 warm turns its median response took 3.34 s versus 69.00 s for Qwen3.8 27B. Both models triggered strict numerical checks.
+- **GPU memory:** Qwen3.5 9B ran entirely on a 10 GB RTX 3080 at 16K context. Check `ollama ps` for `100% GPU` while the model is loaded. Available VRAM depends on other applications.
+- **Upgrading:** Pull the explicit tag below before restarting the service. Chat and warm-up use the same tag and have no fallback model.
 
 ```bash
-ollama pull qwen3.5:latest
+ollama pull qwen3.5:9b
 ollama serve
 ```

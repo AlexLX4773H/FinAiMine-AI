@@ -129,6 +129,13 @@ def _parse_llm_provider(raw: str) -> Literal["ollama"]:
     raise ValueError(f"LLM_PROVIDER must be 'ollama', got {raw!r}")
 
 
+def _parse_ollama_model(raw: str) -> str:
+    # Map legacy Qwen3.5 aliases to the explicit size, even if latest changes.
+    if raw.strip() not in {"qwen3.5", "qwen3.5:latest", "qwen3.5:9b"}:
+        raise ValueError("OLLAMA_MODEL must be qwen3.5:9b")
+    return "qwen3.5:9b"
+
+
 def load_settings(env: Mapping[str, str] = os.environ) -> Settings:
     """Build Settings from an environment mapping, validating as it goes."""
     auth_mode = env.get("FINAIMINE_AUTH_MODE", "session").strip()
@@ -158,7 +165,7 @@ def load_settings(env: Mapping[str, str] = os.environ) -> Settings:
         state_db_path=_resolve_path(env.get("STATE_DB_PATH", "./state/user_state.db")),
         llm_provider=_parse_llm_provider(env.get("LLM_PROVIDER", "ollama")),
         ollama_url=env.get("OLLAMA_URL", "http://localhost:11434").strip().rstrip("/"),
-        ollama_model=env.get("OLLAMA_MODEL", "qwen3.5:latest").strip(),
+        ollama_model=_parse_ollama_model(env.get("OLLAMA_MODEL", "qwen3.5:9b")),
         ollama_keep_alive=env.get("OLLAMA_KEEP_ALIVE", "30m").strip(),
         ollama_num_ctx=_parse_positive_int(env.get("OLLAMA_NUM_CTX", "16384"), "OLLAMA_NUM_CTX"),
         ollama_think=_parse_bool(env.get("OLLAMA_THINK", "false"), "OLLAMA_THINK"),

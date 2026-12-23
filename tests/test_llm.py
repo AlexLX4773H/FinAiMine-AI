@@ -17,7 +17,7 @@ def test_make_chat_model_uses_settings():
         {
             **DEV,
             "OLLAMA_URL": "http://ollama.local:11434/",
-            "OLLAMA_MODEL": "qwen3:8b",
+            "OLLAMA_MODEL": "qwen3.5:9b",
             "OLLAMA_KEEP_ALIVE": "15m",
             "OLLAMA_NUM_CTX": "8192",
             "OLLAMA_THINK": "true",
@@ -25,7 +25,7 @@ def test_make_chat_model_uses_settings():
     )
     model = make_chat_model(settings)
     assert isinstance(model, ChatOllama)
-    assert model.model == "qwen3:8b"
+    assert model.model == "qwen3.5:9b"
     assert model.base_url == "http://ollama.local:11434"
     assert model.temperature == 0.2
     assert model.keep_alive == "15m"
@@ -34,7 +34,7 @@ def test_make_chat_model_uses_settings():
 
     default_model = make_chat_model(load_settings(DEV))
     assert isinstance(default_model, ChatOllama)
-    assert default_model.model == "qwen3.5:latest"
+    assert default_model.model == "qwen3.5:9b"
     assert default_model.reasoning is False
 
 
@@ -56,23 +56,21 @@ def test_model_status_reads_tags_and_ps():
         async with make_client(tags_models, ps_models) as client:
             return await model_status(settings, client)
 
-    settings = load_settings(DEV)  # ollama_model="qwen3.5:latest"
+    settings = load_settings(DEV)  # ollama_model="qwen3.5:9b"
 
-    status = asyncio.run(probe(settings, [{"name": "qwen3.5:latest"}], [{"name": "qwen3.5:latest"}]))
-    assert status == ModelStatus(provider="ollama", model="qwen3.5:latest", available=True, loaded=True)
+    status = asyncio.run(probe(settings, [{"name": "qwen3.5:9b"}], [{"name": "qwen3.5:9b"}]))
+    assert status == ModelStatus(provider="ollama", model="qwen3.5:9b", available=True, loaded=True)
     assert all(isinstance(t, dict) and t.get("read") == 2.0 for t in seen_timeouts)
 
-    # Ollama omits :latest or settings omits :latest — treated as the same model
-    status = asyncio.run(probe(settings, [{"name": "qwen3.5"}], []))
-    assert status == ModelStatus(provider="ollama", model="qwen3.5:latest", available=True, loaded=False)
-
-    no_tag_settings = load_settings({**DEV, "OLLAMA_MODEL": "qwen3.5"})
-    status = asyncio.run(probe(no_tag_settings, [{"model": "qwen3.5:latest"}], [{"model": "qwen3.5:latest"}]))
-    assert status == ModelStatus(provider="ollama", model="qwen3.5", available=True, loaded=True)
+    # A floating tag alone cannot satisfy the explicit 9B requirement.
+    status = asyncio.run(probe(settings, [{"name": "qwen3.5:latest"}], []))
+    assert not status.available and not status.loaded
+    status = asyncio.run(probe(settings, [{"model": "qwen3.5:9b"}], []))
+    assert status.available and not status.loaded
 
     # Different tag does not match
     status = asyncio.run(probe(settings, [{"name": "qwen3.5:q4_0"}], [{"name": "qwen3.5:q4_0"}]))
-    assert status == ModelStatus(provider="ollama", model="qwen3.5:latest", available=False, loaded=False)
+    assert status == ModelStatus(provider="ollama", model="qwen3.5:9b", available=False, loaded=False)
 
 
 def test_model_status_never_raises():
@@ -86,35 +84,35 @@ def test_model_status_never_raises():
         return httpx.Response(500, text="internal error")
 
     assert asyncio.run(probe(boom_500)) == ModelStatus(
-        provider="ollama", model="qwen3.5:latest", available=False, loaded=False
+        provider="ollama", model="qwen3.5:9b", available=False, loaded=False
     )
 
     def connect_error(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused", request=request)
 
     assert asyncio.run(probe(connect_error)) == ModelStatus(
-        provider="ollama", model="qwen3.5:latest", available=False, loaded=False
+        provider="ollama", model="qwen3.5:9b", available=False, loaded=False
     )
 
     def bad_json(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"{not-json")
 
     assert asyncio.run(probe(bad_json)) == ModelStatus(
-        provider="ollama", model="qwen3.5:latest", available=False, loaded=False
+        provider="ollama", model="qwen3.5:9b", available=False, loaded=False
     )
 
     def wrong_shape(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"models": "unexpected"})
 
     assert asyncio.run(probe(wrong_shape)) == ModelStatus(
-        provider="ollama", model="qwen3.5:latest", available=False, loaded=False
+        provider="ollama", model="qwen3.5:9b", available=False, loaded=False
     )
 
 
 def test_model_status_mixed_endpoint_failures_force_both_false():
     settings = load_settings(DEV)
-    listed = {"models": [{"name": "qwen3.5:latest"}]}
-    expected_down = ModelStatus(provider="ollama", model="qwen3.5:latest", available=False, loaded=False)
+    listed = {"models": [{"name": "qwen3.5:9b"}]}
+    expected_down = ModelStatus(provider="ollama", model="qwen3.5:9b", available=False, loaded=False)
 
     async def probe(handler) -> ModelStatus:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -176,7 +174,7 @@ def test_warm_up_posts_generate_and_swallows_errors(caplog):
     asyncio.run(run_warm(ok_handler))
     assert len(recorded) == 1
     assert recorded[0][0] == "/api/generate"
-    assert b'"model":"qwen3.5:latest"' in recorded[0][1] or b'"model": "qwen3.5:latest"' in recorded[0][1]
+    assert b'"model":"qwen3.5:9b"' in recorded[0][1] or b'"model": "qwen3.5:9b"' in recorded[0][1]
     assert b'"prompt":""' in recorded[0][1] or b'"prompt": ""' in recorded[0][1]
     assert b'"keep_alive":"30m"' in recorded[0][1] or b'"keep_alive": "30m"' in recorded[0][1]
 
