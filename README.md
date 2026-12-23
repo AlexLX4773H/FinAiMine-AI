@@ -1,18 +1,30 @@
-﻿# FinAiMine AI · Windows PowerShell
+# finaimine-ai - Windows PowerShell
 
-## Start from the repository root with Docker Desktop
+## Configure Docker Desktop for Linux containers - run from FinAiMine-AI
 
 ```powershell
 if (!(Test-Path deploy/.env)) { Copy-Item deploy/.env.example deploy/.env }
 # Keep FINAIMINE_AUTH_MODE=session. Data validates logins when available.
 # Local setup uses WORKSPACE_URL=http://host.docker.internal:8090 and UI_ORIGINS=http://localhost:5173
 # LAN example uses WORKSPACE_URL=http://192.168.1.10:8090 and UI_ORIGINS=http://192.168.1.30:5173
+# For both UI addresses use UI_ORIGINS=http://localhost:5173,http://192.168.1.30:5173
 # Set OLLAMA_URL=http://host.docker.internal:11434 or use the Ollama host's LAN IP.
 # For Data's Windows folders set FINAIMINE_WAREHOUSE_DIR=C:/FinAiMine/delta_warehouse
 # and FINAIMINE_CONFIG_DIR=C:/FinAiMine/config. Empty paths create separate empty volumes.
 Start-Process notepad.exe -ArgumentList deploy/.env -Wait
-# If using local Ollama, run this on the Ollama host.
+docker compose -f deploy/docker-compose.yml config --quiet
+```
+
+## Optional model setup on the Ollama host
+
+```powershell
+# Use the model specified by OLLAMA_MODEL.
 ollama pull qwen3.5:9b
+```
+
+## Start or update finaimine-ai - choose this or the shared setup below
+
+```powershell
 docker compose -f deploy/docker-compose.yml up -d --build --wait
 Invoke-RestMethod http://localhost:8000/api/health
 docker compose -f deploy/docker-compose.yml exec finaimine-ai ls -la /data/delta_warehouse /data/config
@@ -34,15 +46,25 @@ docker compose -f deploy/docker-compose.yml up -d --force-recreate --wait
 ## Alternative for existing local Data volumes and network
 
 ```powershell
-# Start Data first. Set WORKSPACE_URL=http://finaimine-jobs:8090 and leave volume-backed paths blank.
+# Start finaimine-data first. Set WORKSPACE_URL=http://finaimine-jobs:8090 in deploy/.env.
+# Match Data's bind paths and leave only volume-backed paths blank.
+# The shared setup uses the original Data volumes even after the Docker group rename.
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.shared.yml up -d --build --wait
 ```
 
-## Optional destructive reset
+## Stop before resetting Data or optionally erase AI history
 
 ```powershell
-# Deletes AI chat history, local preferences and AI-owned volumes. Leaves Data volumes and bind folders intact.
-docker compose -f deploy/docker-compose.yml down --volumes --remove-orphans
-docker compose -f deploy/docker-compose.yml up -d --build --wait
-# For the shared setup add -f deploy/docker-compose.shared.yml after the first .yml in both commands.
+$files = @('-f','deploy/docker-compose.yml')
+# For shared storage uncomment the next line.
+# $files += @('-f','deploy/docker-compose.shared.yml')
+# Only for a clean AI deployment. Import old preferences into Data first if needed.
+# Deletes chats and AI-owned volumes. Data volumes and Windows folders stay intact.
+if ((Read-Host 'Type RESET to delete AI storage or press Enter to stop only') -eq 'RESET') {
+    docker compose @files down --volumes --remove-orphans
+} else {
+    docker compose @files down --remove-orphans
+}
+if ($LASTEXITCODE -ne 0) { throw 'Check the AI containers and volumes before continuing' }
+# After any Data reset, refresh separate LAN copies and run the chosen startup block above.
 ```
