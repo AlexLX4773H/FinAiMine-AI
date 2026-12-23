@@ -8,6 +8,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE = REPO_ROOT / "Dockerfile"
 DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 COMPOSE_FILE = REPO_ROOT / "deploy" / "docker-compose.yml"
+SHARED_COMPOSE_FILE = REPO_ROOT / "deploy" / "docker-compose.shared.yml"
 DEPLOY_ENV_EXAMPLE = REPO_ROOT / "deploy" / ".env.example"
 
 
@@ -42,11 +43,11 @@ def _dockerfile_instructions(text: str) -> list[str]:
 
 
 def test_deploy_files_exist():
-    for path in (DOCKERFILE, DOCKERIGNORE, COMPOSE_FILE, DEPLOY_ENV_EXAMPLE):
+    for path in (DOCKERFILE, DOCKERIGNORE, COMPOSE_FILE, SHARED_COMPOSE_FILE, DEPLOY_ENV_EXAMPLE):
         assert path.is_file(), f"Missing deploy file: {path}"
 
 
-def test_compose_structure_and_network():
+def test_compose_starts_independently_without_external_network_or_volumes():
     data = yaml.safe_load(COMPOSE_FILE.read_text(encoding="utf-8"))
     assert data["name"] == "finaimine-ai"
 
@@ -61,12 +62,16 @@ def test_compose_structure_and_network():
     env_files = [env_file] if isinstance(env_file, str) else list(env_file)
     assert ".env" in env_files
 
-    service_networks = service["networks"]
-    assert "finaimine-net" in service_networks
-    net_cfg = data["networks"]["finaimine-net"]
-    assert net_cfg["external"] is True
-    if "name" in net_cfg:
-        assert net_cfg["name"] == "finaimine-net"
+    assert "networks" not in service
+    for net_name, net_cfg in (data.get("networks") or {}).items():
+        assert not (net_cfg or {}).get("external", False), f"Base compose network must not be external: {net_name}"
+
+    top_volumes = data["volumes"]
+    for vol_name in ("finaimine-warehouse", "finaimine-config", "finaimine-ai-state"):
+        assert vol_name in top_volumes
+        assert not (top_volumes[vol_name] or {}).get("external", False), (
+            f"Base compose volume must not be external: {vol_name}"
+        )
 
 
 def test_compose_volumes_read_only_and_no_env_mount():
@@ -82,13 +87,22 @@ def test_compose_volumes_read_only_and_no_env_mount():
         entry_str = entry if isinstance(entry, str) else f"{entry.get('source', '')}:{entry.get('target', '')}"
         assert ".env" not in entry_str, f"Compose must never mount a .env file: {entry_str!r}"
 
+
+def test_shared_compose_override_preserves_local_data_network_and_volumes():
+    data = yaml.safe_load(SHARED_COMPOSE_FILE.read_text(encoding="utf-8"))
+    service = data["services"]["finaimine-ai"]
+    assert "finaimine-net" in service["networks"]
+
+    net_cfg = data["networks"]["finaimine-net"]
+    assert net_cfg["external"] is True
+    assert net_cfg["name"] == "finaimine-net"
+
     top_volumes = data["volumes"]
     assert top_volumes["finaimine-warehouse"]["external"] is True
     assert top_volumes["finaimine-warehouse"]["name"] == "finaimine_finaimine-warehouse"
     assert top_volumes["finaimine-config"]["external"] is True
     assert top_volumes["finaimine-config"]["name"] == "finaimine_finaimine-config"
-    assert "finaimine-ai-state" in top_volumes
-    assert not (top_volumes["finaimine-ai-state"] or {}).get("external", False)
+    assert "finaimine-ai-state" not in top_volumes
 
 
 def test_dockerfile_non_root_env_healthcheck_and_single_worker():
@@ -180,9 +194,15 @@ def test_deploy_env_example_keys_and_defaults():
     raw_lines = DEPLOY_ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
     comment_text = "\n".join(line for line in raw_lines if line.lstrip().startswith("#"))
     assert "Windows example:" in comment_text and "C:/FinAiMine/delta_warehouse" in comment_text
+    assert "C:/FinAiMine/config" in comment_text
     assert "Linux example:" in comment_text and "/DATA/FinAiMine/delta_warehouse" in comment_text
+    assert "/DATA/FinAiMine/config" in comment_text
+    assert "192.168.1.10:8090" in comment_text
+    assert "192.168.1.30:5173" in comment_text
+    assert "192.168.1.20:11434" in comment_text
+    assert "docker-compose.shared.yml" in comment_text
     assert env["FINAIMINE_AUTH_MODE"] == "session"
-    assert env["WORKSPACE_URL"] == "http://finaimine-jobs:8090"
+    assert env["WORKSPACE_URL"] == "http://host.docker.internal:8090"
     assert env["UI_ORIGINS"] == "http://localhost:5173"
     assert env["OLLAMA_URL"] == "http://host.docker.internal:11434"
     assert env["OLLAMA_MODEL"] == "qwen3.5:9b"

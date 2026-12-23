@@ -1,0 +1,22 @@
+# Optional Compose override for same-host deployments that share FinAiMine-Data's
+# Docker network and external named volumes.
+#
+# Usage (PowerShell, from the repo root):
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.shared.yml up -d --build --wait
+services:
+  finaimine-ai:
+    networks:
+      - finaimine-net
+
+networks:
+  finaimine-net:
+    external: true
+    name: finaimine-net
+
+volumes:
+  finaimine-warehouse:
+    external: true
+    name: finaimine_finaimine-warehouse
+  finaimine-config:
+    external: true
+    name: finaimine_finaimine-config

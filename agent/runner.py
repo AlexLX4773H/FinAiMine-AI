@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import logging
 import time
 from typing import Any, Literal
@@ -63,6 +63,7 @@ class TurnRequest:
     session_id: str
     text: str
     context: dict | None
+    session_cookie: str | None = field(default=None, repr=False)
 
 
 ToolObserver = Callable[[str, dict, str], None]
@@ -459,6 +460,8 @@ class TurnRunner:
             reset_idle()
 
             ctx = self._tool_context(req.username)
+            if req.session_cookie and ctx.settings.auth_mode == "session":
+                ctx = replace(ctx, session_cookie=req.session_cookie)
             tools = make_tools(ctx)
             history = _build_history(self._store, req.username, req.session_id, user_msg_id)
             messages: list[BaseMessage] = [

@@ -521,3 +521,27 @@ def test_market_overview_omits_top_estimate_when_model_is_missing(ctx, monkeypat
     _, ov_data = _call(ctx, "get_market_overview")
     assert ov_data["model"]["top_up"] == []
     assert ov_data["model"]["top_down"] == []
+
+
+def test_session_watchlist_uses_data_and_never_falls_back_to_stale_preferences(ctx, monkeypatch):
+    from dataclasses import replace
+    import httpx
+
+    ctx = replace(ctx, session_cookie="private-cookie")
+    assert "private-cookie" not in repr(ctx)
+    ctx.state_store.put("alice", "watchlist", {"items": [{"kind": "stock", "id": "WIPRO"}]}, 0)
+
+    def read(url, **kwargs):
+        assert url == f"{ctx.settings.workspace_url}/api/me/state/watchlist"
+        assert kwargs["cookies"] == {"finaimine_session": "private-cookie"}
+        return httpx.Response(200, request=httpx.Request("GET", "http://data"),
+                              json={"value": {"items": [{"kind": "stock", "id": "RELIANCE"}]}})
+
+    monkeypatch.setattr(httpx, "get", read)
+    assert _call(ctx, "get_my_watchlist")[1]["items"][0]["id"] == "RELIANCE"
+
+    def offline(*args, **kwargs):
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(httpx, "get", offline)
+    assert "error" in _call(ctx, "get_my_watchlist")[1]

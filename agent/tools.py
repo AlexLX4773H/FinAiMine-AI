@@ -1,16 +1,18 @@
 """Warehouse-backed LangChain tools for the FinAiMine Assistant."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 import json
 from typing import Any, Literal
 
+import httpx
 from langchain_core.tools import BaseTool, tool
 import pandas as pd
 
 from api.schemas import ModelOut, StockRow
 from config.settings import Settings
+from core.auth import SESSION_COOKIE
 from core.calc import round_or_none
 from core.funds import FUNDS_SOURCE, build_fund_detail, build_funds_response
 from core.market import build_market_overview
@@ -84,6 +86,7 @@ class ToolContext:
     state_store: StateStore
     username: str
     today: date  # IST, for "ytd" and news windows
+    session_cookie: str | None = field(default=None, repr=False)
 
 
 def _dumps(payload: dict[str, Any]) -> str:
@@ -790,7 +793,19 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
     @tool
     def get_my_watchlist() -> str:
         """Get the signed-in user's saved watchlist stocks and mutual funds with their tracked names. Prices are in rupees; null means FinAiMine has no value."""
-        raw, _ = ctx.state_store.get(ctx.username, "watchlist")
+        if ctx.session_cookie:
+            # Data owns dashboard preferences. Forward only the current session to its configured origin.
+            try:
+                response = httpx.get(
+                    f"{ctx.settings.workspace_url}/api/me/state/watchlist",
+                    cookies={SESSION_COOKIE: ctx.session_cookie}, timeout=4.0, trust_env=False,
+                )
+                response.raise_for_status()
+                raw = response.json()["value"]
+            except (httpx.HTTPError, ValueError, TypeError, KeyError):
+                return _dumps({"error": "The saved watchlist is temporarily unavailable."})
+        else:
+            raw, _ = ctx.state_store.get(ctx.username, "watchlist")
         items, has_funds = _resolve_watchlist_items(raw, ctx)
         if has_funds:
             funds_resp = build_funds_response(ctx.warehouse, ctx.universe)
