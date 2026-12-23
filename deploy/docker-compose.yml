@@ -1,5 +1,7 @@
 name: finaimine-ai
 
+# Standalone by default: starts without external Docker networks, external volumes, or FinAiMine-Data.
+# For same-host setups sharing Data's finaimine-net and named volumes, add -f deploy/docker-compose.shared.yml.
 services:
   finaimine-ai:
     image: finaimine-ai
@@ -10,23 +12,12 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
-    networks:
-      - finaimine-net
     volumes:
       - ${FINAIMINE_WAREHOUSE_DIR:-finaimine-warehouse}:/data/delta_warehouse:ro
       - ${FINAIMINE_CONFIG_DIR:-finaimine-config}:/data/config:ro
       - finaimine-ai-state:/data/state
 
-networks:
-  finaimine-net:
-    external: true
-    name: finaimine-net
-
 volumes:
-  finaimine-warehouse:
-    external: true
-    name: finaimine_finaimine-warehouse
-  finaimine-config:
-    external: true
-    name: finaimine_finaimine-config
+  finaimine-warehouse: {}
+  finaimine-config: {}
   finaimine-ai-state: {}

@@ -208,3 +208,54 @@ def test_json_write_from_the_ui_origin_is_served(session_client, method, path, b
     assert response.status_code == expected_status
     if expected_status == 404:  # past the sign-in and Origin checks, then no such chat
         assert response.json() == {"detail": "No such chat."}
+
+
+def test_every_protected_route_fails_closed_when_data_is_unreachable(wh_root, config_root, tmp_path, client):
+    def unreachable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    offline_client = build_client(wh_root, config_root, tmp_path, unreachable)
+    offline_client.cookies.set("finaimine_session", "good")
+
+    health = offline_client.get("/api/health")
+    assert health.status_code == 200 and health.json() == {"status": "healthy"}
+
+    documented = documented_endpoints(client.app) - {("GET", "/api/health")}
+    assert len(documented) >= 15
+    for method, path in sorted(documented):
+        resp = request_endpoint(offline_client, method, path)
+        assert resp.status_code == 503, f"{method} {path} answered {resp.status_code}"
+        assert resp.json() == {"detail": "Can't check your sign-in right now."}
+
+
+def test_proxied_chat_and_state_writes_check_preserved_browser_origin(wh_root, config_root, tmp_path):
+    ui_lan_origin = "http://192.168.1.30:5173"
+    ai_lan_host = "192.168.1.20:8000"
+    settings = load_settings(
+        {
+            "FINAIMINE_AUTH_MODE": "session",
+            "WORKSPACE_URL": "http://192.168.1.10:8090",
+            "UI_ORIGINS": ui_lan_origin,
+            "DELTA_WAREHOUSE_PATH": str(wh_root),
+            "CONFIG_STORE_PATH": str(config_root),
+            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
+            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
+            "CHAT_WARMUP": "false",
+        }
+    )
+    checker = SessionChecker("http://192.168.1.10:8090", transport=httpx.MockTransport(whoami))
+    lan_client = TestClient(create_app(settings, session_checker=checker))
+
+    for method, path, body, expected_status in [
+        ("PUT", "/api/me/state/prefs", b'{"value": ["A"], "version": 0}', 200),
+        ("POST", "/api/chat/sessions", b"{}", 201),
+        ("PATCH", "/api/chat/sessions/abc", b'{"title": "Renamed"}', 404),
+        ("DELETE", "/api/chat/sessions/abc", b"{}", 404),
+        ("POST", "/api/chat/sessions/abc/messages", b'{"text": "hi"}', 404),
+    ]:
+        base_headers = {**GOOD, "Content-Type": "application/json", "Host": ai_lan_host}
+        allowed = write(lan_client, method, path, body, {**base_headers, "Origin": ui_lan_origin})
+        assert allowed.status_code == expected_status, (method, path, allowed.text)
+
+        denied = write(lan_client, method, path, body, {**base_headers, "Origin": FOREIGN_ORIGIN})
+        assert denied.status_code == 403 and denied.json() == {"detail": "Origin not allowed."}
