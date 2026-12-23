@@ -135,7 +135,7 @@ def test_chat_defaults():
     settings = load_settings(DEV)
     assert settings.llm_provider == "ollama"
     assert settings.ollama_url == "http://localhost:11434"
-    assert settings.ollama_model == "qwen3.5:latest"
+    assert settings.ollama_model == "qwen3.5:9b"
     assert settings.ollama_keep_alive == "30m"
     assert settings.ollama_num_ctx == 16384
     assert settings.ollama_think is False
@@ -272,3 +272,13 @@ def test_settings_repr_hides_api_keys():
         if any(word in field_info.name for word in ("key", "secret", "token", "password")):
             assert field_info.repr is False, field_info.name
 
+
+@pytest.mark.parametrize("model", ["qwen3.5", "qwen3.5:latest", "qwen3.5:9b"])
+def test_ollama_aliases_pin_9b(model):
+    assert load_settings({**DEV, "OLLAMA_MODEL": model}).ollama_model == "qwen3.5:9b"
+
+
+@pytest.mark.parametrize("model", ["qwen3.8", "qwen3.8:latest", "qwen3.8:27b", "qwen3.5:27b", ""])
+def test_reject_other_models(model):
+    with pytest.raises(ValueError, match="OLLAMA_MODEL must be qwen3.5:9b"):
+        load_settings({**DEV, "OLLAMA_MODEL": model})

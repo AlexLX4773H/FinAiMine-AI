@@ -185,7 +185,7 @@ def test_deploy_env_example_keys_and_defaults():
     assert env["WORKSPACE_URL"] == "http://finaimine-jobs:8090"
     assert env["UI_ORIGINS"] == "http://localhost:5173"
     assert env["OLLAMA_URL"] == "http://host.docker.internal:11434"
-    assert env["OLLAMA_MODEL"] == "qwen3.5:latest"
+    assert env["OLLAMA_MODEL"] == "qwen3.5:9b"
     assert env["OLLAMA_KEEP_ALIVE"] == "30m"
     assert env["OLLAMA_NUM_CTX"] == "16384"
     assert env["OLLAMA_THINK"] == "false"
