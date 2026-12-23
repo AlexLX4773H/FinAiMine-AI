@@ -17,6 +17,3 @@ volumes:
   finaimine-warehouse:
     external: true
     name: finaimine_finaimine-warehouse
-  finaimine-config:
-    external: true
-    name: finaimine_finaimine-config

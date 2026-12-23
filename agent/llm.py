@@ -66,7 +66,7 @@ def _contains_model(models: list[object], target_model: str) -> bool:
     return False
 
 
-def make_chat_model(settings: Settings) -> BaseChatModel:
+def make_chat_model(settings: Settings, *, num_predict: int | None = None) -> BaseChatModel:
     """Build the configured chat model instance from ``settings``."""
     if settings.llm_provider != "ollama":
         raise ValueError(f"LLM_PROVIDER={settings.llm_provider} is not implemented yet")
@@ -76,6 +76,7 @@ def make_chat_model(settings: Settings) -> BaseChatModel:
         temperature=0.2,
         keep_alive=settings.ollama_keep_alive,
         num_ctx=settings.ollama_num_ctx,
+        num_predict=num_predict,
         reasoning=settings.ollama_think,
     )
 

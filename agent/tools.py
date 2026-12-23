@@ -12,7 +12,7 @@ import pandas as pd
 
 from api.schemas import ModelOut, StockRow
 from config.settings import Settings
-from core.auth import SESSION_SCOPE_HEADER, UI_SESSION_COOKIE
+from core.auth import SESSION_SCOPE_HEADER, UI_SESSION_COOKIE, WorkspaceUnavailable
 from core.calc import round_or_none
 from core.funds import FUNDS_SOURCE, build_fund_detail, build_funds_response
 from core.market import build_market_overview
@@ -30,6 +30,7 @@ from core.stock_rows import (
 )
 from core.universe import Universe
 from core.warehouse import Warehouse
+from core.wiki import AccessDenied, WIKI_SOURCE, search_wiki
 
 MAX_TOOL_OUTPUT_CHARS = 6000
 MAX_HISTORY_POINTS = 24
@@ -184,6 +185,9 @@ def step_label(tool_name: str, args: dict) -> str:
 
     if tool_name == "get_market_overview":
         return "Reading the market overview"
+
+    if tool_name == "search_workspace_wiki":
+        return "Searching the FinAiMine Wiki"
 
     if tool_name == "get_news":
         raw_syms = safe_args.get("symbols")
@@ -831,6 +835,16 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             payload["note"] = "No watchlist saved yet."
         return _serialise(payload, [(payload, "items")])
 
+    @tool
+    def search_workspace_wiki(query: str) -> str:
+        """Look up FinAiMine project documentation: data sources, tables and columns, lineage, jobs, schedules, pipelines, notebooks, and workspace workflows. Use specific names or keywords. Returns wiki entry titles, links and excerpts."""
+        try:
+            excerpts = search_wiki(ctx.settings.workspace_url, "ui", ctx.session_cookie, query)
+        except (AccessDenied, WorkspaceUnavailable):
+            return _dumps({"source": WIKI_SOURCE, "as_of": None, "error": "The wiki is temporarily unavailable."})
+        payload = {"source": WIKI_SOURCE, "as_of": None, "entries": [entry.model_dump() for entry in excerpts]}
+        return _serialise(payload, [(payload, "entries")])
+
     return [
         find_securities,
         get_stock,
@@ -841,6 +855,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         get_news,
         get_funds,
         get_my_watchlist,
+        search_workspace_wiki,
     ]
 
 

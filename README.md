@@ -10,7 +10,8 @@ if (!(Test-Path deploy/.env)) { Copy-Item deploy/.env.example deploy/.env }
 # For both UI addresses use UI_ORIGINS=http://localhost:5173,http://192.168.1.30:5173
 # Set OLLAMA_URL=http://host.docker.internal:11434 or use the Ollama host's LAN IP.
 # For Data's Windows folders set FINAIMINE_WAREHOUSE_DIR=C:/FinAiMine/delta_warehouse
-# and FINAIMINE_CONFIG_DIR=C:/FinAiMine/config. Empty paths create separate empty volumes.
+# and FINAIMINE_CONFIG_DIR=C:/FinAiMine/config. AI reads the shared config folder in read-only mode.
+# The Wiki tool reads Data via WORKSPACE_URL. Set ASSISTANT_API_URL on Data to reach this AI host.
 Start-Process notepad.exe -ArgumentList deploy/.env -Wait
 docker compose -f deploy/docker-compose.yml config --quiet
 ```
@@ -47,8 +48,8 @@ docker compose -f deploy/docker-compose.yml up -d --force-recreate --wait
 
 ```powershell
 # Start finaimine-data first. Set WORKSPACE_URL=http://finaimine-jobs:8090 in deploy/.env.
-# Match Data's bind paths and leave only volume-backed paths blank.
-# The shared setup uses the original Data volumes even after the Docker group rename.
+# Match Data's FINAIMINE_CONFIG_DIR. Leave FINAIMINE_WAREHOUSE_DIR blank only for a volume-backed warehouse.
+# The shared setup can use the original Data warehouse volume after the Docker group rename.
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.shared.yml up -d --build --wait
 ```
 

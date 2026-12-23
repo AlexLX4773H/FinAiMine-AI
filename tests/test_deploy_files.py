@@ -67,7 +67,7 @@ def test_compose_starts_independently_without_external_network_or_volumes():
         assert not (net_cfg or {}).get("external", False), f"Base compose network must not be external: {net_name}"
 
     top_volumes = data["volumes"]
-    for vol_name in ("finaimine-warehouse", "finaimine-config", "finaimine-ai-state"):
+    for vol_name in ("finaimine-warehouse", "finaimine-ai-state"):
         assert vol_name in top_volumes
         assert not (top_volumes[vol_name] or {}).get("external", False), (
             f"Base compose volume must not be external: {vol_name}"
@@ -80,7 +80,7 @@ def test_compose_volumes_read_only_and_no_env_mount():
     volumes = service["volumes"]
 
     assert "${FINAIMINE_WAREHOUSE_DIR:-finaimine-warehouse}:/data/delta_warehouse:ro" in volumes
-    assert "${FINAIMINE_CONFIG_DIR:-finaimine-config}:/data/config:ro" in volumes
+    assert "${FINAIMINE_CONFIG_DIR:-../../FinAiMine-shared/config}:/data/config:ro" in volumes
     assert "finaimine-ai-state:/data/state" in volumes
 
     for entry in volumes:
@@ -100,8 +100,7 @@ def test_shared_compose_override_preserves_local_data_network_and_volumes():
     top_volumes = data["volumes"]
     assert top_volumes["finaimine-warehouse"]["external"] is True
     assert top_volumes["finaimine-warehouse"]["name"] == "finaimine_finaimine-warehouse"
-    assert top_volumes["finaimine-config"]["external"] is True
-    assert top_volumes["finaimine-config"]["name"] == "finaimine_finaimine-config"
+    assert "finaimine-config" not in top_volumes
     assert "finaimine-ai-state" not in top_volumes
 
 

@@ -14,10 +14,9 @@ services:
     restart: unless-stopped
     volumes:
       - ${FINAIMINE_WAREHOUSE_DIR:-finaimine-warehouse}:/data/delta_warehouse:ro
-      - ${FINAIMINE_CONFIG_DIR:-finaimine-config}:/data/config:ro
+      - ${FINAIMINE_CONFIG_DIR:-../../FinAiMine-shared/config}:/data/config:ro
       - finaimine-ai-state:/data/state
 
 volumes:
   finaimine-warehouse: {}
-  finaimine-config: {}
   finaimine-ai-state: {}

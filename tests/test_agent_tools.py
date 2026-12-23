@@ -68,6 +68,7 @@ def test_make_tools_names_and_order(ctx):
         "get_news",
         "get_funds",
         "get_my_watchlist",
+        "search_workspace_wiki",
     ]
 
 
@@ -88,6 +89,7 @@ def test_every_tool_result_has_source_and_as_of(ctx):
         ("get_news", {"symbols": ["RELIANCE"]}),
         ("get_funds", {}),
         ("get_my_watchlist", {}),
+        ("search_workspace_wiki", {"query": "source catalogue"}),
     ]
     for name, args in invocations:
         raw, data = _call(ctx, name, args)

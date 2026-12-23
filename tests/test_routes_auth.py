@@ -93,7 +93,8 @@ def documented_endpoints(app) -> set[tuple[str, str]]:
 
 def request_endpoint(client: TestClient, method: str, path: str):
     body = {"json": {}} if method in WRITE_METHODS else {}
-    return client.request(method, fill_path(path), **body)
+    headers = {"X-FinAiMine-Session-Scope": "workspace"} if path.startswith("/api/workspace/") else {}
+    return client.request(method, fill_path(path), headers=headers, **body)
 
 
 def test_every_api_route_requires_sign_in(session_client, client):
@@ -222,12 +223,14 @@ def test_json_write_from_the_ui_origin_is_served(session_client, method, path, b
         assert response.json() == {"detail": "No such chat."}
 
 
-def test_every_protected_route_fails_closed_when_data_is_unreachable(wh_root, config_root, tmp_path, client):
+def test_every_protected_route_fails_closed_when_data_is_unreachable(wh_root, config_root, tmp_path, client, monkeypatch):
     def unreachable(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused", request=request)
 
     offline_client = build_client(wh_root, config_root, tmp_path, unreachable)
     offline_client.cookies.set("finaimine_ui_session", "good")
+    offline_client.cookies.set("finaimine_session", "good")
+    monkeypatch.setattr(httpx, "stream", lambda method, url, **kwargs: unreachable(httpx.Request(method, url)))
 
     health = offline_client.get("/api/health")
     assert health.status_code == 200 and health.json() == {"status": "healthy"}

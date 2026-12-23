@@ -19,6 +19,7 @@ from typing import Literal, get_args
 import httpx
 
 UI_SESSION_COOKIE = "finaimine_ui_session"
+WORKSPACE_SESSION_COOKIE = "finaimine_session"
 SESSION_COOKIE = UI_SESSION_COOKIE
 SESSION_SCOPE_HEADER = "X-FinAiMine-Session-Scope"
 Role = Literal["reader", "writer", "contributor", "admin"]
@@ -28,6 +29,10 @@ ROLES = frozenset(get_args(Role))
 _TOKEN = re.compile(r"[A-Za-z0-9+/=._-]{1,4096}")
 WHOAMI_TIMEOUT_S = 3.0
 DEFAULT_MAX_ENTRIES = 4096
+
+
+def valid_session_cookie(cookie: str | None) -> bool:
+    return bool(cookie and _TOKEN.fullmatch(cookie))
 
 
 @dataclass(frozen=True)
@@ -71,7 +76,7 @@ class SessionChecker:
 
         Raises WorkspaceUnavailable when the workspace gives any other answer.
         """
-        if not cookie or not _TOKEN.fullmatch(cookie):
+        if cookie is None or not valid_session_cookie(cookie):
             return None
         key = hashlib.sha256(cookie.encode()).hexdigest()
 

@@ -35,6 +35,7 @@ from api.routes_news import router as news_router
 from api.routes_search import router as search_router
 from api.routes_chat import router as chat_router
 from api.routes_stocks import router as stocks_router
+from api.routes_workspace_assistant import router as workspace_assistant_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per whoami cache miss is noise
@@ -142,6 +143,7 @@ def create_app(
     app.state.chat_store = ChatStore(settings.chat_db_path)
     app.state.run_gate = RunGate(settings.chat_max_concurrent_runs, settings.chat_max_queue)
     app.state.ollama_client = shared_ollama
+    app.state.workspace_model_factory = model_factory or (lambda: make_chat_model(settings, num_predict=600))
 
     def tool_context(username: str) -> ToolContext:
         return ToolContext(
@@ -180,6 +182,7 @@ def create_app(
     app.include_router(search_router)
     app.include_router(stocks_router)
     app.include_router(chat_router)
+    app.include_router(workspace_assistant_router)
 
     @app.get("/api/health")
     def health_check():
