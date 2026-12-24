@@ -35,6 +35,8 @@ It is told to follow a few rules:
 - show model estimates next to their zero-return baseline when available to the account (viewers do not see model predictions unless enabled in Data)
 - never recommend buying, selling or holding
 
+It can't see portfolios uploaded to the dashboard. Those stay in FinAiMine-Data's own database and are never passed to the model.
+
 Language models still make mistakes, so check anything important against the dashboard. Nothing here is financial advice.
 
 ## How it works
