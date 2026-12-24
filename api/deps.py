@@ -62,7 +62,7 @@ def current_user(request: HTTPConnection) -> User:
     Takes an ``HTTPConnection``, the base of both ``Request`` and ``WebSocket``.
     """
     if get_settings(request).auth_mode == "dev":
-        return User("dev", "admin")
+        return User(username="dev", role="admin", predictions=True)
     try:
         user = request.app.state.session_checker.check(request.cookies.get(UI_SESSION_COOKIE))
     except WorkspaceUnavailable as exc:

@@ -17,8 +17,9 @@ import pytest
 
 from agent.gate import RunGate
 from agent.llm import ModelStatus
-from agent.runner import FOLLOW_UP_REMINDER, ChatEvent, TurnRequest, TurnRunner, make_title
+from agent.runner import FOLLOW_UP_REMINDER, ChatEvent, TurnRequest, TurnRunner, _build_history, make_title
 from agent.tools import ToolContext
+from core.auth import Role
 from core.chat_store import DEFAULT_TITLE, ChatStore
 from core.state_store import StateStore
 from core.universe import load_universe
@@ -64,7 +65,7 @@ def _make_runner(
         max_queue=settings.chat_max_queue,
     )
 
-    def build_ctx(username: str) -> ToolContext:
+    def build_ctx(username: str, role: Role, predictions: bool) -> ToolContext:
         return ToolContext(
             warehouse=wh,
             universe=uni,
@@ -72,6 +73,8 @@ def _make_runner(
             state_store=state_store,
             username=username,
             today=TODAY,
+            role=role,
+            predictions=predictions,
         )
 
     async def probe() -> ModelStatus:
@@ -102,11 +105,21 @@ async def _collect_turn(
     session_id: str,
     text: str,
     context: dict | None = None,
+    *,
+    role: Role = "reader",
+    predictions: bool = True,
 ) -> list[ChatEvent]:
     assert gate.claim_session(session_id) is True
     ticket = gate.try_join()
     assert ticket is not None
-    req = TurnRequest(username=username, session_id=session_id, text=text, context=context)
+    req = TurnRequest(
+        username=username,
+        session_id=session_id,
+        text=text,
+        context=context,
+        role=role,
+        predictions=predictions,
+    )
     return [ev async for ev in runner.run(req, ticket)]
 
 
@@ -146,7 +159,10 @@ def test_event_order_for_a_tool_answer(tmp_path, settings, wh_root, config_root)
         ticket = gate.try_join()
         assert ticket is not None
         out: list[ChatEvent] = []
-        async for ev in runner.run(TurnRequest("alice", sess.id, "How did RELIANCE close?", None), ticket):
+        async for ev in runner.run(
+            TurnRequest("alice", sess.id, "How did RELIANCE close?", None, role="reader", predictions=True),
+            ticket,
+        ):
             if ev.name == "accepted":
                 advance(1.25)
             out.append(ev)
@@ -312,7 +328,9 @@ def test_cold_model_skips_thinking_when_first_item_is_a_token(tmp_path, settings
         seen: list[ChatEvent] = []
 
         async def consume() -> None:
-            async for ev in runner.run(TurnRequest("alice", sess.id, "Ping", None), ticket):
+            async for ev in runner.run(
+                TurnRequest("alice", sess.id, "Ping", None, role="reader", predictions=True), ticket
+            ):
                 seen.append(ev)
 
         task = asyncio.create_task(consume())
@@ -365,7 +383,9 @@ def test_cold_model_with_prefetch_keeps_loading_row_open_until_first_chunk(
         seen: list[ChatEvent] = []
 
         async def consume() -> None:
-            async for ev in runner.run(TurnRequest("alice", sess.id, "How is it?", ctx), ticket):
+            async for ev in runner.run(
+                TurnRequest("alice", sess.id, "How is it?", ctx, role="reader", predictions=True), ticket
+            ):
                 seen.append(ev)
 
         task = asyncio.create_task(consume())
@@ -440,7 +460,9 @@ def test_cold_model_tool_call_delays_thinking_until_first_chunk(tmp_path, settin
         seen: list[ChatEvent] = []
 
         async def consume() -> None:
-            async for ev in runner.run(TurnRequest("alice", sess.id, "Check RELIANCE", None), ticket):
+            async for ev in runner.run(
+                TurnRequest("alice", sess.id, "Check RELIANCE", None, role="reader", predictions=True), ticket
+            ):
                 seen.append(ev)
 
         task = asyncio.create_task(consume())
@@ -721,7 +743,9 @@ def test_stopped_and_failed_turns_after_orphan_close_save_only_post_close_text(
         seen_tokens: list[str] = []
 
         async def consume() -> None:
-            async for ev in runner_stop.run(TurnRequest("alice", sess_stop.id, "Stop me", None), ticket):
+            async for ev in runner_stop.run(
+                TurnRequest("alice", sess_stop.id, "Stop me", None, role="reader", predictions=True), ticket
+            ):
                 if ev.name == "token":
                     seen_tokens.append(ev.data["text"])
 
@@ -956,7 +980,9 @@ def test_title_set_and_emitted_for_stopped_and_errored_first_turns_without_retit
         seen: list[ChatEvent] = []
 
         async def consume() -> None:
-            async for ev in runner.run(TurnRequest("alice", sess_stopped.id, q1, None), ticket):
+            async for ev in runner.run(
+                TurnRequest("alice", sess_stopped.id, q1, None, role="reader", predictions=True), ticket
+            ):
                 seen.append(ev)
 
         task = asyncio.create_task(consume())
@@ -1054,7 +1080,7 @@ def test_consumer_cancel_stores_stopped_partial_and_releases_everything(tmp_path
         seen_tokens: list[str] = []
 
         async def consume() -> None:
-            req = TurnRequest("alice", sess.id, "Cancel me", None)
+            req = TurnRequest("alice", sess.id, "Cancel me", None, role="reader", predictions=True)
             async for ev in runner.run(req, ticket1):
                 if ev.name == "token":
                     seen_tokens.append(ev.data["text"])
@@ -1080,7 +1106,12 @@ def test_consumer_cancel_stores_stopped_partial_and_releases_everything(tmp_path
         ticket2 = gate.try_join()
         assert ticket2 is not None
         assert [a async for a in ticket2.wait()] == []
-        events2 = [ev async for ev in runner.run(TurnRequest("alice", sess.id, "After cancel", None), ticket2)]
+        events2 = [
+            ev
+            async for ev in runner.run(
+                TurnRequest("alice", sess.id, "After cancel", None, role="reader", predictions=True), ticket2
+            )
+        ]
         _assert_ends_with_single_done_or_error(events2)
         assert events2[-1].name == "done"
         _assert_gate_clear(gate, sess.id)
@@ -1153,7 +1184,9 @@ def test_queued_status_emits_dropping_ahead_and_make_title_rules(tmp_path, setti
 
         async def drive(sess_id: str, text: str, ticket, on_event=None) -> list[ChatEvent]:
             out: list[ChatEvent] = []
-            async for ev in runner.run(TurnRequest("alice", sess_id, text, None), ticket):
+            async for ev in runner.run(
+                TurnRequest("alice", sess_id, text, None, role="reader", predictions=True), ticket
+            ):
                 out.append(ev)
                 if on_event is not None:
                     on_event(ev)
@@ -1223,7 +1256,9 @@ def test_generator_exit_on_aclose_stores_stopped_partial_and_releases_everything
         ticket = gate.try_join()
         assert ticket is not None
         seen_tokens: list[str] = []
-        async with aclosing(runner.run(TurnRequest("alice", sess.id, "Close early", None), ticket)) as stream:
+        async with aclosing(
+            runner.run(TurnRequest("alice", sess.id, "Close early", None, role="reader", predictions=True), ticket)
+        ) as stream:
             async for ev in stream:
                 if ev.name == "token":
                     seen_tokens.append(ev.data["text"])
@@ -1261,7 +1296,12 @@ def test_error_when_partial_store_fails_sends_null_partial(tmp_path, settings, w
         assert ticket is not None
 
         async def drive() -> list[ChatEvent]:
-            return [ev async for ev in runner.run(TurnRequest("alice", sess.id, "Delete mid-run", None), ticket)]
+            return [
+                ev
+                async for ev in runner.run(
+                    TurnRequest("alice", sess.id, "Delete mid-run", None, role="reader", predictions=True), ticket
+                )
+            ]
 
         task = asyncio.create_task(drive())
         await started.wait()
@@ -1361,7 +1401,9 @@ def test_slow_consumer_after_token_completes_when_model_already_finished(
         assert ticket is not None
         events: list[ChatEvent] = []
         paused = False
-        async for ev in runner.run(TurnRequest("alice", sess.id, "Slow reader", None), ticket):
+        async for ev in runner.run(
+            TurnRequest("alice", sess.id, "Slow reader", None, role="reader", predictions=True), ticket
+        ):
             events.append(ev)
             if ev.name == "token" and not paused:
                 paused = True
@@ -1413,7 +1455,9 @@ def test_overall_timeout_while_consumer_paused_ends_timeout_and_clears_gate(
         assert ticket is not None
         events: list[ChatEvent] = []
         paused = False
-        async for ev in runner.run(TurnRequest("alice", sess.id, "Pause past overall", None), ticket):
+        async for ev in runner.run(
+            TurnRequest("alice", sess.id, "Pause past overall", None, role="reader", predictions=True), ticket
+        ):
             events.append(ev)
             if ev.name == "token" and not paused:
                 paused = True
@@ -1453,7 +1497,10 @@ def test_late_disconnect_after_done_does_not_duplicate_save_or_log_error(
         assert ticket is not None
         seen: list[str] = []
         async with aclosing(
-            runner.run(TurnRequest("alice", sess.id, "How did RELIANCE close?", None), ticket)
+            runner.run(
+                TurnRequest("alice", sess.id, "How did RELIANCE close?", None, role="reader", predictions=True),
+                ticket,
+            )
         ) as stream:
             async for ev in stream:
                 seen.append(ev.name)
@@ -1486,7 +1533,10 @@ def test_early_disconnect_right_after_title_stores_stopped_and_keeps_title(
         assert ticket is not None
         seen: list[str] = []
         async with aclosing(
-            runner.run(TurnRequest("alice", sess.id, "How did RELIANCE close?", None), ticket)
+            runner.run(
+                TurnRequest("alice", sess.id, "How did RELIANCE close?", None, role="reader", predictions=True),
+                ticket,
+            )
         ) as stream:
             async for ev in stream:
                 seen.append(ev.name)
@@ -1503,3 +1553,175 @@ def test_early_disconnect_right_after_title_stores_stopped_and_keeps_title(
     assert [(m.role, m.status) for m in msgs] == [("user", "complete"), ("assistant", "stopped")]
     assert store.get_session("alice", sess.id).title == "How did RELIANCE close?"
     _assert_gate_clear(gate, sess.id)
+
+
+FORBIDDEN_PREDICTION_TERMS = (
+    "predicted_return",
+    "implied_close",
+    "beats_baseline",
+    "baseline_return",
+    "direction_accuracy",
+    "gold_predictions",
+)
+
+
+def test_turn_request_requires_role_and_predictions():
+    with pytest.raises(TypeError):
+        TurnRequest("alice", "s1", "hi", None)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        TurnRequest("alice", "s1", "hi", None, role="viewer")  # type: ignore[call-arg]
+
+
+def test_viewer_prefetch_and_tool_turn_hide_predictions_and_wiki(tmp_path, settings, wh_root, config_root):
+    observed: list[tuple[str, dict, str]] = []
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_market_overview", args={}, id="ov_v")],
+            ),
+            AIMessage(content="Estimates are not available for this account."),
+        ]
+    )
+    runner, store, gate = _make_runner(
+        tmp_path,
+        settings,
+        wh_root,
+        config_root,
+        lambda: fake,
+        tool_observer=lambda name, args, out: observed.append((name, args, out)),
+    )
+    ctx = {"kind": "stock", "symbol": "RELIANCE"}
+    sess = store.create_session("val", ctx)
+
+    events = asyncio.run(
+        _collect_turn(
+            runner,
+            gate,
+            "val",
+            sess.id,
+            "What is the forecast?",
+            context=ctx,
+            role="viewer",
+            predictions=False,
+        )
+    )
+    _assert_ends_with_single_done_or_error(events)
+
+    # Bound tools omit wiki; system prompt omits wiki and model estimate rule.
+    assert "search_workspace_wiki" not in fake.calls[0].tools
+    sys_msg = fake.calls[0].messages[0].content
+    assert "search_workspace_wiki" not in sys_msg
+    assert "not available to this account" in sys_msg
+
+    # Prefetch ToolMessage, observer outputs, step events, and stored sources all omit prediction data.
+    prefetch_msgs = [m for m in fake.calls[0].messages if isinstance(m, ToolMessage)]
+    assert len(prefetch_msgs) == 1
+    assert "model" not in json.loads(prefetch_msgs[0].content)
+    for term in FORBIDDEN_PREDICTION_TERMS:
+        assert term not in prefetch_msgs[0].content
+
+    assert [name for name, _, _ in observed] == ["get_stock", "get_market_overview"]
+    for name, _, out in observed:
+        assert "model" not in json.loads(out), name
+        for term in FORBIDDEN_PREDICTION_TERMS:
+            assert term not in out, (name, term)
+
+    done_msg = events[-1].data["message"]
+    assert all("gold_predictions" not in (s.get("source") or "") for s in done_msg["steps"])
+    assert all(src["table"] != "gold_predictions" for src in done_msg["sources"])
+    stored = store.messages("val", sess.id)[1]
+    assert all("gold_predictions" not in (s.get("source") or "") for s in stored.steps)
+    assert all(src["table"] != "gold_predictions" for src in stored.sources)
+
+
+def test_build_history_filters_predictions_and_wiki_by_role_and_flag(tmp_path, settings, wh_root, config_root):
+    store = ChatStore(tmp_path / "chat.db")
+    sess = store.create_session("alex", None)
+
+    store.add_message("alex", sess.id, role="user", text="q-plain")
+    store.add_message(
+        "alex",
+        sess.id,
+        role="assistant",
+        text="a-plain",
+        steps=[{"id": "1", "tool": "get_price_history", "label": "Reading RELIANCE prices", "state": "done",
+                "source": "gold_stock_features", "as_of": "2026-12-09"}],
+        sources=[{"table": "gold_stock_features", "as_of": "2026-12-09"}],
+    )
+    store.add_message("alex", sess.id, role="user", text="q-pred")
+    store.add_message(
+        "alex",
+        sess.id,
+        role="assistant",
+        text="a-pred-secret",
+        steps=[{"id": "2", "tool": "get_stock", "label": "Reading RELIANCE", "state": "done",
+                "source": "gold_stock_features,gold_predictions", "as_of": "2026-12-09"}],
+        sources=[
+            {"table": "gold_stock_features", "as_of": "2026-12-09"},
+            {"table": "gold_predictions", "as_of": "2026-12-09"},
+        ],
+    )
+    store.add_message("alex", sess.id, role="user", text="q-wiki")
+    store.add_message(
+        "alex",
+        sess.id,
+        role="assistant",
+        text="a-wiki-secret",
+        steps=[{"id": "3", "tool": "search_workspace_wiki", "label": "Searching the FinAiMine Wiki", "state": "done",
+                "source": "FinAiMine Wiki", "as_of": None}],
+        sources=[{"table": "FinAiMine Wiki", "as_of": None}],
+    )
+    store.add_message("alex", sess.id, role="user", text="q-pred-step-only")
+    store.add_message(
+        "alex",
+        sess.id,
+        role="assistant",
+        text="a-pred-step-only-secret",
+        steps=[{"id": "4", "tool": "get_stock", "label": "Reading TCS", "state": "done",
+                "source": "gold_stock_features,gold_predictions", "as_of": "2026-12-09"}],
+        sources=[],
+    )
+    store.add_message("alex", sess.id, role="user", text="q-wiki-step-only")
+    store.add_message(
+        "alex",
+        sess.id,
+        role="assistant",
+        text="a-wiki-step-only-secret",
+        steps=[{"id": "5", "tool": "search_workspace_wiki", "label": "Searching the FinAiMine Wiki", "state": "done",
+                "source": None, "as_of": None}],
+        sources=[],
+    )
+    current = store.add_message("alex", sess.id, role="user", text="follow-up")
+
+    viewer_off = [m.content for m in _build_history(store, "alex", sess.id, current.id, role="viewer", predictions=False)]
+    joined_viewer_off = "\n".join(viewer_off)
+    assert "a-plain" in joined_viewer_off
+    assert "a-pred-secret" not in joined_viewer_off
+    assert "a-pred-step-only-secret" not in joined_viewer_off
+    assert "a-wiki-secret" not in joined_viewer_off
+    assert "a-wiki-step-only-secret" not in joined_viewer_off
+
+    viewer_on = [m.content for m in _build_history(store, "alex", sess.id, current.id, role="viewer", predictions=True)]
+    joined_viewer_on = "\n".join(viewer_on)
+    assert "a-plain" in joined_viewer_on
+    assert "a-pred-secret" in joined_viewer_on
+    assert "a-pred-step-only-secret" in joined_viewer_on
+    assert "a-wiki-secret" not in joined_viewer_on
+    assert "a-wiki-step-only-secret" not in joined_viewer_on
+
+    reader_off = [m.content for m in _build_history(store, "alex", sess.id, current.id, role="reader", predictions=False)]
+    joined_reader_off = "\n".join(reader_off)
+    assert "a-plain" in joined_reader_off
+    assert "a-pred-secret" not in joined_reader_off
+    assert "a-pred-step-only-secret" not in joined_reader_off
+    assert "a-wiki-secret" in joined_reader_off
+    assert "a-wiki-step-only-secret" in joined_reader_off
+
+    reader_on = [m.content for m in _build_history(store, "alex", sess.id, current.id, role="reader", predictions=True)]
+    joined_reader_on = "\n".join(reader_on)
+    assert "a-plain" in joined_reader_on
+    assert "a-pred-secret" in joined_reader_on
+    assert "a-pred-step-only-secret" in joined_reader_on
+    assert "a-wiki-secret" in joined_reader_on
+    assert "a-wiki-step-only-secret" in joined_reader_on

@@ -53,6 +53,7 @@ from core.universe import Universe, UniverseStock, symbol_of
 from core.warehouse import NIFTY_TICKER, Warehouse
 
 STOCK_SOURCE = "gold_stock_features,gold_sentiment_agg,gold_predictions,silver_fundamentals"
+STOCK_SOURCE_NO_PREDICTIONS = "gold_stock_features,gold_sentiment_agg,silver_fundamentals"
 HISTORY_SOURCE = "gold_stock_features"
 SNAPSHOT_TABLES = ("gold_stock_features", "gold_sentiment_agg", "gold_predictions", "silver_fundamentals")
 PREDICTION_DATES = ("as_of_date", "train_end_date")
@@ -409,11 +410,30 @@ def rows_for(wh: Warehouse, t: Snapshot, uni: Universe, s: Settings) -> tuple[li
     return [v.row for v in views_for(wh, t, uni, s)], [round_price(v) for v in spark_30(t.nifty)]
 
 
-def build_stocks_response(wh: Warehouse, uni: Universe, s: Settings) -> StocksResponse:
+def stock_source(predictions: bool) -> str:
+    """Return the stock source list, omitting ``gold_predictions`` when predictions are hidden."""
+    return STOCK_SOURCE if predictions else STOCK_SOURCE_NO_PREDICTIONS
+
+
+def strip_row_model(row: StockRow) -> StockRow:
+    """Return a copy of ``row`` with ``model=None`` so memoised rows are never mutated."""
+    return row.model_copy(update={"model": None})
+
+
+def build_stocks_response(
+    wh: Warehouse, uni: Universe, s: Settings, *, predictions: bool = True
+) -> StocksResponse:
     """The ``GET /api/stocks`` body; ``as_of`` comes from the same snapshot as the rows."""
     t = load_snapshot(wh)
     rows, nifty_spark_30 = rows_for(wh, t, uni, s)
-    return StocksResponse(as_of=t.as_of, source=STOCK_SOURCE, nifty_spark_30=nifty_spark_30, stocks=rows)
+    if not predictions:
+        rows = [strip_row_model(r) for r in rows]
+    return StocksResponse(
+        as_of=t.as_of,
+        source=stock_source(predictions),
+        nifty_spark_30=nifty_spark_30,
+        stocks=rows,
+    )
 
 
 # ---- detail ----------------------------------------------------------------------------
@@ -436,7 +456,9 @@ def _fundamentals_out(fundamentals: pd.Series | None) -> Fundamentals | None:
     )
 
 
-def build_detail(wh: Warehouse, uni: Universe, s: Settings, symbol: str) -> StockDetail | None:
+def build_detail(
+    wh: Warehouse, uni: Universe, s: Settings, symbol: str, *, predictions: bool = True
+) -> StockDetail | None:
     """The stock's full detail, or None when the symbol is not an enabled stock."""
     wanted = normalise_symbol(symbol)
     stock = next((x for x in uni.stocks if x.symbol == wanted), None)
@@ -450,7 +472,7 @@ def build_detail(wh: Warehouse, uni: Universe, s: Settings, symbol: str) -> Stoc
     sentiment_days = _sentiment_days(t, stock.ticker)
     return StockDetail(
         as_of=t.as_of,
-        source=STOCK_SOURCE,
+        source=stock_source(predictions),
         symbol=stock.symbol,
         ticker=stock.ticker,
         name=stock.name,
@@ -484,7 +506,7 @@ def build_detail(wh: Warehouse, uni: Universe, s: Settings, symbol: str) -> Stoc
             atr_14=round_price(_field(row, "atr_14")),
             volatility_20d_pct=round_value(pct(row.get("volatility_20d"))),
         ),
-        model=model_for(t, stock.ticker),
+        model=model_for(t, stock.ticker) if predictions else None,
         fundamentals=_fundamentals_out(_latest_fundamentals(t, stock.ticker)),
         sentiment_daily=[
             SentimentDay(

@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import hashlib
 import json
 import re
 from datetime import date
@@ -21,6 +22,14 @@ from tests.fakes import ScriptedChatModel
 
 TODAY = date(2026, 12, 9)
 FORBIDDEN_US_TICKERS = ("AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "NVDA", "TSLA", "META", "SPY", "QQQ")
+READER_SYSTEM_PROMPT_SHA256 = "bb9bab86a9f149dc8345d5bdd8e5bd9d1f9ba318052decfcb3d2312318212967"
+READER_LOOKUP_RULE_SHA256 = "370fac5628a72732327fb5e846db8ed8a3c4beb9186aa9d67c4a8c9656c68f5b"
+READER_RENDERED_SHA256 = {
+    "none": "27966e9a333097d8b7ef646e958cc585ed4b90081f68f169ad0fc169ddea6da3",
+    "stock": "11b7b2d04976a6ad32c7335c8262fbefb7528d66500ee41a64fb8fe9f93ebdd8",
+    "watchlist": "cab5a870fe9dad0fdd8cc5a66e8ec8a1882ed1d9827ff655f4bcaba81b27b375",
+    "funds": "591cdc75b8acf8d4ebdbd02c0ddffa0ef3b6a811286479eedd86a3c55d1b5d26",
+}
 
 
 @pytest.fixture
@@ -35,6 +44,8 @@ def tool_ctx(settings, wh_root, config_root, tmp_path) -> ToolContext:
         state_store=store,
         username="alice",
         today=TODAY,
+        role="reader",
+        predictions=True,
     )
 
 
@@ -236,25 +247,90 @@ def test_system_prompt_context_lines():
         fund_codes=["120716"],
     )
 
-    stock_prompt = system_prompt({"kind": "stock", "symbol": "reliance.ns"}, universe, TODAY)
+    stock_prompt = system_prompt({"kind": "stock", "symbol": "reliance.ns"}, universe, TODAY, role="reader", predictions=True)
     assert stock_prompt.startswith(SYSTEM_PROMPT)
     assert "The user is asking about RELIANCE (Reliance Industries Ltd)." in stock_prompt
     assert "Today is 2026-12-09 (IST); the data is end-of-day." in stock_prompt
 
-    watchlist_prompt = system_prompt({"kind": "watchlist"}, universe, TODAY)
+    watchlist_prompt = system_prompt({"kind": "watchlist"}, universe, TODAY, role="reader", predictions=True)
     assert watchlist_prompt.startswith(SYSTEM_PROMPT)
     assert "The user is asking about their watchlist: call get_my_watchlist first." in watchlist_prompt
     assert "Today is 2026-12-09 (IST); the data is end-of-day." in watchlist_prompt
 
-    funds_prompt = system_prompt({"kind": "funds"}, universe, TODAY)
+    funds_prompt = system_prompt({"kind": "funds"}, universe, TODAY, role="reader", predictions=True)
     assert funds_prompt.startswith(SYSTEM_PROMPT)
     assert "The user is asking about mutual funds." in funds_prompt
     assert "Today is 2026-12-09 (IST); the data is end-of-day." in funds_prompt
 
-    none_prompt = system_prompt(None, universe, TODAY)
+    none_prompt = system_prompt(None, universe, TODAY, role="reader", predictions=True)
     assert none_prompt.startswith(SYSTEM_PROMPT)
     assert "The user is asking about" not in none_prompt
     assert "Today is 2026-12-09 (IST); the data is end-of-day." in none_prompt
+
+
+@pytest.mark.parametrize("role", ["reader", "writer", "contributor", "admin"])
+def test_reader_and_above_prompts_are_byte_for_byte_unchanged(role):
+    universe = Universe(
+        stocks=[UniverseStock(ticker="RELIANCE.NS", symbol="RELIANCE", name="Reliance Industries")],
+        fund_codes=["120716"],
+    )
+    assert hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest() == READER_SYSTEM_PROMPT_SHA256
+    assert hashlib.sha256(LOOKUP_RULE.encode("utf-8")).hexdigest() == READER_LOOKUP_RULE_SHA256
+    variants = {
+        "none": None,
+        "stock": {"kind": "stock", "symbol": "RELIANCE"},
+        "watchlist": {"kind": "watchlist"},
+        "funds": {"kind": "funds"},
+    }
+    for key, context in variants.items():
+        rendered = system_prompt(context, universe, TODAY, role=role, predictions=True)
+        assert hashlib.sha256(rendered.encode("utf-8")).hexdigest() == READER_RENDERED_SHA256[key], (role, key)
+
+
+def test_system_prompt_requires_role_and_predictions():
+    universe = Universe(stocks=[], fund_codes=[])
+    with pytest.raises(TypeError):
+        system_prompt(None, universe, TODAY)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        system_prompt(None, universe, TODAY, role="viewer")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        system_prompt(None, universe, TODAY, predictions=False)  # type: ignore[call-arg]
+
+
+def test_viewer_and_no_predictions_prompt_variants():
+    universe = Universe(
+        stocks=[UniverseStock(ticker="RELIANCE.NS", symbol="RELIANCE", name="Reliance Industries")],
+        fund_codes=["120716"],
+    )
+    viewer_off = system_prompt(None, universe, TODAY, role="viewer", predictions=False)
+    assert "search_workspace_wiki" not in viewer_off
+    assert "project documentation" not in viewer_off.lower()
+    assert "zero-return baseline" not in viewer_off.lower()
+    assert "When sharing a model estimate" not in viewer_off
+    assert "not available to this account" in viewer_off
+    assert "price forecast or target" in viewer_off
+    assert "historical data" in viewer_off
+    assert viewer_off.endswith(LOOKUP_RULE)
+    assert "$" not in viewer_off and "confidence" not in viewer_off.lower()
+    assert "70" not in viewer_off and "30" not in viewer_off
+    for ticker in FORBIDDEN_US_TICKERS:
+        assert not re.search(rf"\b{ticker}\b", viewer_off)
+
+    # Viewer with predictions enabled: still no wiki, keeps original model estimate rule.
+    viewer_on = system_prompt(None, universe, TODAY, role="viewer", predictions=True)
+    assert "search_workspace_wiki" not in viewer_on
+    assert "project documentation" not in viewer_on.lower()
+    assert "When sharing a model estimate, always state its zero-return baseline" in viewer_on
+    assert "not available to this account" not in viewer_on
+
+    # Reader with predictions disabled: keeps wiki, replaces model estimate rule.
+    reader_off = system_prompt(None, universe, TODAY, role="reader", predictions=False)
+    assert "Call search_workspace_wiki first" in reader_off
+    assert "project documentation" in reader_off
+    assert "When sharing a model estimate" not in reader_off
+    assert "zero-return baseline" not in reader_off.lower()
+    assert "not available to this account" in reader_off
+    assert "price forecast or target" in reader_off
 
 
 def test_prompt_has_no_dollar_confidence_or_us_ticker():
@@ -264,10 +340,11 @@ def test_prompt_has_no_dollar_confidence_or_us_ticker():
     )
     variants = [
         SYSTEM_PROMPT,
-        system_prompt(None, universe, TODAY),
-        system_prompt({"kind": "stock", "symbol": "RELIANCE"}, universe, TODAY),
-        system_prompt({"kind": "watchlist"}, universe, TODAY),
-        system_prompt({"kind": "funds"}, universe, TODAY),
+        system_prompt(None, universe, TODAY, role="reader", predictions=True),
+        system_prompt({"kind": "stock", "symbol": "RELIANCE"}, universe, TODAY, role="reader", predictions=True),
+        system_prompt({"kind": "watchlist"}, universe, TODAY, role="reader", predictions=True),
+        system_prompt({"kind": "funds"}, universe, TODAY, role="reader", predictions=True),
+        system_prompt(None, universe, TODAY, role="viewer", predictions=False),
     ]
     for text in variants:
         assert "$" not in text
@@ -328,7 +405,7 @@ def test_prompt_ends_with_the_rule_that_a_follow_up_starts_with_a_tool_call():
     """The last thing the model reads before the chat: found live, the closing position matters for follow-ups."""
     universe = Universe(stocks=[UniverseStock(ticker="RELIANCE.NS", symbol="RELIANCE", name="Reliance")], fund_codes=[])
     for context in (None, {"kind": "stock", "symbol": "RELIANCE"}, {"kind": "watchlist"}):
-        text = system_prompt(context, universe, TODAY)
+        text = system_prompt(context, universe, TODAY, role="reader", predictions=True)
         assert text.endswith(LOOKUP_RULE)
         assert text.index("Today is 2026-12-09") < text.index(LOOKUP_RULE)
     assert 'a short follow-up such as "And TCS?"' in LOOKUP_RULE

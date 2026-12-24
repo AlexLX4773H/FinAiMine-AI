@@ -22,7 +22,7 @@ from agent.runner import ToolObserver, TurnRunner
 from agent.tools import ToolContext
 from api.deps import today_ist
 from config.settings import Settings, load_settings
-from core.auth import SessionChecker
+from core.auth import Role, SessionChecker
 from core.chat_store import ChatStore
 from core.state_store import StateStore
 from core.universe import load_universe
@@ -145,7 +145,7 @@ def create_app(
     app.state.ollama_client = shared_ollama
     app.state.workspace_model_factory = model_factory or (lambda: make_chat_model(settings, num_predict=600))
 
-    def tool_context(username: str) -> ToolContext:
+    def tool_context(username: str, role: Role, predictions: bool) -> ToolContext:
         return ToolContext(
             warehouse=app.state.warehouse,
             universe=load_universe(settings.config_store_path, app.state.warehouse),
@@ -153,6 +153,8 @@ def create_app(
             state_store=app.state.state_store,
             username=username,
             today=today_ist(),
+            role=role,
+            predictions=predictions,
         )
 
     app.state.turn_runner = TurnRunner(

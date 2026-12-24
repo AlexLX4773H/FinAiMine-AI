@@ -22,7 +22,7 @@ ENTRIES = [
 ]
 
 
-def fake_workspace(monkeypatch):
+def fake_workspace(monkeypatch, *, role: str = "reader"):
     calls = []
 
     @contextmanager
@@ -32,7 +32,7 @@ def fake_workspace(monkeypatch):
         calls.append((path, scope, headers["Cookie"]))
         assert method == "GET" and not follow_redirects and not trust_env
         if path == "/api/whoami":
-            data = {"user": "reader", "role": "reader"}
+            data = {"user": role, "role": role}
         else:
             assert path == "/api/wiki"
             data = {"entries": ENTRIES}
@@ -76,6 +76,17 @@ def test_workspace_api_refuses_ui_only_and_skips_model_when_wiki_has_no_match(
     client.cookies["finaimine_session"] = "workspace-token"
     response = client.post(ASK, headers=WORKSPACE, json={"question": "Where are the penguins?"})
     assert response.status_code == 200 and response.json()["sources"] == []
+    assert model.calls == []
+
+
+def test_workspace_api_refuses_viewer_role(tmp_path, wh_root, config_root, models, monkeypatch):
+    calls = fake_workspace(monkeypatch, role="viewer")
+    model = models.push(ScriptedChatModel([AIMessage(content="Should not run.")]))
+    client = TestClient(build_app(tmp_path, wh_root, config_root, models))
+    client.cookies["finaimine_session"] = "viewer-workspace-token"
+    response = client.post(ASK, headers=WORKSPACE, json={"question": "What does RSI use?"})
+    assert response.status_code == 403
+    assert calls == [("/api/whoami", "workspace", "finaimine_session=viewer-workspace-token")]
     assert model.calls == []
 
 

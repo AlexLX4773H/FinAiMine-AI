@@ -1,6 +1,6 @@
 """Warehouse-backed LangChain tools for the FinAiMine Assistant."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 import json
@@ -12,7 +12,7 @@ import pandas as pd
 
 from api.schemas import ModelOut, StockRow
 from config.settings import Settings
-from core.auth import SESSION_SCOPE_HEADER, UI_SESSION_COOKIE, WorkspaceUnavailable
+from core.auth import Role, SESSION_SCOPE_HEADER, UI_SESSION_COOKIE, WorkspaceUnavailable
 from core.calc import round_or_none
 from core.funds import FUNDS_SOURCE, build_fund_detail, build_funds_response
 from core.market import build_market_overview
@@ -77,6 +77,34 @@ _PERIOD_MONTHS: dict[str, int] = {
 }
 
 
+_GET_STOCK_DESC = (
+    "Get quote, returns, technicals, delivery, 7-day sentiment, model estimate, and fundamentals "
+    "for an NSE stock symbol (e.g. RELIANCE). Prices are in rupees; null means FinAiMine has no value."
+)
+_GET_STOCK_DESC_NO_PREDICTIONS = (
+    "Get quote, returns, technicals, delivery, 7-day sentiment, and fundamentals "
+    "for an NSE stock symbol (e.g. RELIANCE). Prices are in rupees; null means FinAiMine has no value."
+)
+_COMPARE_STOCKS_DESC = (
+    "Compare 2 to 6 NSE stock symbols side-by-side on returns, technicals, delivery, sentiment, "
+    "model estimate, and P/E. Prices are in rupees; null means FinAiMine has no value."
+)
+_COMPARE_STOCKS_DESC_NO_PREDICTIONS = (
+    "Compare 2 to 6 NSE stock symbols side-by-side on returns, technicals, delivery, sentiment, "
+    "and P/E. Prices are in rupees; null means FinAiMine has no value."
+)
+_MARKET_OVERVIEW_DESC = (
+    "Get the latest NIFTY 50 level, market breadth, top gainers, losers, delivery spikes, most covered "
+    "stocks, sentiment, and model summary. Breadth counts missing one-day returns separately from unchanged "
+    "stocks. Prices are in rupees; null means FinAiMine has no value."
+)
+_MARKET_OVERVIEW_DESC_NO_PREDICTIONS = (
+    "Get the latest NIFTY 50 level, market breadth, top gainers, losers, delivery spikes, most covered "
+    "stocks, and sentiment. Breadth counts missing one-day returns separately from unchanged "
+    "stocks. Prices are in rupees; null means FinAiMine has no value."
+)
+
+
 @dataclass(frozen=True)
 class ToolContext:
     """Per-turn read-only dependencies bound into each tool closure."""
@@ -87,6 +115,8 @@ class ToolContext:
     state_store: StateStore
     username: str
     today: date  # IST, for "ytd" and news windows
+    role: Role
+    predictions: bool
     session_cookie: str | None = field(default=None, repr=False)
 
 
@@ -223,8 +253,8 @@ def _brief_model(model: ModelOut | None) -> dict[str, Any] | None:
     }
 
 
-def _row_summary(row: StockRow, model: ModelOut | None) -> dict[str, Any]:
-    return {
+def _row_summary(row: StockRow, model: ModelOut | None, *, include_predictions: bool) -> dict[str, Any]:
+    summary: dict[str, Any] = {
         "symbol": row.symbol,
         "name": row.name,
         "date": row.date,
@@ -241,13 +271,19 @@ def _row_summary(row: StockRow, model: ModelOut | None) -> dict[str, Any]:
         "delivery_avg_20_pct": row.delivery_avg_20_pct,
         "delivery_spike": row.delivery_spike,
         "sentiment_7d": row.sentiment_7d.model_dump(),
-        "model": _brief_model(model),
-        "pe": row.pe,
-        "market_cap": row.market_cap,
-        "volatility_20d_pct": row.volatility_20d_pct,
-        "pos_52w": row.pos_52w,
-        "above_sma_200": row.above_sma_200,
     }
+    if include_predictions:
+        summary["model"] = _brief_model(model)
+    summary.update(
+        {
+            "pe": row.pe,
+            "market_cap": row.market_cap,
+            "volatility_20d_pct": row.volatility_20d_pct,
+            "pos_52w": row.pos_52w,
+            "above_sma_200": row.above_sma_200,
+        }
+    )
+    return summary
 
 
 def _compact_mover(row: StockRow) -> dict[str, Any]:
@@ -357,6 +393,12 @@ def _resolve_watchlist_items(raw: Any, ctx: ToolContext) -> tuple[list[dict[str,
     return items, has_funds
 
 
+def _tool_with_doc(fn: Callable[..., str], description: str) -> BaseTool:
+    """Wrap ``fn`` as a LangChain tool with ``description`` set on both the tool and its schema."""
+    fn.__doc__ = description
+    return tool(fn)
+
+
 def make_tools(ctx: ToolContext) -> list[BaseTool]:
     """Build the nine warehouse-backed tools bound to ``ctx`` in design order."""
 
@@ -389,14 +431,16 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         }
         return _serialise(payload, [(payload, "results")])
 
-    @tool
-    def get_stock(symbol: str) -> str:
-        """Get quote, returns, technicals, delivery, 7-day sentiment, model estimate, and fundamentals for an NSE stock symbol (e.g. RELIANCE). Prices are in rupees; null means FinAiMine has no value."""
-        detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, symbol)
+    def _get_stock(symbol: str) -> str:
+        detail = build_detail(
+            ctx.warehouse, ctx.universe, ctx.settings, symbol, predictions=ctx.predictions
+        )
         if detail is None:
             return _not_tracked(normalise_symbol(symbol))
 
-        stocks_resp = build_stocks_response(ctx.warehouse, ctx.universe, ctx.settings)
+        stocks_resp = build_stocks_response(
+            ctx.warehouse, ctx.universe, ctx.settings, predictions=ctx.predictions
+        )
         row = next((r for r in stocks_resp.stocks if r.symbol == detail.symbol), None)
 
         payload: dict[str, Any] = {
@@ -437,10 +481,16 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             "above_sma_200": row.above_sma_200 if row is not None else None,
             "volatility_20d_pct": row.volatility_20d_pct if row is not None else None,
             "sentiment_7d": row.sentiment_7d.model_dump() if row is not None else None,
-            "model": detail.model.model_dump() if detail.model is not None else None,
-            "fundamentals": detail.fundamentals.model_dump() if detail.fundamentals is not None else None,
         }
+        if ctx.predictions:
+            payload["model"] = detail.model.model_dump() if detail.model is not None else None
+        payload["fundamentals"] = detail.fundamentals.model_dump() if detail.fundamentals is not None else None
         return _serialise(payload)
+
+    _get_stock.__name__ = "get_stock"
+    get_stock = _tool_with_doc(
+        _get_stock, _GET_STOCK_DESC if ctx.predictions else _GET_STOCK_DESC_NO_PREDICTIONS
+    )
 
     @tool
     def get_price_history(symbol: str, period: Period = "6m") -> str:
@@ -515,9 +565,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             payload["note"] = f"History starts {from_date}, which does not cover the full {period} window."
         return _serialise(payload, [(payload, "points")])
 
-    @tool
-    def compare_stocks(symbols: list[str]) -> str:
-        """Compare 2 to 6 NSE stock symbols side-by-side on returns, technicals, delivery, sentiment, model estimate, and P/E. Prices are in rupees; null means FinAiMine has no value."""
+    def _compare_stocks(symbols: list[str]) -> str:
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in symbols:
@@ -533,7 +581,9 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         if truncated:
             cleaned = cleaned[:MAX_COMPARE_SYMBOLS]
 
-        stocks_resp = build_stocks_response(ctx.warehouse, ctx.universe, ctx.settings)
+        stocks_resp = build_stocks_response(
+            ctx.warehouse, ctx.universe, ctx.settings, predictions=ctx.predictions
+        )
         by_symbol = {row.symbol: row for row in stocks_resp.stocks}
         found: list[dict[str, Any]] = []
         not_tracked: list[str] = []
@@ -542,8 +592,11 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             if row is None:
                 not_tracked.append(sym)
                 continue
-            detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, sym)
-            found.append(_row_summary(row, detail.model if detail is not None else None))
+            model = None
+            if ctx.predictions:
+                detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, sym)
+                model = detail.model if detail is not None else None
+            found.append(_row_summary(row, model, include_predictions=ctx.predictions))
 
         if not found:
             return _not_tracked(", ".join(not_tracked))
@@ -559,6 +612,11 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             payload["truncated"] = True
         return _serialise(payload, [(payload, "stocks")])
 
+    _compare_stocks.__name__ = "compare_stocks"
+    compare_stocks = _tool_with_doc(
+        _compare_stocks, _COMPARE_STOCKS_DESC if ctx.predictions else _COMPARE_STOCKS_DESC_NO_PREDICTIONS
+    )
+
     @tool
     def screen_stocks(
         sort_by: SortField = "ret_1d_pct",
@@ -570,7 +628,9 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         above_sma_200: bool | None = None,
     ) -> str:
         """Screen and rank tracked Nifty 50 stocks by sort_by and order ('desc' or 'asc'), up to 10 rows, excluding nulls; optional filters: delivery_spike, rsi_min, rsi_max, above_sma_200. Prices are in rupees; null means FinAiMine has no value."""
-        stocks_resp = build_stocks_response(ctx.warehouse, ctx.universe, ctx.settings)
+        stocks_resp = build_stocks_response(
+            ctx.warehouse, ctx.universe, ctx.settings, predictions=ctx.predictions
+        )
         candidates: list[StockRow] = []
         for row in stocks_resp.stocks:
             if delivery_spike is not None and row.delivery_spike is not delivery_spike:
@@ -596,8 +656,11 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
 
         rows_out: list[dict[str, Any]] = []
         for row in selected:
-            detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, row.symbol)
-            rows_out.append(_row_summary(row, detail.model if detail is not None else None))
+            model = None
+            if ctx.predictions:
+                detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, row.symbol)
+                model = detail.model if detail is not None else None
+            rows_out.append(_row_summary(row, model, include_predictions=ctx.predictions))
 
         payload: dict[str, Any] = {
             "source": stocks_resp.source,
@@ -610,10 +673,10 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         }
         return _serialise(payload, [(payload, "stocks")])
 
-    @tool
-    def get_market_overview() -> str:
-        """Get the latest NIFTY 50 level, market breadth, top gainers, losers, delivery spikes, most covered stocks, sentiment, and model summary. Breadth counts missing one-day returns separately from unchanged stocks. Prices are in rupees; null means FinAiMine has no value."""
-        ov = build_market_overview(ctx.warehouse, ctx.universe, ctx.settings)
+    def _get_market_overview() -> str:
+        ov = build_market_overview(
+            ctx.warehouse, ctx.universe, ctx.settings, predictions=ctx.predictions
+        )
 
         def _top_estimate(item: Any) -> dict[str, Any] | None:
             detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, item.symbol)
@@ -649,7 +712,9 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                 "last_session": ov.sentiment.last_session.model_dump(),
                 "most_covered": [c.model_dump() for c in ov.sentiment.most_covered],
             },
-            "model": {
+        }
+        if ctx.predictions and ov.model is not None:
+            payload["model"] = {
                 "as_of_date": ov.model.as_of_date,
                 "rows_total": ov.model.rows_total,
                 "rows_beating": ov.model.rows_beating,
@@ -657,8 +722,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                 "baseline_direction_accuracy_pct": ov.model.baseline_direction_accuracy_pct,
                 "top_up": [est for e in ov.model.top_up if (est := _top_estimate(e)) is not None],
                 "top_down": [est for e in ov.model.top_down if (est := _top_estimate(e)) is not None],
-            },
-        }
+            }
         return _serialise(
             payload,
             [
@@ -668,6 +732,12 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                 (movers_out, "most_news"),
             ],
         )
+
+    _get_market_overview.__name__ = "get_market_overview"
+    get_market_overview = _tool_with_doc(
+        _get_market_overview,
+        _MARKET_OVERVIEW_DESC if ctx.predictions else _MARKET_OVERVIEW_DESC_NO_PREDICTIONS,
+    )
 
     @tool
     def get_news(
@@ -835,17 +905,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             payload["note"] = "No watchlist saved yet."
         return _serialise(payload, [(payload, "items")])
 
-    @tool
-    def search_workspace_wiki(query: str) -> str:
-        """Look up FinAiMine project documentation: data sources, tables and columns, lineage, jobs, schedules, pipelines, notebooks, and workspace workflows. Use specific names or keywords. Returns wiki entry titles, links and excerpts."""
-        try:
-            excerpts = search_wiki(ctx.settings.workspace_url, "ui", ctx.session_cookie, query)
-        except (AccessDenied, WorkspaceUnavailable):
-            return _dumps({"source": WIKI_SOURCE, "as_of": None, "error": "The wiki is temporarily unavailable."})
-        payload = {"source": WIKI_SOURCE, "as_of": None, "entries": [entry.model_dump() for entry in excerpts]}
-        return _serialise(payload, [(payload, "entries")])
-
-    return [
+    tools: list[BaseTool] = [
         find_securities,
         get_stock,
         get_price_history,
@@ -855,8 +915,28 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         get_news,
         get_funds,
         get_my_watchlist,
-        search_workspace_wiki,
     ]
+    if ctx.role != "viewer":
+
+        @tool
+        def search_workspace_wiki(query: str) -> str:
+            """Look up FinAiMine project documentation: data sources, tables and columns, lineage, jobs, schedules, pipelines, notebooks, and workspace workflows. Use specific names or keywords. Returns wiki entry titles, links and excerpts."""
+            try:
+                excerpts = search_wiki(ctx.settings.workspace_url, "ui", ctx.session_cookie, query)
+            except (AccessDenied, WorkspaceUnavailable):
+                return _dumps(
+                    {"source": WIKI_SOURCE, "as_of": None, "error": "The wiki is temporarily unavailable."}
+                )
+            payload = {
+                "source": WIKI_SOURCE,
+                "as_of": None,
+                "entries": [entry.model_dump() for entry in excerpts],
+            }
+            return _serialise(payload, [(payload, "entries")])
+
+        tools.append(search_workspace_wiki)
+
+    return tools
 
 
 __all__ = [

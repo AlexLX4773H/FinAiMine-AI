@@ -2,7 +2,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from api import schemas
-from api.schemas import Me, StockRow
+from api.schemas import MarketOverview, Me, StockRow
 
 STOCK_ROW_NULLABLE = [
     "date",
@@ -64,9 +64,30 @@ def test_stock_row_requires_non_nullable_fields():
 
 
 def test_me_role_is_restricted():
-    assert Me(username="a@b.c", role="writer").role == "writer"
+    assert Me(username="a@b.c", role="viewer", predictions=False).role == "viewer"
+    assert Me(username="a@b.c", role="writer", predictions=True).role == "writer"
     with pytest.raises(ValidationError):
-        Me(username="a@b.c", role="owner")
+        Me(username="a@b.c", role="owner", predictions=True)
+    with pytest.raises(ValidationError):
+        Me(username="a@b.c", role="viewer")
+
+
+def test_market_overview_allows_null_model():
+    ov = MarketOverview(
+        as_of=None,
+        source="gold_stock_features,gold_sentiment_agg,silver_fundamentals",
+        nifty={"close": None, "change": None, "change_pct": None, "date": None, "bars_1y": []},
+        breadth={"up": 0, "down": 0, "unchanged": 0, "missing": 0, "delivery_spikes": 0},
+        movers={"gainers": [], "losers": [], "delivery_spikes": [], "most_news": []},
+        map=[],
+        sentiment={
+            "last_session": {"bullish": 0, "bearish": 0, "neutral": 0},
+            "daily_14": [],
+            "most_covered": [],
+        },
+        model=None,
+    )
+    assert ov.model is None
 
 
 def test_every_contract_model_forbids_extra_fields():

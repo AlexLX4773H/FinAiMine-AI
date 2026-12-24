@@ -26,13 +26,13 @@ It is a FastAPI service with a LangGraph agent, and it has no pages of its own. 
 | **News** | "Any bearish news on Tata Motors this week?" |
 | **Mutual funds** | "Show three-year returns for the tracked funds" |
 | **Your watchlist** | "How is my watchlist doing?" |
-| **The platform itself** | "Which job fills the price table?" |
+| **The platform itself** | "Which job fills the price table?" (reader and above; not available to viewers) |
 
 It is told to follow a few rules:
 
 - look figures up instead of recalling them, and give the date they are from
 - say when a value isn't available, not guess
-- show model estimates next to their zero-return baseline
+- show model estimates next to their zero-return baseline when available to the account (viewers do not see model predictions unless enabled in Data)
 - never recommend buying, selling or holding
 
 Language models still make mistakes, so check anything important against the dashboard. Nothing here is financial advice.
@@ -49,7 +49,7 @@ flowchart LR
 ```
 
 - **The warehouse is mounted read-only.** The assistant can't change your market data.
-- **Data checks every sign-in**, so there are no separate accounts here.
+- **Data checks every sign-in**, so there are no separate accounts here. Roles (`viewer` < `reader` < `writer` < `contributor` < `admin`) and the `predictions` flag from `/ui/whoami` are enforced by this service on both HTTP routes and assistant tools; `viewer` accounts cannot access the Wiki or workspace assistant.
 - **Chats are private to each user** and are saved in a Docker volume.
 - **Questions queue up.** One answer runs at a time by default, so a small GPU isn't overloaded.
 

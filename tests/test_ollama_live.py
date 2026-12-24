@@ -44,7 +44,14 @@ def test_one_turn_against_the_real_model_answers_after_a_done_step(tmp_path):
                 assert gate.claim_session(session.id)
                 ticket = gate.try_join()
                 assert ticket is not None
-                request = TurnRequest(username="dev", session_id=session.id, text=QUESTION, context=None)
+                request = TurnRequest(
+                    username="dev",
+                    session_id=session.id,
+                    text=QUESTION,
+                    context=None,
+                    role="admin",
+                    predictions=True,
+                )
                 return [event async for event in runner.run(request, ticket)]
         finally:
             await app.state.ollama_client().aclose()

@@ -48,6 +48,8 @@ def require_workspace(request: Request) -> None:
         raise HTTPException(exc.args[0], "login required") from None
     except WorkspaceUnavailable:
         raise HTTPException(503, "Can't check your sign-in right now.") from None
+    if user.role == "viewer":
+        raise HTTPException(403, "Workspace access is not allowed for this account.")
     expected = request.headers.get(EXPECTED_USER_HEADER)
     if expected is not None and expected.strip().casefold() != user.username.casefold():
         raise HTTPException(412, "Account changed in another tab.")

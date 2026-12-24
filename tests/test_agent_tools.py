@@ -1,8 +1,11 @@
 import ast
+from dataclasses import replace
+import hashlib
 import json
 from datetime import date
 from pathlib import Path
 
+import httpx
 import pytest
 
 import api.routes_chat as routes_chat
@@ -29,6 +32,15 @@ from tests.factories import (
 from tests.test_stocks import custom_world
 
 TODAY = date(2026, 12, 9)
+READER_TOOLS_SHA256 = "c4491453a07b5ee5e0163cc1e0a4be55c8abe7c3cfa94ac4ffe978fb3fad7b67"
+FORBIDDEN_PREDICTION_TERMS = (
+    "predicted_return",
+    "implied_close",
+    "beats_baseline",
+    "baseline_return",
+    "direction_accuracy",
+    "gold_predictions",
+)
 
 
 @pytest.fixture
@@ -43,6 +55,8 @@ def ctx(settings, wh_root, config_root, tmp_path) -> ToolContext:
         state_store=store,
         username="alice",
         today=TODAY,
+        role="reader",
+        predictions=True,
     )
 
 
@@ -247,7 +261,14 @@ def test_price_history_ytd_uses_last_session_on_or_before_jan_1_and_drawdown(tmp
     settings, wh, uni = custom_world(tmp_path, ["RELIANCE.NS"], features)
     store = StateStore(tmp_path / "state.db")
     local_ctx = ToolContext(
-        warehouse=wh, universe=uni, settings=settings, state_store=store, username="alice", today=date(2023, 6, 15)
+        warehouse=wh,
+        universe=uni,
+        settings=settings,
+        state_store=store,
+        username="alice",
+        today=date(2023, 6, 15),
+        role="reader",
+        predictions=True,
     )
     _, ytd = _call(local_ctx, "get_price_history", {"symbol": "RELIANCE", "period": "ytd"})
     assert ytd["from"] == "2022-12-30"
@@ -336,6 +357,8 @@ def test_watchlist_tool_reads_only_this_user(ctx):
         state_store=ctx.state_store,
         username="bob",
         today=ctx.today,
+        role="reader",
+        predictions=True,
     )
     _, bob_wl = _call(bob_ctx, "get_my_watchlist")
     assert bob_wl["items"] == []
@@ -363,6 +386,8 @@ def test_watchlist_tool_survives_a_malformed_value(ctx, tmp_path, bad_value):
         state_store=store,
         username="alice",
         today=ctx.today,
+        role="reader",
+        predictions=True,
     )
     _, data = _call(bad_ctx, "get_my_watchlist")
     assert data["items"] == []
@@ -385,7 +410,14 @@ def _bulk_news_ctx(wh_root, config_root, tmp_path, *, headline_pad: int) -> Tool
     uni = load_universe(config_root, wh)
     store = StateStore(tmp_path / "user_state.db")
     return ToolContext(
-        warehouse=wh, universe=uni, settings=settings, state_store=store, username="alice", today=TODAY
+        warehouse=wh,
+        universe=uni,
+        settings=settings,
+        state_store=store,
+        username="alice",
+        today=TODAY,
+        role="reader",
+        predictions=True,
     )
 
 
@@ -526,9 +558,6 @@ def test_market_overview_omits_top_estimate_when_model_is_missing(ctx, monkeypat
 
 
 def test_session_watchlist_uses_data_and_never_falls_back_to_stale_preferences(ctx, monkeypatch):
-    from dataclasses import replace
-    import httpx
-
     session_settings = replace(ctx.settings, auth_mode="session", workspace_url="http://workspace.test:8090")
     ctx = replace(ctx, settings=session_settings, session_cookie="private-cookie")
     assert "private-cookie" not in repr(ctx)
@@ -560,3 +589,126 @@ def test_session_watchlist_uses_data_and_never_falls_back_to_stale_preferences(c
     # Missing session cookie in session mode must fail closed, never fall back to local state_store.
     no_cookie_ctx = replace(ctx, session_cookie=None)
     assert "error" in _call(no_cookie_ctx, "get_my_watchlist")[1]
+
+
+def test_tool_context_requires_role_and_predictions(ctx):
+    with pytest.raises(TypeError):
+        ToolContext(
+            warehouse=ctx.warehouse,
+            universe=ctx.universe,
+            settings=ctx.settings,
+            state_store=ctx.state_store,
+            username="alice",
+            today=TODAY,
+        )  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("role", ["reader", "writer", "contributor", "admin"])
+def test_reader_and_above_tools_are_byte_for_byte_unchanged(ctx, role):
+    tools = make_tools(replace(ctx, role=role, predictions=True))
+    payload = json.dumps(
+        [
+            {
+                "name": t.name,
+                "description": t.description,
+                "args_schema": t.args_schema.model_json_schema() if t.args_schema else None,
+            }
+            for t in tools
+        ],
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    assert hashlib.sha256(payload.encode("utf-8")).hexdigest() == READER_TOOLS_SHA256, role
+
+
+def _assert_no_model_key(value: object, tool_name: str) -> None:
+    if isinstance(value, dict):
+        assert "model" not in value, f"Found 'model' key in {tool_name}"
+        for item in value.values():
+            _assert_no_model_key(item, tool_name)
+    elif isinstance(value, list):
+        for item in value:
+            _assert_no_model_key(item, tool_name)
+
+
+def test_viewer_runs_every_registered_tool_without_predictions_or_wiki(ctx):
+    ctx.state_store.put(
+        "alice",
+        "watchlist",
+        {"items": [{"kind": "stock", "id": "RELIANCE"}, {"kind": "fund", "id": "120716"}]},
+        0,
+    )
+    invocations = {
+        "find_securities": {"query": "rel"},
+        "get_stock": {"symbol": "RELIANCE"},
+        "get_price_history": {"symbol": "RELIANCE", "period": "1y"},
+        "compare_stocks": {"symbols": ["RELIANCE", "TCS"]},
+        "screen_stocks": {"sort_by": "ret_1d_pct", "order": "desc"},
+        "get_market_overview": {},
+        "get_news": {"symbols": ["RELIANCE"]},
+        "get_funds": {},
+        "get_my_watchlist": {},
+    }
+
+    # Viewer without predictions: no wiki tool, no model estimate in descriptions, no prediction fields in outputs.
+    viewer_ctx = replace(ctx, role="viewer", predictions=False)
+    viewer_tools = make_tools(viewer_ctx)
+    viewer_names = [t.name for t in viewer_tools]
+    assert "search_workspace_wiki" not in viewer_names
+    assert set(viewer_names) == set(invocations)
+    for t in viewer_tools:
+        desc = t.description.lower()
+        assert "model estimate" not in desc, t.name
+        assert "model summary" not in desc, t.name
+        assert "prediction" not in desc, t.name
+        assert "wiki" not in desc, t.name
+
+    viewer_raw_outputs: list[str] = []
+    for t in viewer_tools:
+        raw = t.invoke(invocations[t.name])
+        viewer_raw_outputs.append(raw)
+        data = json.loads(raw)
+        _assert_no_model_key(data, t.name)
+        src, _ = result_provenance(raw)
+        assert src is None or "gold_predictions" not in src, t.name
+    # Also exercise get_stock on TCS (negative beating prediction in fixture).
+    tcs_raw, tcs_data = _call(viewer_ctx, "get_stock", {"symbol": "TCS"})
+    viewer_raw_outputs.append(tcs_raw)
+    _assert_no_model_key(tcs_data, "get_stock(TCS)")
+
+    combined_viewer = "\n".join(viewer_raw_outputs)
+    for term in FORBIDDEN_PREDICTION_TERMS:
+        assert term not in combined_viewer, f"Viewer tool output leaked {term!r}"
+
+    # Control: reader running the same tools DOES get every forbidden term (fixture beats baseline).
+    reader_ctx = replace(ctx, role="reader", predictions=True)
+    reader_by_name = _by_name(reader_ctx)
+    assert "search_workspace_wiki" in reader_by_name
+    reader_raw_outputs = [reader_by_name[name].invoke(args) for name, args in invocations.items()]
+    combined_reader = "\n".join(reader_raw_outputs)
+    for term in FORBIDDEN_PREDICTION_TERMS:
+        assert term in combined_reader, f"Control reader output missing {term!r}"
+
+
+def test_viewer_with_predictions_enabled_still_has_no_wiki_tool(ctx):
+    tools = make_tools(replace(ctx, role="viewer", predictions=True))
+    names = [t.name for t in tools]
+    assert "search_workspace_wiki" not in names
+    assert len(names) == 9
+    by_name = {t.name: t for t in tools}
+    stock_raw = by_name["get_stock"].invoke({"symbol": "RELIANCE"})
+    assert "gold_predictions" in stock_raw
+    assert json.loads(stock_raw)["model"]["beats_baseline"] is True
+
+
+def test_reader_with_predictions_disabled_keeps_wiki_tool_but_hides_predictions(ctx):
+    tools = make_tools(replace(ctx, role="reader", predictions=False))
+    names = [t.name for t in tools]
+    assert "search_workspace_wiki" in names
+    assert len(names) == 10
+    by_name = {t.name: t for t in tools}
+    assert "model estimate" not in by_name["get_stock"].description.lower()
+    stock_raw = by_name["get_stock"].invoke({"symbol": "RELIANCE"})
+    for term in FORBIDDEN_PREDICTION_TERMS:
+        assert term not in stock_raw
+    _assert_no_model_key(json.loads(stock_raw), "get_stock")

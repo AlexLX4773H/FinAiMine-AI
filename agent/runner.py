@@ -20,9 +20,11 @@ from agent.graph import MAX_TOOL_ROUNDS, build_graph
 from agent.llm import ModelStatus
 from agent.tools import ToolContext, make_tools, result_provenance, step_label
 from config.settings import Settings
+from core.auth import Role
 from core.chat_store import ChatStore, MessageRecord
 from core.chat_wire import message_wire
 from core.stock_rows import normalise_symbol
+from core.wiki import WIKI_SOURCE
 from prompts import system_prompt
 
 logger = logging.getLogger(__name__)
@@ -63,6 +65,8 @@ class TurnRequest:
     session_id: str
     text: str
     context: dict | None
+    role: Role
+    predictions: bool
     session_cookie: str | None = field(default=None, repr=False)
 
 
@@ -206,10 +210,49 @@ def _stock_context_symbol(context: dict | None) -> str | None:
     return normalise_symbol(raw)
 
 
+def _message_has_source(msg: MessageRecord, table: str) -> bool:
+    for ref in msg.sources:
+        if isinstance(ref, dict) and ref.get("table") == table:
+            return True
+    for step in msg.steps:
+        if not isinstance(step, dict):
+            continue
+        src = step.get("source")
+        if isinstance(src, str) and table in {part.strip() for part in src.split(",")}:
+            return True
+    return False
+
+
+def _message_has_wiki(msg: MessageRecord) -> bool:
+    if _message_has_source(msg, WIKI_SOURCE):
+        return True
+    return any(isinstance(step, dict) and step.get("tool") == "search_workspace_wiki" for step in msg.steps)
+
+
+def _hidden_from_history(msg: MessageRecord, *, role: Role, predictions: bool) -> bool:
+    if msg.role != "assistant":
+        return False
+    if not predictions and _message_has_source(msg, "gold_predictions"):
+        return True
+    if role == "viewer" and _message_has_wiki(msg):
+        return True
+    return False
+
+
 def _build_history(
-    store: ChatStore, username: str, session_id: str, exclude_message_id: str
+    store: ChatStore,
+    username: str,
+    session_id: str,
+    exclude_message_id: str,
+    *,
+    role: Role,
+    predictions: bool,
 ) -> list[BaseMessage]:
-    prior = [m for m in store.messages(username, session_id) if m.id != exclude_message_id][-HISTORY_LIMIT:]
+    prior = [
+        m
+        for m in store.messages(username, session_id)
+        if m.id != exclude_message_id and not _hidden_from_history(m, role=role, predictions=predictions)
+    ][-HISTORY_LIMIT:]
     messages: list[BaseMessage] = []
     for msg in prior:
         body = msg.text[:HISTORY_TEXT_CHARS]
@@ -259,7 +302,7 @@ class TurnRunner:
         gate: RunGate,
         settings: Settings,
         model_factory: Callable[[], BaseChatModel],
-        tool_context: Callable[[str], ToolContext],
+        tool_context: Callable[[str, Role, bool], ToolContext],
         status_probe: Callable[[], Awaitable[ModelStatus]],
         clock: Callable[[], float] = time.monotonic,
         tool_observer: ToolObserver | None = None,
@@ -459,13 +502,28 @@ class TurnRunner:
             )
             reset_idle()
 
-            ctx = self._tool_context(req.username)
+            ctx = self._tool_context(req.username, req.role, req.predictions)
             if req.session_cookie and ctx.settings.auth_mode == "session":
                 ctx = replace(ctx, session_cookie=req.session_cookie)
             tools = make_tools(ctx)
-            history = _build_history(self._store, req.username, req.session_id, user_msg_id)
+            history = _build_history(
+                self._store,
+                req.username,
+                req.session_id,
+                user_msg_id,
+                role=req.role,
+                predictions=req.predictions,
+            )
             messages: list[BaseMessage] = [
-                SystemMessage(content=system_prompt(req.context, ctx.universe, ctx.today)),
+                SystemMessage(
+                    content=system_prompt(
+                        req.context,
+                        ctx.universe,
+                        ctx.today,
+                        role=req.role,
+                        predictions=req.predictions,
+                    )
+                ),
                 *history,
                 HumanMessage(content=f"{req.text}\n\n{FOLLOW_UP_REMINDER}" if history else req.text),
             ]

@@ -28,13 +28,14 @@ from config.settings import Settings
 from core.calc import num, round_price, round_value
 from core.stock_rows import (
     SENTIMENT_COUNTS,
-    STOCK_SOURCE,
     Snapshot,
     StockView,
     load_snapshot,
     model_for,
     nifty_quote,
     sentiment_day_rows,
+    stock_source,
+    strip_row_model,
     views_for,
 )
 from core.universe import Universe
@@ -180,25 +181,30 @@ def _model_block(t: Snapshot, uni: Universe) -> OverviewModel:
 # ---- the response ----------------------------------------------------------------------
 
 
-def build_market_overview(wh: Warehouse, uni: Universe, s: Settings) -> MarketOverview:
+def build_market_overview(
+    wh: Warehouse, uni: Universe, s: Settings, *, predictions: bool = True
+) -> MarketOverview:
     t = load_snapshot(wh)
     views = views_for(wh, t, uni, s)
-    rows = [v.row for v in views]
+    rows = [v.row if predictions else strip_row_model(v.row) for v in views]
+    spikes = _delivery_spikes(views)
+    if not predictions:
+        spikes = [strip_row_model(r) for r in spikes]
     days = sentiment_day_rows(t, [st.ticker for st in uni.stocks])
     ranked = _ranked_by_news(_news_counts(days, t, uni))
     by_symbol = {r.symbol: r for r in rows}
     return MarketOverview(
         as_of=t.as_of,
-        source=STOCK_SOURCE,
+        source=stock_source(predictions),
         nifty=_nifty(t),
         breadth=_breadth(rows),
         movers=Movers(
             gainers=_sorted_moves(rows, up=True),
             losers=_sorted_moves(rows, up=False),
-            delivery_spikes=_delivery_spikes(views),
+            delivery_spikes=spikes,
             most_news=[by_symbol[symbol] for symbol, _ in ranked[:MOVERS_LIMIT]],
         ),
         map=[MapEntry(symbol=r.symbol, name=r.name, market_cap=r.market_cap, ret_1d_pct=r.ret_1d_pct) for r in rows],
         sentiment=_sentiment(days, t, ranked),
-        model=_model_block(t, uni),
+        model=_model_block(t, uni) if predictions else None,
     )

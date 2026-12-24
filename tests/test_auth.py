@@ -26,12 +26,26 @@ class FakeWorkspace:
         cookie = request.headers.get("cookie", "")
         if cookie == "finaimine_ui_session=good":
             return httpx.Response(200, json={"user": "alex", "role": "reader"})
+        if cookie == "finaimine_ui_session=viewer-off":
+            return httpx.Response(200, json={"user": "val", "role": "viewer", "predictions": False})
+        if cookie == "finaimine_ui_session=viewer-on":
+            return httpx.Response(200, json={"user": "val", "role": "viewer", "predictions": True})
+        if cookie == "finaimine_ui_session=viewer-old":
+            return httpx.Response(200, json={"user": "val", "role": "viewer"})
+        if cookie == "finaimine_ui_session=viewer-bad-pred":
+            return httpx.Response(200, json={"user": "val", "role": "viewer", "predictions": "true"})
+        if cookie == "finaimine_ui_session=reader-off":
+            return httpx.Response(200, json={"user": "alex", "role": "reader", "predictions": False})
+        if cookie == "finaimine_ui_session=reader-on":
+            return httpx.Response(200, json={"user": "alex", "role": "reader", "predictions": True})
         if cookie == "finaimine_ui_session=bad":
             return httpx.Response(401, json={"detail": "login required"})
         if cookie == "finaimine_ui_session=redirect":
             return httpx.Response(302, headers={"location": "/login"})
         if cookie == "finaimine_ui_session=weird-role":
             return httpx.Response(200, json={"user": "alex", "role": "superuser"})
+        if cookie == "finaimine_ui_session=list-role":
+            return httpx.Response(200, json={"user": "alex", "role": ["viewer"]})
         if cookie == "finaimine_ui_session=not-an-object":
             return httpx.Response(200, json=["alex", "reader"])
         if cookie == "finaimine_ui_session=bad-json":
@@ -70,7 +84,50 @@ def test_me_with_good_cookie(session_client):
     session_client.cookies.set("finaimine_ui_session", "good")
     resp = session_client.get("/api/me")
     assert resp.status_code == 200
-    assert resp.json() == {"username": "alex", "role": "reader"}
+    assert resp.json() == {"username": "alex", "role": "reader", "predictions": True}
+
+
+@pytest.mark.parametrize(
+    ("cookie", "expected"),
+    [
+        ("viewer-off", {"username": "val", "role": "viewer", "predictions": False}),
+        ("viewer-on", {"username": "val", "role": "viewer", "predictions": True}),
+        ("viewer-old", {"username": "val", "role": "viewer", "predictions": False}),
+        ("viewer-bad-pred", {"username": "val", "role": "viewer", "predictions": False}),
+        ("reader-off", {"username": "alex", "role": "reader", "predictions": False}),
+        ("reader-on", {"username": "alex", "role": "reader", "predictions": True}),
+    ],
+)
+def test_me_returns_predictions_flag(session_client, cookie, expected):
+    session_client.cookies.set("finaimine_ui_session", cookie)
+    resp = session_client.get("/api/me")
+    assert resp.status_code == 200
+    assert resp.json() == expected
+
+
+def test_user_requires_predictions_without_fail_open_default():
+    with pytest.raises(TypeError):
+        User("val", "viewer")  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("role", ["viewer", "reader", "writer", "contributor", "admin"])
+@pytest.mark.parametrize("bad_predictions", [None, "true", "false", 1, 0, [], {}])
+def test_non_bool_predictions_falls_back_to_role(role, bad_predictions):
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"user": "u", "role": role, "predictions": bad_predictions})
+
+    checker = SessionChecker(WORKSPACE, transport=httpx.MockTransport(handle))
+    assert checker.check("tok") == User("u", role, role != "viewer")
+
+
+def test_viewer_predictions_flag_is_preserved_in_cache(workspace):
+    checker_user = SessionChecker(WORKSPACE, transport=workspace.transport)
+    assert checker_user.check("viewer-off") == User("val", "viewer", False)
+    assert checker_user.check("viewer-on") == User("val", "viewer", True)
+    calls = workspace.calls
+    assert checker_user.check("viewer-off") == User("val", "viewer", False)
+    assert checker_user.check("viewer-on") == User("val", "viewer", True)
+    assert workspace.calls == calls
 
 
 def test_workspace_cookie_alone_is_rejected_and_ui_cookie_wins_when_both_present(session_client, workspace):
@@ -89,7 +146,7 @@ def test_workspace_cookie_alone_is_rejected_and_ui_cookie_wins_when_both_present
     session_client.cookies.set("finaimine_ui_session", "good")
     ok = session_client.get("/api/me")
     assert ok.status_code == 200
-    assert ok.json() == {"username": "alex", "role": "reader"}
+    assert ok.json() == {"username": "alex", "role": "reader", "predictions": True}
     assert workspace.requests[-1].headers["cookie"] == "finaimine_ui_session=good"
     assert workspace.requests[-1].headers["x-finaimine-session-scope"] == "ui"
 
@@ -120,11 +177,11 @@ def test_workspace_down_is_503_and_not_cached(session_client, workspace):
 def test_dev_mode_is_admin(client):
     resp = client.get("/api/me")
     assert resp.status_code == 200
-    assert resp.json() == {"username": "dev", "role": "admin"}
+    assert resp.json() == {"username": "dev", "role": "admin", "predictions": True}
 
 
 def test_cache_key_is_not_the_cookie(checker):
-    assert checker.check("good") == User("alex", "reader")
+    assert checker.check("good") == User("alex", "reader", True)
     assert list(checker._cache) == [hashlib.sha256(b"good").hexdigest()]
 
 
@@ -185,7 +242,7 @@ def test_set_cookie_from_the_workspace_is_never_kept():
         )
 
     checker = SessionChecker(WORKSPACE, transport=httpx.MockTransport(refresh))
-    assert checker.check("good") == User("alex", "reader")
+    assert checker.check("good") == User("alex", "reader", True)
     assert len(checker._client.cookies.jar) == 0
 
 
@@ -214,12 +271,12 @@ def test_503_cause_is_logged_without_the_cookie(session_client, caplog):
 def test_valid_session_is_cached_until_ttl_expires(workspace):
     now = [0.0]
     checker = SessionChecker(WORKSPACE, transport=workspace.transport, ttl_s=30.0, clock=lambda: now[0])
-    assert checker.check("good") == User("alex", "reader")
+    assert checker.check("good") == User("alex", "reader", True)
     now[0] = 29.0
-    assert checker.check("good") == User("alex", "reader")
+    assert checker.check("good") == User("alex", "reader", True)
     assert workspace.calls == 1
     now[0] = 31.0
-    assert checker.check("good") == User("alex", "reader")
+    assert checker.check("good") == User("alex", "reader", True)
     assert workspace.calls == 2
 
 
@@ -235,7 +292,7 @@ def test_unauthenticated_answer_is_cached_until_ttl_expires(workspace):
     assert workspace.calls == 2
 
 
-@pytest.mark.parametrize("cookie", ["boom", "redirect", "weird-role", "not-an-object", "bad-json"])
+@pytest.mark.parametrize("cookie", ["boom", "redirect", "weird-role", "list-role", "not-an-object", "bad-json"])
 def test_unexpected_answers_raise_and_are_not_cached(checker, workspace, cookie):
     for _ in range(2):
         with pytest.raises(WorkspaceUnavailable):

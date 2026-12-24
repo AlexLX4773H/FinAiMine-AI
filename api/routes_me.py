@@ -30,7 +30,7 @@ TOO_DEEP = "Saved state is nested too deeply."
 
 @router.get("/api/me", response_model=Me)
 def me(user: User = Depends(current_user)) -> Me:
-    return Me(username=user.username, role=user.role)
+    return Me(username=user.username, role=user.role, predictions=user.predictions)
 
 
 def _check_key(key: str) -> None:

@@ -226,7 +226,12 @@ async def begin_turn(
         gate=gate,
         ticket=ticket,
         request=TurnRequest(
-            username=user.username, session_id=session_id, text=body.text, context=context,
+            username=user.username,
+            session_id=session_id,
+            text=body.text,
+            context=context,
+            role=user.role,
+            predictions=user.predictions,
             session_cookie=request.cookies.get(UI_SESSION_COOKIE),
         ),
     )

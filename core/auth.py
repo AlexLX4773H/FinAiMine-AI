@@ -22,7 +22,7 @@ UI_SESSION_COOKIE = "finaimine_ui_session"
 WORKSPACE_SESSION_COOKIE = "finaimine_session"
 SESSION_COOKIE = UI_SESSION_COOKIE
 SESSION_SCOPE_HEADER = "X-FinAiMine-Session-Scope"
-Role = Literal["reader", "writer", "contributor", "admin"]
+Role = Literal["viewer", "reader", "writer", "contributor", "admin"]
 ROLES = frozenset(get_args(Role))
 # The workspace cookie is a Starlette SessionMiddleware token: base64 data, then itsdangerous's
 # ".timestamp.signature". Anything else is rejected before it can reach an outgoing header.
@@ -35,10 +35,17 @@ def valid_session_cookie(cookie: str | None) -> bool:
     return bool(cookie and _TOKEN.fullmatch(cookie))
 
 
+def predictions_from_whoami(body: dict, role: str) -> bool:
+    """Read ``predictions`` from a whoami body; fall back to ``role != 'viewer'`` when missing or non-bool."""
+    raw = body.get("predictions")
+    return raw if isinstance(raw, bool) else role != "viewer"
+
+
 @dataclass(frozen=True)
 class User:
     username: str
-    role: str
+    role: Role
+    predictions: bool
 
 
 class WorkspaceUnavailable(Exception):
@@ -113,9 +120,9 @@ class SessionChecker:
         if not isinstance(body, dict):
             raise WorkspaceUnavailable("workspace answered 200 with an unexpected body")
         username, role = body.get("user"), body.get("role")
-        if not isinstance(username, str) or not username or role not in ROLES:
+        if not isinstance(username, str) or not username or not isinstance(role, str) or role not in ROLES:
             raise WorkspaceUnavailable("workspace answered 200 with an unexpected body")
-        return User(username=username, role=role)
+        return User(username=username, role=role, predictions=predictions_from_whoami(body, role))
 
     def _store(self, key: str, user: User | None) -> None:
         """Cache an answer under ``key``: drop expired entries, then the oldest beyond the cap."""

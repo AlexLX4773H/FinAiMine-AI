@@ -108,6 +108,7 @@ class CloseBar(_Contract):
 class Me(_Contract):
     username: str
     role: Role
+    predictions: bool
 
 
 # ---- GET /api/market/overview ----------------------------------------------------------
@@ -173,7 +174,7 @@ class MarketOverview(_Contract):
     movers: Movers
     map: list[MapEntry]
     sentiment: SentimentOverview
-    model: OverviewModel
+    model: OverviewModel | None
 
 
 # ---- GET /api/stocks -------------------------------------------------------------------

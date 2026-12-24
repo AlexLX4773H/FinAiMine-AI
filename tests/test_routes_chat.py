@@ -68,9 +68,13 @@ class Models:
 
 def whoami(request: httpx.Request) -> httpx.Response:
     cookie = request.headers.get("cookie", "")
-    users = {"finaimine_ui_session=alice": "alice", "finaimine_ui_session=bob": "bob"}
+    users = {
+        "finaimine_ui_session=alice": {"user": "alice", "role": "reader", "predictions": True},
+        "finaimine_ui_session=bob": {"user": "bob", "role": "reader", "predictions": True},
+        "finaimine_ui_session=viewer": {"user": "viewer", "role": "viewer", "predictions": False},
+    }
     if cookie in users:
-        return httpx.Response(200, json={"user": users[cookie], "role": "reader"})
+        return httpx.Response(200, json=users[cookie])
     return httpx.Response(401, json={"detail": "login required"})
 
 
@@ -631,7 +635,11 @@ def test_a_turn_that_never_started_is_released_exactly_once():
     assert gate.claim_session("s1")
     ticket = gate.try_join()
     assert ticket is not None
-    turn = PendingTurn(gate=gate, ticket=ticket, request=TurnRequest("dev", "s1", "hi", None))
+    turn = PendingTurn(
+        gate=gate,
+        ticket=ticket,
+        request=TurnRequest("dev", "s1", "hi", None, role="admin", predictions=True),
+    )
     asyncio.run(turn.finish())
     asyncio.run(turn.finish())
     assert gate.claim_session("s1") is True and gate.try_join() is not None  # both are free again
@@ -654,7 +662,11 @@ def test_finishing_a_started_turn_closes_the_runner_stream_and_leaves_the_releas
         gate = RunGate(max_concurrent=1, max_queue=0)
         assert gate.claim_session("s2")
         ticket = gate.try_join()
-        turn = PendingTurn(gate=gate, ticket=ticket, request=TurnRequest("dev", "s2", "hi", None))
+        turn = PendingTurn(
+            gate=gate,
+            ticket=ticket,
+            request=TurnRequest("dev", "s2", "hi", None, role="admin", predictions=True),
+        )
         events = turn.start(Runner())
         assert (await events.__anext__()).name == "status"
         await turn.finish()
@@ -779,3 +791,40 @@ def test_the_default_client_is_made_on_first_use_and_closed_at_shutdown(tmp_path
         assert app.state.ollama_client() is client
         assert not client.is_closed
     assert client.is_closed
+
+
+def test_viewer_chat_turn_over_http_hides_predictions_and_wiki(tmp_path, wh_root, config_root, models):
+    fake = models.push(ScriptedChatModel([AIMessage(content="Estimates are not available for this account.")]))
+    app = build_app(tmp_path, wh_root, config_root, models, auth="session")
+    client = TestClient(app)
+    viewer = as_user("viewer")
+    sid = client.post(
+        "/api/chat/sessions",
+        json={"context": {"kind": "stock", "symbol": "RELIANCE"}},
+        headers=viewer,
+    ).json()["id"]
+    resp = client.post(
+        f"/api/chat/sessions/{sid}/messages",
+        json={"text": "What is the target?", "context": {"kind": "stock", "symbol": "RELIANCE"}},
+        headers=viewer,
+    )
+    assert resp.status_code == 200, resp.text
+    events = parse_sse(resp.text)
+    done = next(data for name, data in events if name == "done")["message"]
+    assert all(src["table"] != "gold_predictions" for src in done["sources"])
+    assert all("gold_predictions" not in (step.get("source") or "") for step in done["steps"])
+    assert "search_workspace_wiki" not in fake.calls[0].tools
+    sys_content = fake.calls[0].messages[0].content
+    assert "search_workspace_wiki" not in sys_content
+    assert "not available to this account" in sys_content
+    tool_msg_text = next(m.content for m in fake.calls[0].messages if getattr(m, "type", None) == "tool")
+    for term in (
+        "predicted_return",
+        "implied_close",
+        "beats_baseline",
+        "baseline_return",
+        "direction_accuracy",
+        "gold_predictions",
+        '"model"',
+    ):
+        assert term not in tool_msg_text
