@@ -49,7 +49,7 @@ flowchart LR
 ```
 
 - **The warehouse is mounted read-only.** The assistant can't change your market data.
-- **Data checks every sign-in**, so there are no separate accounts here. Roles (`viewer` < `reader` < `writer` < `contributor` < `admin`) and the `predictions` flag from `/ui/whoami` are enforced by this service on both HTTP routes and assistant tools; `viewer` accounts cannot access the Wiki or workspace assistant.
+- **Data checks every sign-in**, so there are no separate accounts here. Roles (`viewer` < `reader` < `writer` < `contributor` < `admin`) and the `predictions` flag from `/ui/whoami` are enforced by this service on both HTTP routes and assistant tools. Every `viewer` (including self-registered accounts) keeps the dashboard assistant; `viewer` accounts cannot access the Wiki or workspace assistant.
 - **Chats are private to each user** and are saved in a Docker volume.
 - **Questions queue up.** One answer runs at a time by default, so a small GPU isn't overloaded.
 
@@ -72,7 +72,7 @@ ollama pull qwen3.5:9b
 To use another model, choose one that supports tool calling and put its name in `OLLAMA_MODEL`.
 
 > [!WARNING]
-> This service and Ollama use plain HTTP and are meant for a home or office network. Ollama has no login at all. Don't forward either port to the internet.
+> This service and Ollama use plain HTTP and are meant for a home or office network. Ollama has no login at all. **Never publish port 8000 or Ollama through a tunnel or router port forwarding.** If the dashboard is published over HTTPS (for example via Cloudflare Tunnel at `https://dashboard.example.com`), keep `WORKSPACE_URL` pointing to the internal Data address and add `https://dashboard.example.com` to `UI_ORIGINS`.
 
 ## Deploy on Windows
 
@@ -218,8 +218,8 @@ Settings live in `deploy/.env`. After a change, run `docker compose -f deploy/do
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `WORKSPACE_URL` | `http://host.docker.internal:8090` | Where FinAiMine-Data runs |
-| `UI_ORIGINS` | `http://localhost:5173` | Every address people use to open the dashboard, separated by commas |
+| `WORKSPACE_URL` | `http://host.docker.internal:8090` | Internal address of FinAiMine-Data for session checks (`/ui/whoami`). Never expose this port publicly |
+| `UI_ORIGINS` | `http://localhost:5173` | Every dashboard origin people use, separated by commas (including any public HTTPS origin such as `https://dashboard.example.com`) |
 | `FINAIMINE_WAREHOUSE_DIR` | Empty Docker volume | Data's Delta tables on this machine |
 | `FINAIMINE_CONFIG_DIR` | `FinAiMine-shared/config` beside the repositories | Data's config folder on this machine |
 | `OLLAMA_URL` | `http://host.docker.internal:11434` | Where Ollama runs |
