@@ -32,7 +32,7 @@ from tests.factories import (
 from tests.test_stocks import custom_world
 
 TODAY = date(2026, 12, 9)
-READER_TOOLS_SHA256 = "c4491453a07b5ee5e0163cc1e0a4be55c8abe7c3cfa94ac4ffe978fb3fad7b67"
+READER_TOOLS_SHA256 = "cbca93b36cf0f1cbe273fdf1a3960d4e4323ab08bb166a33f7c97e64b37ff8b4"
 FORBIDDEN_PREDICTION_TERMS = (
     "predicted_return",
     "implied_close",
@@ -243,9 +243,12 @@ def test_price_history_ytd_and_1y_windows(ctx):
     assert nifty_1y["start_close"] == 20000.0 and nifty_1y["end_close"] == 20100.0
     assert nifty_1y["return_pct"] == 0.5
 
-    # History starts 2023-09-01, so 5y window cannot be satisfied -> null return
+    # History starts 2023-09-01, so 5y and 10y windows cannot be satisfied -> null return
     _, five_y = _call(ctx, "get_price_history", {"symbol": "RELIANCE", "period": "5y"})
     assert five_y["return_pct"] is None and five_y["excess_pts"] is None
+    _, ten_y = _call(ctx, "get_price_history", {"symbol": "RELIANCE", "period": "10y"})
+    assert ten_y["period"] == "10y" and ten_y["return_pct"] is None and ten_y["excess_pts"] is None
+    assert "does not cover the full 10y window" in ten_y["note"]
 
 
 def test_price_history_ytd_uses_last_session_on_or_before_jan_1_and_drawdown(tmp_path):
@@ -444,6 +447,7 @@ def test_step_label_copy():
     assert step_label("get_price_history", {"symbol": "TCS", "period": "1y"}) == "Reading TCS prices, 1 year"
     assert step_label("get_price_history", {"symbol": "RELIANCE", "period": "ytd"}) == "Reading RELIANCE prices, year to date"
     assert step_label("get_price_history", {"symbol": "nifty50", "period": "6m"}) == "Reading NIFTY 50 prices, 6 months"
+    assert step_label("get_price_history", {"symbol": "TCS", "period": "10y"}) == "Reading TCS prices, 10 years"
     assert step_label("find_securities", {"query": "hdfc"}) == 'Looking up "hdfc"'
     assert step_label("compare_stocks", {"symbols": ["reliance", "tcs"]}) == "Comparing RELIANCE, TCS"
     assert step_label("screen_stocks", {"sort_by": "ret_1d_pct"}) == "Screening the Nifty 50"

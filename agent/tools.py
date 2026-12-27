@@ -39,7 +39,7 @@ MAX_SCREEN_LIMIT = 10
 MAX_NEWS_LIMIT = 10
 MAX_NEWS_DAYS = 30
 
-Period = Literal["1m", "3m", "6m", "ytd", "1y", "3y", "5y"]
+Period = Literal["1m", "3m", "6m", "ytd", "1y", "3y", "5y", "10y"]
 SortField = Literal[
     "ret_1d_pct",
     "ret_1w_pct",
@@ -66,6 +66,7 @@ _PERIOD_LABELS: dict[str, str] = {
     "1y": "1 year",
     "3y": "3 years",
     "5y": "5 years",
+    "10y": "10 years",
 }
 _PERIOD_MONTHS: dict[str, int] = {
     "1m": 1,
@@ -74,6 +75,7 @@ _PERIOD_MONTHS: dict[str, int] = {
     "1y": 12,
     "3y": 36,
     "5y": 60,
+    "10y": 120,
 }
 
 
@@ -494,7 +496,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
 
     @tool
     def get_price_history(symbol: str, period: Period = "6m") -> str:
-        """Get return, high/low, drawdown, NIFTY 50 comparison, and up to 24 sampled points for an NSE symbol or 'nifty50' over period (1m, 3m, 6m, ytd, 1y, 3y, 5y). Prices are in rupees; null means FinAiMine has no value."""
+        """Get return, high/low, drawdown, NIFTY 50 comparison, and up to 24 sampled points for an NSE symbol or 'nifty50' over period (1m, 3m, 6m, ytd, 1y, 3y, 5y, 10y). Prices are in rupees; null means FinAiMine has no value."""
         is_nifty = _is_nifty_name(symbol)
         if is_nifty:
             nifty_hist = build_nifty_history(ctx.warehouse, None, None)
