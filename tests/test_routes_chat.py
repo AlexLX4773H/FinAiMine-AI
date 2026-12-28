@@ -812,8 +812,9 @@ def test_viewer_chat_turn_over_http_hides_predictions_and_wiki(tmp_path, wh_root
     events = parse_sse(resp.text)
     done = next(data for name, data in events if name == "done")["message"]
     assert all(src["table"] != "gold_predictions" for src in done["sources"])
-    assert all("gold_predictions" not in (step.get("source") or "") for step in done["steps"])
+    assert all("gold_prediction" not in (step.get("source") or "") for step in done["steps"])
     assert "search_workspace_wiki" not in fake.calls[0].tools
+    assert "get_predictions" not in fake.calls[0].tools
     sys_content = fake.calls[0].messages[0].content
     assert "search_workspace_wiki" not in sys_content
     assert "not available to this account" in sys_content
@@ -825,6 +826,12 @@ def test_viewer_chat_turn_over_http_hides_predictions_and_wiki(tmp_path, wh_root
         "baseline_return",
         "direction_accuracy",
         "gold_predictions",
+        "gold_prediction_guesses",
+        "gold_prediction_outcomes",
+        "gold_prediction_backtests",
+        "beats_always_up",
+        "always_up_pct",
+        '"forecasts"',
         '"model"',
     ):
         assert term not in tool_msg_text

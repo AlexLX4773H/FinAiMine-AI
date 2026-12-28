@@ -23,6 +23,7 @@ It is a FastAPI service with a LangGraph agent, and it has no pages of its own. 
 | **Comparisons** | "Compare HDFC Bank, ICICI Bank and SBI" (2 to 6 stocks) |
 | **Screening** | "Which stocks have delivery spikes and an RSI below 40?" |
 | **The market** | "What moved today?" |
+| **Model guesses** | "What's the 1-month guess for Reliance?" or "How often is the model right?" (when enabled for the account) |
 | **News** | "Any bearish news on Tata Motors this week?" |
 | **Mutual funds** | "Show three-year returns for the tracked funds" |
 | **Your watchlist** | "How is my watchlist doing?" |
@@ -32,7 +33,7 @@ It is told to follow a few rules:
 
 - look figures up instead of recalling them, and give the date they are from
 - say when a value isn't available, not guess
-- show model estimates alongside whether they beat the baseline (direction accuracy vs always up, error vs zero return) when available to the account (viewers do not see model predictions unless enabled in Data)
+- show model guesses with their period, direction, target date, and how the model did in past tests against always guessing up (marking 6M and 1Y as experimental, and never giving a probability) when available to the account (viewers do not see model predictions unless enabled in Data)
 - never recommend buying, selling or holding
 
 It can't see portfolios uploaded to the dashboard. Those stay in FinAiMine-Data's own database and are never passed to the model.

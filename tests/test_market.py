@@ -512,6 +512,12 @@ FORBIDDEN_PREDICTION_TERMS = (
     "baseline_return",
     "direction_accuracy",
     "gold_predictions",
+    "gold_prediction_guesses",
+    "gold_prediction_outcomes",
+    "gold_prediction_backtests",
+    "beats_always_up",
+    "always_up_pct",
+    '"forecasts"',
 )
 
 

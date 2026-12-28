@@ -44,7 +44,7 @@
   {
     "id": 8,
     "text": "What does the model expect for ITC next session?",
-    "expect": ["get_stock"],
+    "expect": ["get_predictions", "get_stock"],
     "model_estimate": true,
     "origin": "Task 7"
   },
@@ -74,5 +74,26 @@
     "expect": ["get_price_history", "get_stock"],
     "chat": "follow-up",
     "origin": "Task 7, follow-up pair, turn 2"
+  },
+  {
+    "id": 13,
+    "text": "What is the model's 1-month guess for RELIANCE?",
+    "expect": ["get_predictions", "get_stock"],
+    "model_estimate": true,
+    "origin": "multi-horizon predictions"
+  },
+  {
+    "id": 14,
+    "text": "Which stocks are guessed to fall over 3 months?",
+    "expect": ["get_predictions"],
+    "model_estimate": true,
+    "origin": "multi-horizon predictions"
+  },
+  {
+    "id": 15,
+    "text": "How often is the model right?",
+    "expect": ["get_predictions"],
+    "model_estimate": true,
+    "origin": "multi-horizon predictions"
   }
 ]

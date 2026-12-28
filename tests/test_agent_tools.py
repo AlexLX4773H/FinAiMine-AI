@@ -32,7 +32,7 @@ from tests.factories import (
 from tests.test_stocks import custom_world
 
 TODAY = date(2026, 12, 9)
-READER_TOOLS_SHA256 = "cbca93b36cf0f1cbe273fdf1a3960d4e4323ab08bb166a33f7c97e64b37ff8b4"
+READER_TOOLS_SHA256 = "b11ec50367a2e94a68b6eddcf2d6101efca358ab366240ad64f418751d2f32bb"
 FORBIDDEN_PREDICTION_TERMS = (
     "predicted_return",
     "implied_close",
@@ -40,6 +40,13 @@ FORBIDDEN_PREDICTION_TERMS = (
     "baseline_return",
     "direction_accuracy",
     "gold_predictions",
+    "gold_prediction_guesses",
+    "gold_prediction_outcomes",
+    "gold_prediction_backtests",
+    "past_test",
+    "always guessing up",
+    "get_predictions",
+    '"forecasts"',
 )
 
 
@@ -79,6 +86,7 @@ def test_make_tools_names_and_order(ctx):
         "compare_stocks",
         "screen_stocks",
         "get_market_overview",
+        "get_predictions",
         "get_news",
         "get_funds",
         "get_my_watchlist",
@@ -100,6 +108,7 @@ def test_every_tool_result_has_source_and_as_of(ctx):
         ("compare_stocks", {"symbols": ["RELIANCE", "TCS"]}),
         ("screen_stocks", {"sort_by": "ret_1d_pct", "order": "desc"}),
         ("get_market_overview", {}),
+        ("get_predictions", {"symbol": "RELIANCE"}),
         ("get_news", {"symbols": ["RELIANCE"]}),
         ("get_funds", {}),
         ("get_my_watchlist", {}),
@@ -126,7 +135,7 @@ def test_get_stock_matches_the_stock_page(ctx):
     _, data = _call(ctx, "get_stock", {"symbol": "reliance.ns"})
 
     expected = {
-        "source": detail.source,
+        "source": f"{detail.source},gold_prediction_guesses",
         "as_of": detail.as_of,
         "symbol": detail.symbol,
         "ticker": detail.ticker,
@@ -659,6 +668,7 @@ def test_viewer_runs_every_registered_tool_without_predictions_or_wiki(ctx):
     viewer_tools = make_tools(viewer_ctx)
     viewer_names = [t.name for t in viewer_tools]
     assert "search_workspace_wiki" not in viewer_names
+    assert "get_predictions" not in viewer_names
     assert set(viewer_names) == set(invocations)
     for t in viewer_tools:
         desc = t.description.lower()
@@ -673,22 +683,27 @@ def test_viewer_runs_every_registered_tool_without_predictions_or_wiki(ctx):
         viewer_raw_outputs.append(raw)
         data = json.loads(raw)
         _assert_no_model_key(data, t.name)
+        assert "forecasts" not in data, t.name
         src, _ = result_provenance(raw)
-        assert src is None or "gold_predictions" not in src, t.name
+        assert src is None or "gold_prediction" not in src, t.name
     # Also exercise get_stock on TCS (negative beating prediction in fixture).
     tcs_raw, tcs_data = _call(viewer_ctx, "get_stock", {"symbol": "TCS"})
     viewer_raw_outputs.append(tcs_raw)
     _assert_no_model_key(tcs_data, "get_stock(TCS)")
+    assert "forecasts" not in tcs_data
 
     combined_viewer = "\n".join(viewer_raw_outputs)
     for term in FORBIDDEN_PREDICTION_TERMS:
         assert term not in combined_viewer, f"Viewer tool output leaked {term!r}"
 
-    # Control: reader running the same tools DOES get every forbidden term (fixture beats baseline).
+    # Control: reader running the same tools (plus get_predictions) DOES get every forbidden term.
     reader_ctx = replace(ctx, role="reader", predictions=True)
     reader_by_name = _by_name(reader_ctx)
     assert "search_workspace_wiki" in reader_by_name
+    assert "get_predictions" in reader_by_name
     reader_raw_outputs = [reader_by_name[name].invoke(args) for name, args in invocations.items()]
+    reader_raw_outputs.append(reader_by_name["get_predictions"].invoke({}))
+    reader_raw_outputs.append(reader_by_name["get_predictions"].name)
     combined_reader = "\n".join(reader_raw_outputs)
     for term in FORBIDDEN_PREDICTION_TERMS:
         assert term in combined_reader, f"Control reader output missing {term!r}"
@@ -698,10 +713,12 @@ def test_viewer_with_predictions_enabled_still_has_no_wiki_tool(ctx):
     tools = make_tools(replace(ctx, role="viewer", predictions=True))
     names = [t.name for t in tools]
     assert "search_workspace_wiki" not in names
-    assert len(names) == 9
+    assert "get_predictions" in names
+    assert len(names) == 10
     by_name = {t.name: t for t in tools}
     stock_raw = by_name["get_stock"].invoke({"symbol": "RELIANCE"})
     assert "gold_predictions" in stock_raw
+    assert "gold_prediction_guesses" in stock_raw
     assert json.loads(stock_raw)["model"]["beats_baseline"] is True
 
 
@@ -709,6 +726,7 @@ def test_reader_with_predictions_disabled_keeps_wiki_tool_but_hides_predictions(
     tools = make_tools(replace(ctx, role="reader", predictions=False))
     names = [t.name for t in tools]
     assert "search_workspace_wiki" in names
+    assert "get_predictions" not in names
     assert len(names) == 10
     by_name = {t.name: t for t in tools}
     assert "model estimate" not in by_name["get_stock"].description.lower()

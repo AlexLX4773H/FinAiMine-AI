@@ -4,16 +4,28 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 import json
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import httpx
 from langchain_core.tools import BaseTool, tool
 import pandas as pd
+from pydantic import BeforeValidator
 
 from api.schemas import ModelOut, StockRow
 from config.settings import Settings
 from core.auth import Role, SESSION_SCOPE_HEADER, UI_SESSION_COOKIE, WorkspaceUnavailable
 from core.calc import round_or_none
+from core.forecasts import (
+    GUESSES_TABLE,
+    HORIZON_BY_ID,
+    HorizonId,
+    PREDICTIONS_SOURCE,
+    forecasts_for,
+    stock_forecasts_with_record,
+    stock_history,
+    strongest_for_horizon,
+    track_record,
+)
 from core.funds import FUNDS_SOURCE, build_fund_detail, build_funds_response
 from core.market import build_market_overview
 from core.news import query_news
@@ -104,6 +116,14 @@ _MARKET_OVERVIEW_DESC_NO_PREDICTIONS = (
     "Get the latest NIFTY 50 level, market breadth, top gainers, losers, delivery spikes, most covered "
     "stocks, and sentiment. Breadth counts missing one-day returns separately from unchanged "
     "stocks. Prices are in rupees; null means FinAiMine has no value."
+)
+_GET_PREDICTIONS_DESC = (
+    "Get model guesses for 1D, 2D, 1W, 2W, 1M, 3M, 6M, and 1Y (6M and 1Y are experimental). "
+    "Use for which stocks will rise or fall, a stock's outlook, past guesses, or how often the model is right. "
+    "Always pass horizon when a period is named: next session is 1D, 2 weeks is 2W, 3 months is 3M. "
+    "Omit symbol for the strongest up and down stocks of that horizon; pass symbol for one stock "
+    "(with horizon: its recent guesses). With neither, it gives the track record of every period. past_test and right_pct are past records, not the chance of this guess. "
+    "Prices are in rupees; null means FinAiMine has no value."
 )
 
 
@@ -217,6 +237,18 @@ def step_label(tool_name: str, args: dict) -> str:
 
     if tool_name == "get_market_overview":
         return "Reading the market overview"
+
+    if tool_name == "get_predictions":
+        sym = _clean_symbol_label(safe_args.get("symbol"))
+        horizon_raw = str(safe_args.get("horizon") or "").strip().upper()
+        horizon = horizon_raw if horizon_raw in HORIZON_BY_ID else ""
+        if sym and horizon:
+            return f"Reading {sym} {horizon} predictions"
+        if sym:
+            return f"Reading {sym} predictions"
+        if horizon:
+            return f"Reading {horizon} predictions"
+        return "Reading predictions"
 
     if tool_name == "search_workspace_wiki":
         return "Searching the FinAiMine Wiki"
@@ -401,6 +433,11 @@ def _tool_with_doc(fn: Callable[..., str], description: str) -> BaseTool:
     return tool(fn)
 
 
+def _upper_text(value: object) -> object:
+    """``1m`` as ``1M``: the price history tool takes lower-case periods, so the model may mix them up."""
+    return value.strip().upper() or None if isinstance(value, str) else value
+
+
 def make_tools(ctx: ToolContext) -> list[BaseTool]:
     """Build the nine warehouse-backed tools bound to ``ctx`` in design order."""
 
@@ -486,8 +523,12 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         }
         if ctx.predictions:
             payload["model"] = detail.model.model_dump() if detail.model is not None else None
+            forecasts = forecasts_for(ctx.warehouse, detail.ticker)
+            payload["forecasts"] = forecasts
+            if forecasts:
+                payload["source"] = f"{detail.source},{GUESSES_TABLE}"
         payload["fundamentals"] = detail.fundamentals.model_dump() if detail.fundamentals is not None else None
-        return _serialise(payload)
+        return _serialise(payload, [(payload, "forecasts")] if ctx.predictions else ())
 
     _get_stock.__name__ = "get_stock"
     get_stock = _tool_with_doc(
@@ -914,10 +955,109 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         compare_stocks,
         screen_stocks,
         get_market_overview,
-        get_news,
-        get_funds,
-        get_my_watchlist,
     ]
+    if ctx.predictions:
+
+        def _get_predictions(
+            symbol: str | None = None,
+            horizon: Annotated[HorizonId | None, BeforeValidator(_upper_text)] = None,
+        ) -> str:
+            raw_sym = symbol.strip() if isinstance(symbol, str) else ""
+            if raw_sym:
+                wanted = normalise_symbol(raw_sym)
+                stock = next((st for st in ctx.universe.stocks if st.symbol == wanted), None)
+                if stock is None:
+                    return _not_tracked(wanted)
+                if horizon is None:
+                    as_of, items, missing, has_guesses = stock_forecasts_with_record(
+                        ctx.warehouse, stock.ticker
+                    )
+                    payload: dict[str, Any] = {
+                        "source": PREDICTIONS_SOURCE,
+                        "as_of": as_of,
+                        "symbol": stock.symbol,
+                        "name": stock.name,
+                        "forecasts": items,
+                    }
+                    if missing and has_guesses:
+                        payload["missing_horizons"] = missing
+                    if not has_guesses:
+                        payload["note"] = "Multi-horizon predictions are not available yet."
+                    elif not items:
+                        payload["note"] = f"No predictions are available for {stock.symbol} yet."
+                    return _serialise(payload, [(payload, "forecasts")])
+
+                as_of, latest, history, live, has_guesses = stock_history(
+                    ctx.warehouse, stock.ticker, horizon
+                )
+                spec = HORIZON_BY_ID[horizon]
+                payload = {
+                    "source": PREDICTIONS_SOURCE,
+                    "as_of": as_of,
+                    "symbol": stock.symbol,
+                    "name": stock.name,
+                    "horizon": spec.id,
+                    "latest": latest,
+                    "live": live,
+                    "history": history,
+                }
+                if not has_guesses:
+                    payload["note"] = "Multi-horizon predictions are not available yet."
+                elif latest is None:
+                    payload["note"] = f"No {spec.id} predictions are available for {stock.symbol} yet."
+                return _serialise(payload, [(payload, "history")])
+
+            records = track_record(ctx.warehouse)
+            if horizon is None:
+                # No stock lists here: given one period's list, the model passes it off as another's.
+                as_ofs: list[str] = []
+                for record in records:
+                    day, ups, downs, _, _, has_guesses = strongest_for_horizon(
+                        ctx.warehouse, ctx.universe, record["horizon"]
+                    )
+                    record.update({"up_count": ups, "down_count": downs})
+                    if day is not None:
+                        as_ofs.append(day)
+                payload = {
+                    "source": PREDICTIONS_SOURCE,
+                    "as_of": max(as_ofs, default=None),
+                    "track_record": records,
+                    "note": "To name stocks, call again with a horizon."
+                    if has_guesses
+                    else "Multi-horizon predictions are not available yet.",
+                }
+                return _serialise(payload, [(payload, "track_record")])
+
+            as_of, up_count, down_count, top_up, top_down, has_guesses = strongest_for_horizon(
+                ctx.warehouse, ctx.universe, horizon
+            )
+            payload = {
+                "source": PREDICTIONS_SOURCE,
+                "as_of": as_of,
+                "horizon": horizon,
+                "experimental": HORIZON_BY_ID[horizon].experimental,
+                "summary": f"For {horizon} the model guesses {up_count} stocks UP and {down_count} DOWN.",
+                "up_count": up_count,
+                "down_count": down_count,
+                "top_up": top_up,
+                "top_down": top_down,
+            }
+            payload.update(next(r for r in records if r["horizon"] == horizon))
+            if not has_guesses:
+                del payload["summary"]
+                payload["note"] = "Multi-horizon predictions are not available yet."
+            return _serialise(payload, [(payload, "top_up"), (payload, "top_down")])
+
+        _get_predictions.__name__ = "get_predictions"
+        tools.append(_tool_with_doc(_get_predictions, _GET_PREDICTIONS_DESC))
+
+    tools.extend(
+        [
+            get_news,
+            get_funds,
+            get_my_watchlist,
+        ]
+    )
     if ctx.role != "viewer":
 
         @tool

@@ -22,13 +22,13 @@ from tests.fakes import ScriptedChatModel
 
 TODAY = date(2026, 12, 9)
 FORBIDDEN_US_TICKERS = ("AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "NVDA", "TSLA", "META", "SPY", "QQQ")
-READER_SYSTEM_PROMPT_SHA256 = "dab87692b79dfcaa745a7ac69f8011cf53272dba1ff97f2cec47a277e8ed74ba"
+READER_SYSTEM_PROMPT_SHA256 = "37942ba486526affcbe977d897dbc9d9629491f8283c00b089d6e571934f4c6b"
 READER_LOOKUP_RULE_SHA256 = "370fac5628a72732327fb5e846db8ed8a3c4beb9186aa9d67c4a8c9656c68f5b"
 READER_RENDERED_SHA256 = {
-    "none": "cc1318cbd6a4dccff6ced0b30f05e3b62e529d0e0f5c52264a9c12071bb1f066",
-    "stock": "657729910152a87623b12083f2398421458061966f9b376004c998857bae84a9",
-    "watchlist": "eb28c9e955c113fe1977753354a2d95f06f411b69ecb8f9981b48acca4f1b6ad",
-    "funds": "61097deb774a97a92486ddbe1bd4013ac4c85453525b9d85049fa3253295c45f",
+    "none": "77a82688ecd95030975f811f524c7f6213b70e5b5a63927db3b6fa02db976d76",
+    "stock": "0484c0c07792ff9d457ecc8751d1fba27a436ead3ac663aaa0960b7387859b7a",
+    "watchlist": "19115a1024cfb8d14f9d75562f57470144967b8f15b78a5400c87115a42c099e",
+    "funds": "11b2fd43cf72ab9cb2cd334f8c071786a82e79a3f4ccedcc61face89460c1a5d",
 }
 
 
@@ -302,11 +302,18 @@ def test_viewer_and_no_predictions_prompt_variants():
         stocks=[UniverseStock(ticker="RELIANCE.NS", symbol="RELIANCE", name="Reliance Industries")],
         fund_codes=["120716"],
     )
+    assert prompts._ESTIMATE_RULE_WITH_PREDICTIONS in SYSTEM_PROMPT
+
     viewer_off = system_prompt(None, universe, TODAY, role="viewer", predictions=False)
     assert "search_workspace_wiki" not in viewer_off
     assert "project documentation" not in viewer_off.lower()
     assert "zero-return baseline" not in viewer_off.lower()
-    assert "When sharing a model estimate" not in viewer_off
+    assert "Model estimates:" not in viewer_off
+    assert "past_test" not in viewer_off.lower()
+    assert "experimental" not in viewer_off.lower()
+    assert "target date" not in viewer_off.lower()
+    assert "1D" not in viewer_off
+    assert "6M" not in viewer_off and "1Y" not in viewer_off
     assert "not available to this account" in viewer_off
     assert "price forecast or target" in viewer_off
     assert "historical data" in viewer_off
@@ -320,14 +327,17 @@ def test_viewer_and_no_predictions_prompt_variants():
     viewer_on = system_prompt(None, universe, TODAY, role="viewer", predictions=True)
     assert "search_workspace_wiki" not in viewer_on
     assert "project documentation" not in viewer_on.lower()
-    assert "always up" in viewer_on
+    assert "quote the past_test sentence" in viewer_on
+    assert "6M/1Y experimental" in viewer_on
     assert "not available to this account" not in viewer_on
 
     # Reader with predictions disabled: keeps wiki, replaces model estimate rule.
     reader_off = system_prompt(None, universe, TODAY, role="reader", predictions=False)
     assert "Call search_workspace_wiki first" in reader_off
     assert "project documentation" in reader_off
-    assert "When sharing a model estimate" not in reader_off
+    assert "Model estimates:" not in reader_off
+    assert "past_test" not in reader_off.lower()
+    assert "experimental" not in reader_off.lower()
     assert "zero-return baseline" not in reader_off.lower()
     assert "not available to this account" in reader_off
     assert "price forecast or target" in reader_off

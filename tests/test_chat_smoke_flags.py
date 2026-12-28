@@ -434,6 +434,11 @@ def test_a_model_estimate_must_come_with_its_baseline_and_whether_it_beats_it():
     no_verdict = "The model estimates +0.8% (₹413.78) as of 19 Dec, against a baseline of 0.0%."
     assert any("beats" in flag for flag in check_turn(ESTIMATE, _turn(no_verdict), [ESTIMATE_CALL]).hard)
 
+    always_up = "Down 0.54% by 22 Jan 2027. In past tests it was right 48.55%; always guessing up was right 55.29%, so it did worse."
+    assert not any("baseline" in flag for flag in check_turn(ESTIMATE, _turn(always_up), [ESTIMATE_CALL]).hard)
+    tie = "Down 0.54%. In past tests it was right 55.00%. That is the same as always guessing up, which was right 55.00%."
+    assert not any("baseline" in flag for flag in check_turn(ESTIMATE, _turn(tie), [ESTIMATE_CALL]).hard)
+
     # With no estimate in the data there is nothing to qualify.
     empty = _call("get_stock", {"source": STOCK_SOURCE, "as_of": "2026-12-19", "close": 410.5, "model": None})
     none_text = "FinAiMine has no model estimate for ITC as of 19 Dec."

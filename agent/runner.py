@@ -229,10 +229,21 @@ def _message_has_wiki(msg: MessageRecord) -> bool:
     return any(isinstance(step, dict) and step.get("tool") == "search_workspace_wiki" for step in msg.steps)
 
 
+_PREDICTION_HISTORY_TABLES = (
+    "gold_predictions",
+    "gold_prediction_guesses",
+    "gold_prediction_outcomes",
+    "gold_prediction_backtests",
+)
+
+
 def _hidden_from_history(msg: MessageRecord, *, role: Role, predictions: bool) -> bool:
     if msg.role != "assistant":
         return False
-    if not predictions and _message_has_source(msg, "gold_predictions"):
+    if not predictions and (
+        any(_message_has_source(msg, table) for table in _PREDICTION_HISTORY_TABLES)
+        or any(isinstance(step, dict) and step.get("tool") == "get_predictions" for step in msg.steps)
+    ):
         return True
     if role == "viewer" and _message_has_wiki(msg):
         return True

@@ -203,7 +203,10 @@ def test_event_order_for_a_tool_answer(tmp_path, settings, wh_root, config_root)
     }
     assert step_done["id"] == "call_rel"
     assert step_done["state"] == "done"
-    assert step_done["source"] == "gold_stock_features,gold_sentiment_agg,gold_predictions,silver_fundamentals"
+    assert step_done["source"] == (
+        "gold_stock_features,gold_sentiment_agg,gold_predictions,"
+        "silver_fundamentals,gold_prediction_guesses"
+    )
     assert step_done["as_of"] == "2026-12-09"
 
     done_msg = events[-1].data["message"]
@@ -283,6 +286,7 @@ def test_sources_are_deduplicated_in_first_seen_order(tmp_path, settings, wh_roo
         {"table": "gold_sentiment_agg", "as_of": "2026-12-09"},
         {"table": "gold_predictions", "as_of": "2026-12-09"},
         {"table": "silver_fundamentals", "as_of": "2026-12-09"},
+        {"table": "gold_prediction_guesses", "as_of": "2026-12-09"},
         {"table": "silver_news", "as_of": "2026-12-09"},
     ]
     done_msg = events[-1].data["message"]
@@ -1562,6 +1566,12 @@ FORBIDDEN_PREDICTION_TERMS = (
     "baseline_return",
     "direction_accuracy",
     "gold_predictions",
+    "gold_prediction_guesses",
+    "gold_prediction_outcomes",
+    "gold_prediction_backtests",
+    "beats_always_up",
+    "always_up_pct",
+    '"forecasts"',
 )
 
 
@@ -1725,3 +1735,49 @@ def test_build_history_filters_predictions_and_wiki_by_role_and_flag(tmp_path, s
     assert "a-pred-step-only-secret" in joined_reader_on
     assert "a-wiki-secret" in joined_reader_on
     assert "a-wiki-step-only-secret" in joined_reader_on
+
+
+def test_build_history_filters_multi_horizon_prediction_turns(tmp_path):
+    store = ChatStore(tmp_path / "chat.db")
+    sess = store.create_session("alex", None)
+    store.add_message("alex", sess.id, role="user", text="q-plain")
+    store.add_message(
+        "alex",
+        sess.id,
+        role="assistant",
+        text="a-plain",
+        steps=[{"id": "1", "tool": "get_price_history", "label": "Reading RELIANCE prices", "state": "done",
+                "source": "gold_stock_features", "as_of": "2026-12-09"}],
+        sources=[{"table": "gold_stock_features", "as_of": "2026-12-09"}],
+    )
+    store.add_message("alex", sess.id, role="user", text="q-multi-src")
+    store.add_message(
+        "alex",
+        sess.id,
+        role="assistant",
+        text="a-multi-src-secret",
+        steps=[{"id": "2", "tool": "get_stock", "label": "Reading RELIANCE", "state": "done",
+                "source": "gold_stock_features,gold_prediction_guesses", "as_of": "2026-12-09"}],
+        sources=[{"table": "gold_prediction_guesses", "as_of": "2026-12-09"}],
+    )
+    store.add_message("alex", sess.id, role="user", text="q-multi-step")
+    store.add_message(
+        "alex",
+        sess.id,
+        role="assistant",
+        text="a-multi-step-secret",
+        steps=[{"id": "3", "tool": "get_predictions", "label": "Reading RELIANCE 1M predictions", "state": "done",
+                "source": None, "as_of": None}],
+        sources=[],
+    )
+    current = store.add_message("alex", sess.id, role="user", text="follow-up")
+
+    off = "\n".join(m.content for m in _build_history(store, "alex", sess.id, current.id, role="reader", predictions=False))
+    assert "a-plain" in off
+    assert "a-multi-src-secret" not in off
+    assert "a-multi-step-secret" not in off
+
+    on = "\n".join(m.content for m in _build_history(store, "alex", sess.id, current.id, role="reader", predictions=True))
+    assert "a-plain" in on
+    assert "a-multi-src-secret" in on
+    assert "a-multi-step-secret" in on

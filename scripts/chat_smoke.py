@@ -545,9 +545,11 @@ _NOT_TRACKED_RE = re.compile(
     re.IGNORECASE,
 )
 _CONFIDENCE_RE = re.compile(r"\bconfidence\b", re.IGNORECASE)
-_BASELINE_RE = re.compile(r"baseline|zero[- ]return|no[- ]change", re.IGNORECASE)
+_BASELINE_RE = re.compile(
+    r"baseline|zero[- ]return|no[- ]change|always[- ](?:guessing[- ])?[\"'“‘]?up|guess\w*\s+[\"'“‘]?up\b[\"'”’]?\s*(?:every|\()", re.IGNORECASE
+)
 _BEATS_RE = re.compile(
-    r"\bbeat|outperform|underperform|better than|worse than|no better|fall[s]? short of|ahead of|behind the", re.IGNORECASE
+    r"\bbeat|did (?:better|worse|the same)|outperform|underperform|better than|worse than|same as|lower than|higher than|no better|fall[s]? short of|ahead of|behind the", re.IGNORECASE
 )
 _THINK_RE = re.compile(r"</?think>", re.IGNORECASE)
 
