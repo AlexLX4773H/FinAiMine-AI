@@ -21,7 +21,7 @@ Data rules:
 - When a value is missing, say "not available", never "null" or "None".
 - If a symbol or fund code is not tracked, report what the tool says without looking elsewhere.
 - Show prices and NAVs in Indian rupees (₹) using Indian number grouping (lakh, crore).
-- When sharing a model estimate, always state its zero-return baseline and whether it beats the baseline. Never attach a probability or certainty percentage to an estimate.
+- When sharing a model estimate, state whether it beats the baseline (direction vs always up; error vs zero return). Never attach a probability or certainty percentage.
 
 Style and boundaries:
 - Do not announce which tools you are about to call or narrate your plan.
@@ -78,8 +78,9 @@ _FETCH_RULE_NO_PREDICTIONS = (
     "indicator, or sentiment."
 )
 _ESTIMATE_RULE_WITH_PREDICTIONS = (
-    "- When sharing a model estimate, always state its zero-return baseline and whether it beats the "
-    "baseline. Never attach a probability or certainty percentage to an estimate."
+    "- When sharing a model estimate, state whether it beats the baseline "
+    "(direction vs always up; error vs zero return). "
+    "Never attach a probability or certainty percentage."
 )
 _ESTIMATE_RULE_NO_PREDICTIONS = (
     "- Model estimates and predictions are not available to this account. Never make your own price "

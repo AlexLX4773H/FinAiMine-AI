@@ -165,7 +165,7 @@ def _model_block(t: Snapshot, uni: Universe) -> OverviewModel:
         TopEstimate(
             symbol=st.symbol, name=st.name, predicted_return_pct=m.predicted_return_pct, implied_close=m.implied_close
         )
-        for st, m in beating
+        for st, m in eligible
     ]
     return OverviewModel(
         as_of_date=max((m.as_of_date for _, m in eligible), default=None),

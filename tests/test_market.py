@@ -109,7 +109,7 @@ def test_model_rows_and_top_lists(client):
     assert model["baseline_direction_accuracy_pct"] == 50.3
 
 
-def test_model_top_lists_empty_when_none_beat(tmp_path):
+def test_model_top_lists_include_all_eligible_when_none_beat(tmp_path):
     rows = [
         prediction(ticker="RELIANCE.NS", beats_baseline=False),
         prediction(ticker="TCS.NS", predicted_return=-0.02, beats_baseline=False),
@@ -121,7 +121,8 @@ def test_model_top_lists_empty_when_none_beat(tmp_path):
         gold_predictions=(rows, PREDICTIONS_SCHEMA),
     )
     model = build_market_overview(wh, uni, settings).model
-    assert model.top_up == [] and model.top_down == []
+    assert [t.symbol for t in model.top_up] == ["RELIANCE"]
+    assert [t.symbol for t in model.top_down] == ["TCS"]
     assert model.rows_beating == 0 and model.rows_total == 2
 
 
@@ -351,7 +352,7 @@ def test_model_block_uses_the_one_strict_model_rule_and_beating_rows_only(tmp_pa
         p("M2", 0.01, 0.60),
         p("M3", -0.03, 0.70),
         p("M4", -0.01, None),  # no accuracy: left out of the median, still a model
-        p("M5", 0.09, 0.80, beats_baseline=False, as_of_date="2026-12-08"),  # counts, but never in a top list
+        p("M5", 0.09, 0.80, beats_baseline=False, as_of_date="2026-12-08"),  # included in top lists from all eligible
         p("M6", 0.05, 0.10, baseline_return=None, as_of_date="2026-12-11"),  # not eligible at all
         p("M7", 0.0, 0.55),  # beats the baseline with an estimate of exactly 0: in neither list
     ]
@@ -368,7 +369,7 @@ def test_model_block_uses_the_one_strict_model_rule_and_beating_rows_only(tmp_pa
     assert model.as_of_date == "2026-12-09"  # M6's later date does not count
     assert model.test_direction_accuracy_pct == 60.0  # median of 50, 60, 70, 80, 55 (M4's null is skipped)
     assert model.baseline_direction_accuracy_pct is None
-    assert [t.symbol for t in model.top_up] == ["M1", "M2"]
+    assert [t.symbol for t in model.top_up] == ["M5", "M1", "M2"]
     assert [t.symbol for t in model.top_down] == ["M3", "M4"]  # most negative first
 
 

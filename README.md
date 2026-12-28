@@ -32,7 +32,7 @@ It is told to follow a few rules:
 
 - look figures up instead of recalling them, and give the date they are from
 - say when a value isn't available, not guess
-- show model estimates next to their zero-return baseline when available to the account (viewers do not see model predictions unless enabled in Data)
+- show model estimates alongside whether they beat the baseline (direction accuracy vs always up, error vs zero return) when available to the account (viewers do not see model predictions unless enabled in Data)
 - never recommend buying, selling or holding
 
 It can't see portfolios uploaded to the dashboard. Those stay in FinAiMine-Data's own database and are never passed to the model.

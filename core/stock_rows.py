@@ -288,7 +288,11 @@ def _latest_prediction(t: Snapshot, ticker: str) -> pd.Series | None:
     if frame is None:
         return None
     dated_rows = frame.dropna(subset=["as_of_date"])
-    return None if dated_rows.empty else dated_rows.sort_values("as_of_date").iloc[-1]
+    if dated_rows.empty:
+        return None
+    # Two model versions can hold a row for the same day: the one issued last is the current one.
+    order = [c for c in ("as_of_date", "_predicted_at") if c in dated_rows.columns]
+    return dated_rows.sort_values(order, na_position="first").iloc[-1]
 
 
 def model_for(t: Snapshot, ticker: str) -> ModelOut | None:

@@ -1,5 +1,6 @@
 import dataclasses
 import json
+from types import SimpleNamespace
 
 import pandas as pd
 import pyarrow as pa
@@ -477,3 +478,14 @@ def test_snapshot_and_views_are_built_once_per_table_version(monkeypatch, settin
     )
     assert build_stocks_response(wh, uni, settings).as_of == "2026-12-10"
     assert (len(snapshots), len(views)) == (2, 3)  # the table moved: both rebuilt
+
+
+@pytest.mark.parametrize("newest_first", [True, False])
+def test_the_version_issued_last_wins_when_two_share_a_day(newest_first):
+    rows = [
+        prediction(model_version="3.0", predicted_return=-0.01, _predicted_at="2026-12-28T06:02:55+00:00"),
+        prediction(model_version="v2.0-return-gb", predicted_return=0.02, _predicted_at="2026-12-27T17:03:41+00:00"),
+    ]
+    frame = pd.DataFrame(rows if newest_first else rows[::-1])
+    model = stock_rows.model_for(SimpleNamespace(predictions={"RELIANCE.NS": frame}), "RELIANCE.NS")
+    assert model.model_version == "3.0" and model.predicted_return_pct == -1.0

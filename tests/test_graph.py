@@ -22,13 +22,13 @@ from tests.fakes import ScriptedChatModel
 
 TODAY = date(2026, 12, 9)
 FORBIDDEN_US_TICKERS = ("AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "NVDA", "TSLA", "META", "SPY", "QQQ")
-READER_SYSTEM_PROMPT_SHA256 = "bb9bab86a9f149dc8345d5bdd8e5bd9d1f9ba318052decfcb3d2312318212967"
+READER_SYSTEM_PROMPT_SHA256 = "dab87692b79dfcaa745a7ac69f8011cf53272dba1ff97f2cec47a277e8ed74ba"
 READER_LOOKUP_RULE_SHA256 = "370fac5628a72732327fb5e846db8ed8a3c4beb9186aa9d67c4a8c9656c68f5b"
 READER_RENDERED_SHA256 = {
-    "none": "27966e9a333097d8b7ef646e958cc585ed4b90081f68f169ad0fc169ddea6da3",
-    "stock": "11b7b2d04976a6ad32c7335c8262fbefb7528d66500ee41a64fb8fe9f93ebdd8",
-    "watchlist": "cab5a870fe9dad0fdd8cc5a66e8ec8a1882ed1d9827ff655f4bcaba81b27b375",
-    "funds": "591cdc75b8acf8d4ebdbd02c0ddffa0ef3b6a811286479eedd86a3c55d1b5d26",
+    "none": "cc1318cbd6a4dccff6ced0b30f05e3b62e529d0e0f5c52264a9c12071bb1f066",
+    "stock": "657729910152a87623b12083f2398421458061966f9b376004c998857bae84a9",
+    "watchlist": "eb28c9e955c113fe1977753354a2d95f06f411b69ecb8f9981b48acca4f1b6ad",
+    "funds": "61097deb774a97a92486ddbe1bd4013ac4c85453525b9d85049fa3253295c45f",
 }
 
 
@@ -320,7 +320,7 @@ def test_viewer_and_no_predictions_prompt_variants():
     viewer_on = system_prompt(None, universe, TODAY, role="viewer", predictions=True)
     assert "search_workspace_wiki" not in viewer_on
     assert "project documentation" not in viewer_on.lower()
-    assert "When sharing a model estimate, always state its zero-return baseline" in viewer_on
+    assert "always up" in viewer_on
     assert "not available to this account" not in viewer_on
 
     # Reader with predictions disabled: keeps wiki, replaces model estimate rule.
