@@ -14,7 +14,7 @@ from pydantic import BeforeValidator
 from api.schemas import ModelOut, StockRow
 from config.settings import Settings
 from core.auth import Role, SESSION_SCOPE_HEADER, UI_SESSION_COOKIE, WorkspaceUnavailable
-from core.calc import round_or_none
+from core.calc import round_or_none, rupees_text
 from core.forecasts import (
     GUESSES_TABLE,
     HORIZON_BY_ID,
@@ -311,7 +311,7 @@ def _row_summary(row: StockRow, model: ModelOut | None, *, include_predictions: 
     summary.update(
         {
             "pe": row.pe,
-            "market_cap": row.market_cap,
+            "market_cap": rupees_text(row.market_cap),
             "volatility_20d_pct": row.volatility_20d_pct,
             "pos_52w": row.pos_52w,
             "above_sma_200": row.above_sma_200,
@@ -445,6 +445,9 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
     def find_securities(query: str) -> str:
         """Search tracked NSE stocks, mutual funds, and NIFTY 50 by symbol, code, or name prefix. Prices are in rupees; null means FinAiMine has no value."""
         resp = search(ctx.warehouse, ctx.universe, ctx.settings, query)
+        if len(resp.results) == 1 and resp.results[0].kind == "stock":
+            # Given only a name and a price, the model fills in market cap and the like from memory.
+            return _get_stock(resp.results[0].id)
         snap = load_snapshot(ctx.warehouse)
         funds_resp = build_funds_response(ctx.warehouse, ctx.universe)
 
@@ -468,6 +471,8 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             "query": query.strip(),
             "results": [item.model_dump() for item in resp.results],
         }
+        if resp.results:
+            payload["note"] = "This only identifies securities. Before stating any other figure, call get_stock or get_funds."
         return _serialise(payload, [(payload, "results")])
 
     def _get_stock(symbol: str) -> str:
@@ -527,7 +532,10 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             payload["forecasts"] = forecasts
             if forecasts:
                 payload["source"] = f"{detail.source},{GUESSES_TABLE}"
-        payload["fundamentals"] = detail.fundamentals.model_dump() if detail.fundamentals is not None else None
+        fundamentals = detail.fundamentals.model_dump() if detail.fundamentals is not None else None
+        if fundamentals is not None:
+            fundamentals.update({key: rupees_text(fundamentals[key]) for key in ("market_cap", "revenue", "net_income")})
+        payload["fundamentals"] = fundamentals
         return _serialise(payload, [(payload, "forecasts")] if ctx.predictions else ())
 
     _get_stock.__name__ = "get_stock"

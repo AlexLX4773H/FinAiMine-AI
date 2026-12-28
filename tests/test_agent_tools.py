@@ -18,6 +18,7 @@ from agent.tools import (
     step_label,
 )
 from config.settings import load_settings
+from core.calc import rupees_text
 from core.funds import build_fund_detail, build_funds_response
 from core.market import build_market_overview
 from core.state_store import StateStore
@@ -126,6 +127,16 @@ def test_every_tool_result_has_source_and_as_of(ctx):
     assert result_provenance('{"error": "missing", "source": null, "as_of": null}') == (None, None)
 
 
+def test_a_search_that_finds_one_stock_returns_its_details(ctx):
+    raw, _ = _call(ctx, "find_securities", {"query": "Reliance Industries"})
+    assert raw == _call(ctx, "get_stock", {"symbol": "RELIANCE"})[0]
+
+    _, several = _call(ctx, "find_securities", {"query": "nifty"})
+    assert "get_stock" in several["note"] and several["results"]
+    _, none = _call(ctx, "find_securities", {"query": "zzzz"})
+    assert none["results"] == [] and "note" not in none
+
+
 def test_get_stock_matches_the_stock_page(ctx):
     detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, "RELIANCE")
     assert detail is not None
@@ -133,6 +144,11 @@ def test_get_stock_matches_the_stock_page(ctx):
         r for r in build_stocks_response(ctx.warehouse, ctx.universe, ctx.settings).stocks if r.symbol == "RELIANCE"
     )
     _, data = _call(ctx, "get_stock", {"symbol": "reliance.ns"})
+
+    assert detail.fundamentals is not None
+    fundamentals = detail.fundamentals.model_dump()
+    fundamentals.update({key: rupees_text(fundamentals[key]) for key in ("market_cap", "revenue", "net_income")})
+    assert fundamentals["market_cap"] == "₹19,80,000 crore"
 
     expected = {
         "source": f"{detail.source},gold_prediction_guesses",
@@ -166,7 +182,7 @@ def test_get_stock_matches_the_stock_page(ctx):
         "sma_200": detail.technicals.sma_200,
         "atr_14": detail.technicals.atr_14,
         "model": detail.model.model_dump() if detail.model is not None else None,
-        "fundamentals": detail.fundamentals.model_dump() if detail.fundamentals is not None else None,
+        "fundamentals": fundamentals,
         "ret_1w_pct": row.ret_1w_pct,
         "ret_1m_pct": row.ret_1m_pct,
         "ret_1y_pct": row.ret_1y_pct,

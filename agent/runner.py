@@ -16,12 +16,13 @@ from langchain_core.tools import BaseTool
 import ollama
 
 from agent.gate import RunGate, Ticket
-from agent.graph import MAX_TOOL_ROUNDS, build_graph
+from agent.graph import MAX_TOOL_ROUNDS, ThinkFilter, build_graph, visible_text
 from agent.llm import ModelStatus
 from agent.tools import ToolContext, make_tools, result_provenance, step_label
 from config.settings import Settings
 from core.auth import Role
 from core.chat_store import ChatStore, MessageRecord
+from core.chat_visibility import message_has_source, message_used_tool, prediction_answer_ids
 from core.chat_wire import message_wire
 from core.stock_rows import normalise_symbol
 from core.wiki import WIKI_SOURCE
@@ -44,9 +45,6 @@ MODEL_UNAVAILABLE_MESSAGE = (
 )
 TIMEOUT_MESSAGE = "The answer took too long and was stopped."
 INTERNAL_MESSAGE = "Something went wrong. Try again."
-
-_OPEN_THINK = "<think>"
-_CLOSE_THINK = "</think>"
 
 
 @dataclass(frozen=True)
@@ -83,76 +81,9 @@ class _TurnState:
     rounds_after_human: int = 0
     round_token_start: int = 0
     writing_emitted: bool = False
-    think_filter: "_ThinkFilter" = field(default_factory=lambda: _ThinkFilter())
+    think_filter: ThinkFilter = field(default_factory=ThinkFilter)
+    last_msg_id: str | None = None
     producer: asyncio.Task[None] | None = None
-
-
-class _ThinkFilter:
-    """Stateful filter stripping ``<think>...</think>`` spans, including tags split across chunks."""
-
-    def __init__(self) -> None:
-        self._in_think = False
-        self._buf = ""
-
-    def feed(self, chunk: str) -> tuple[str, bool]:
-        """Consume ``chunk`` and return ``(visible_text, orphan_close)``.
-
-        When ``</think>`` arrives while not inside a think span (e.g. Qwen3 opened ``<think>``
-        inside the prompt), any text gathered earlier in this call is discarded and ``orphan_close``
-        is ``True`` so the caller can drop earlier text from the same model round.
-        """
-        self._buf += chunk
-        out: list[str] = []
-        orphan_close = False
-        while self._buf:
-            if not self._in_think:
-                open_idx = self._buf.find(_OPEN_THINK)
-                close_idx = self._buf.find(_CLOSE_THINK)
-                if close_idx != -1 and (open_idx == -1 or close_idx < open_idx):
-                    out.clear()
-                    orphan_close = True
-                    self._buf = self._buf[close_idx + len(_CLOSE_THINK) :]
-                    continue
-                if open_idx != -1:
-                    if open_idx > 0:
-                        out.append(self._buf[:open_idx])
-                    self._buf = self._buf[open_idx + len(_OPEN_THINK) :]
-                    self._in_think = True
-                    continue
-                tail_idx = self._buf.rfind("<")
-                if tail_idx != -1:
-                    tail = self._buf[tail_idx:]
-                    if _OPEN_THINK.startswith(tail) or _CLOSE_THINK.startswith(tail):
-                        if tail_idx > 0:
-                            out.append(self._buf[:tail_idx])
-                        self._buf = tail
-                        break
-                out.append(self._buf)
-                self._buf = ""
-                break
-
-            idx = self._buf.find(_CLOSE_THINK)
-            if idx != -1:
-                self._buf = self._buf[idx + len(_CLOSE_THINK) :]
-                self._in_think = False
-                continue
-            tail_idx = self._buf.rfind("<")
-            if tail_idx != -1 and _CLOSE_THINK.startswith(self._buf[tail_idx:]):
-                self._buf = self._buf[tail_idx:]
-                break
-            self._buf = ""
-            break
-        return "".join(out), orphan_close
-
-    def flush(self) -> str:
-        """Flush buffered text at a round/stream boundary, discarding any unclosed ``<think>``."""
-        if self._in_think:
-            self._buf = ""
-            self._in_think = False
-            return ""
-        text = self._buf
-        self._buf = ""
-        return text
 
 
 def make_title(text: str) -> str:
@@ -210,44 +141,11 @@ def _stock_context_symbol(context: dict | None) -> str | None:
     return normalise_symbol(raw)
 
 
-def _message_has_source(msg: MessageRecord, table: str) -> bool:
-    for ref in msg.sources:
-        if isinstance(ref, dict) and ref.get("table") == table:
-            return True
-    for step in msg.steps:
-        if not isinstance(step, dict):
-            continue
-        src = step.get("source")
-        if isinstance(src, str) and table in {part.strip() for part in src.split(",")}:
-            return True
-    return False
+_WIKI_SOURCES = frozenset({WIKI_SOURCE})
 
 
 def _message_has_wiki(msg: MessageRecord) -> bool:
-    if _message_has_source(msg, WIKI_SOURCE):
-        return True
-    return any(isinstance(step, dict) and step.get("tool") == "search_workspace_wiki" for step in msg.steps)
-
-
-_PREDICTION_HISTORY_TABLES = (
-    "gold_predictions",
-    "gold_prediction_guesses",
-    "gold_prediction_outcomes",
-    "gold_prediction_backtests",
-)
-
-
-def _hidden_from_history(msg: MessageRecord, *, role: Role, predictions: bool) -> bool:
-    if msg.role != "assistant":
-        return False
-    if not predictions and (
-        any(_message_has_source(msg, table) for table in _PREDICTION_HISTORY_TABLES)
-        or any(isinstance(step, dict) and step.get("tool") == "get_predictions" for step in msg.steps)
-    ):
-        return True
-    if role == "viewer" and _message_has_wiki(msg):
-        return True
-    return False
+    return message_has_source(msg, _WIKI_SOURCES) or message_used_tool(msg, "search_workspace_wiki")
 
 
 def _build_history(
@@ -259,11 +157,11 @@ def _build_history(
     role: Role,
     predictions: bool,
 ) -> list[BaseMessage]:
-    prior = [
-        m
-        for m in store.messages(username, session_id)
-        if m.id != exclude_message_id and not _hidden_from_history(m, role=role, predictions=predictions)
-    ][-HISTORY_LIMIT:]
+    saved = store.messages(username, session_id)
+    hidden = set() if predictions else prediction_answer_ids(saved)
+    if role == "viewer":
+        hidden |= {m.id for m in saved if m.role == "assistant" and _message_has_wiki(m)}
+    prior = [m for m in saved if m.id != exclude_message_id and m.id not in hidden][-HISTORY_LIMIT:]
     messages: list[BaseMessage] = []
     for msg in prior:
         body = msg.text[:HISTORY_TEXT_CHARS]
@@ -697,6 +595,14 @@ class TurnRunner:
         events: list[ChatEvent] = []
         active = False
 
+        # A retry inside the agent node starts a new LLM run id; flush so an unclosed <think>
+        # from the discarded attempt cannot swallow the retry's visible text.
+        msg_id = msg.id
+        if msg_id and state.last_msg_id is not None and msg_id != state.last_msg_id:
+            events.extend(self._flush_tokens(state))
+        if msg_id:
+            state.last_msg_id = msg_id
+
         reasoning = msg.additional_kwargs.get("reasoning_content")
         if isinstance(reasoning, str) and reasoning:
             active = True
@@ -740,8 +646,17 @@ class TurnRunner:
         self, node_msgs: list[Any], state: _TurnState
     ) -> list[ChatEvent]:
         events = self._flush_tokens(state)
+        state.last_msg_id = None
         for ai_msg in node_msgs:
-            if not isinstance(ai_msg, AIMessage) or not ai_msg.tool_calls:
+            if not isinstance(ai_msg, AIMessage):
+                continue
+            if not ai_msg.tool_calls:
+                # Fallback answers returned directly by the graph node are not streamed as chunks.
+                if not "".join(state.tokens[state.round_token_start :]).strip():
+                    content = ai_msg.content if isinstance(ai_msg.content, str) else ""
+                    text = content if self._settings.ollama_think else visible_text(content)
+                    if text.strip():
+                        events.extend(self._emit_token_text(text, state))
                 continue
             state.rounds_after_human += 1
             if state.rounds_after_human > MAX_TOOL_ROUNDS:
@@ -836,4 +751,5 @@ class TurnRunner:
             sources=sources,
             elapsed_ms=elapsed_ms,
             message_id=assistant_id,
+            predictions=req.predictions,
         )

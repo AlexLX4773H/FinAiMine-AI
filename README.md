@@ -52,7 +52,7 @@ flowchart LR
 ```
 
 - **The warehouse is mounted read-only.** The assistant can't change your market data.
-- **Data checks every sign-in**, so there are no separate accounts here. Roles (`viewer` < `reader` < `writer` < `contributor` < `admin`) and the `predictions` flag from `/ui/whoami` are enforced by this service on both HTTP routes and assistant tools. Every `viewer` (including self-registered accounts) keeps the dashboard assistant; `viewer` accounts cannot access the Wiki or workspace assistant.
+- **Data checks every sign-in**, so there are no separate accounts here. Roles (`viewer` < `reader` < `writer` < `contributor` < `admin`) and the `predictions` flag from `/ui/whoami` are enforced by this service on both HTTP routes and assistant tools. Every `viewer` (including self-registered accounts) keeps the dashboard assistant; `viewer` accounts cannot access the Wiki or workspace assistant. When predictions are turned off for an account, its older answers that used them are hidden too, and come back if predictions are turned on again.
 - **Chats are private to each user** and are saved in a Docker volume.
 - **Questions queue up.** One answer runs at a time by default, so a small GPU isn't overloaded.
 

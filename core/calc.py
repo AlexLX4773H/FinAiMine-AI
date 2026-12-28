@@ -35,6 +35,31 @@ def pct(fraction: object) -> float | None:
     return None if value is None else num(value * 100)
 
 
+def _indian_grouping(digits: str) -> str:
+    """``894500`` as ``8,94,500``."""
+    head, tail = digits[:-3], digits[-3:]
+    pairs = [head[max(0, end - 2) : end] for end in range(len(head), 0, -2)][::-1]
+    return ",".join([*pairs, tail])
+
+
+def rupees_text(amount: object) -> str | None:
+    """A large rupee amount in crore, ready to quote: ``8944998154240`` as ``₹8,94,500 crore``.
+
+    Tools return this instead of the raw number because the small local model gets the conversion wrong.
+    """
+    value = num(amount)
+    if value is None:
+        return None
+    crore = abs(value) / 1e7
+    if round(crore, 2) >= 1000:
+        shown = f"{_indian_grouping(f'{crore:.0f}')} crore"
+    elif crore >= 1:
+        shown = f"{crore:.2f} crore"
+    else:
+        shown = _indian_grouping(f"{abs(value):.0f}")
+    return f"{'-' if value < 0 else ''}₹{shown}"
+
+
 def dated(df: pd.DataFrame, value_col: str) -> pd.Series:
     """``value_col`` as a float series indexed by ``datetime.date``, ascending, NaN kept."""
     index = pd.to_datetime(df["date"]).dt.date

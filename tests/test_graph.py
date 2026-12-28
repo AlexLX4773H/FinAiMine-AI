@@ -8,9 +8,19 @@ from pathlib import Path
 
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.messages.tool import tool_call
+import ollama
 import pytest
 
-from agent.graph import MAX_TOOL_ROUNDS, build_graph
+from agent.graph import (
+    FALLBACK_ANSWER,
+    MAX_RETRIES,
+    MAX_TOOL_ROUNDS,
+    RETRY_ANSWER_INSTRUCTION,
+    RETRY_NEXT_TOOL_INSTRUCTION,
+    RETRY_TOOL_INSTRUCTION,
+    build_graph,
+    visible_text,
+)
 from agent.tools import ToolContext, make_tools
 from config.settings import BASE_DIR
 from core.state_store import StateStore
@@ -442,3 +452,197 @@ def test_no_inline_imports_in_agent():
             if isinstance(node, (ast.Import, ast.ImportFrom)) and id(node) not in top_ids
         ]
         assert nested_imports == [], f"Inline import in {path}"
+
+
+def _malformed_tool_call_error(*, status_code: int = 500) -> ollama.ResponseError:
+    if status_code == -1:
+        return ollama.ResponseError("expected element type <function> but have <parameter>")
+    return ollama.ResponseError(
+        '{"error":"expected element type <function> but have <parameter>"}',
+        status_code=status_code,
+    )
+
+
+def test_visible_text_strips_think_spans_and_orphan_close():
+    assert visible_text("") == ""
+    assert visible_text("   \n\t  ").strip() == ""
+    assert visible_text("<think>just planning</think>") == ""
+    assert visible_text("  <think>just planning</think>\n ").strip() == ""
+    assert visible_text("<think>unclosed") == ""
+    assert visible_text("plan</think>") == ""
+    assert visible_text("plan</think>\n\nAnswer.") == "\n\nAnswer."
+    assert visible_text("5 < 10") == "5 < 10"
+
+
+@pytest.mark.parametrize("status_code", [500, -1])
+def test_sync_retries_malformed_tool_call_error_then_succeeds(tool_ctx, status_code):
+    tools = make_tools(tool_ctx)
+    fake = ScriptedChatModel(
+        [
+            _malformed_tool_call_error(status_code=status_code),
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="r1")],
+            ),
+            AIMessage(content="RELIANCE closed at ₹2,936.25."),
+        ]
+    )
+    graph = build_graph(fake, tools)
+
+    result = graph.invoke({"messages": [HumanMessage(content="How big is Reliance?")]})
+
+    assert len(fake.calls) == 3
+    assert [type(m) for m in fake.calls[0].messages] == [HumanMessage]
+    assert len(fake.calls[1].messages) == 2
+    assert isinstance(fake.calls[1].messages[-1], HumanMessage)
+    assert fake.calls[1].messages[-1].content == RETRY_TOOL_INSTRUCTION
+    # The corrective instruction never enters the graph state.
+    assert all(m.content != RETRY_TOOL_INSTRUCTION for m in result["messages"])
+    assert any(isinstance(m, ToolMessage) and m.tool_call_id == "r1" for m in result["messages"])
+    assert result["messages"][-1].content == "RELIANCE closed at ₹2,936.25."
+
+
+@pytest.mark.parametrize(
+    "blank_msg",
+    [
+        AIMessage(content=""),
+        AIMessage(content="   \n\t  "),
+        AIMessage(content="<think>only thinking</think>"),
+        AIMessage(content="<think>unclosed thinking"),
+        AIMessage(content="reasoning</think>"),
+    ],
+)
+def test_sync_retries_blank_or_think_only_reply_then_succeeds(tool_ctx, blank_msg):
+    tools = make_tools(tool_ctx)
+    fake = ScriptedChatModel([blank_msg, AIMessage(content="Real answer.")])
+    graph = build_graph(fake, tools)
+
+    result = graph.invoke({"messages": [HumanMessage(content="Explain delivery %")]})
+
+    assert len(fake.calls) == 2
+    assert fake.calls[1].messages[-1].content == RETRY_TOOL_INSTRUCTION
+    assert all(m.content != RETRY_TOOL_INSTRUCTION for m in result["messages"])
+    assert result["messages"][-1].content == "Real answer."
+
+
+def test_sync_returns_fallback_after_max_retries_without_stacking_instructions(tool_ctx):
+    tools = make_tools(tool_ctx)
+    fake = ScriptedChatModel(
+        [
+            _malformed_tool_call_error(),
+            AIMessage(content="   "),
+            AIMessage(content="<think>still nothing</think>"),
+        ]
+    )
+    graph = build_graph(fake, tools)
+
+    result = graph.invoke({"messages": [HumanMessage(content="How big is Infosys?")]})
+
+    assert len(fake.calls) == MAX_RETRIES + 1 == 3
+    # Every retry appends exactly one instruction to the original messages (never stacked).
+    assert len(fake.calls[0].messages) == 1
+    assert len(fake.calls[1].messages) == 2
+    assert len(fake.calls[2].messages) == 2
+    assert fake.calls[1].messages[-1].content == RETRY_TOOL_INSTRUCTION
+    assert fake.calls[2].messages[-1].content == RETRY_TOOL_INSTRUCTION
+    assert all(m.content != RETRY_TOOL_INSTRUCTION for m in result["messages"])
+    assert result["messages"][-1].content == FALLBACK_ANSWER
+
+
+def test_async_retries_blank_after_tool_result_with_answer_now_instruction(tool_ctx):
+    tools = make_tools(tool_ctx)
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="t1")],
+            ),
+            AIMessage(content=""),
+            AIMessage(content="RELIANCE closed at ₹2,936.25."),
+        ]
+    )
+    graph = build_graph(fake, tools)
+
+    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="Check RELIANCE")]}))
+
+    assert len(fake.calls) == 3
+    assert any(isinstance(m, ToolMessage) for m in fake.calls[1].messages)
+    assert isinstance(fake.calls[2].messages[-1], HumanMessage)
+    assert fake.calls[2].messages[-1].content == RETRY_ANSWER_INSTRUCTION
+    assert all(m.content != RETRY_ANSWER_INSTRUCTION for m in result["messages"])
+    assert result["messages"][-1].content == "RELIANCE closed at ₹2,936.25."
+
+
+def test_malformed_second_tool_call_is_asked_for_again_not_answered_from_memory(tool_ctx):
+    fake = ScriptedChatModel(
+        [
+            AIMessage(content="", tool_calls=[tool_call(name="find_securities", args={"query": "rel"}, id="t1")]),
+            ollama.ResponseError("expected element type <function> but have <parameter>", 500),
+            AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="t2")]),
+            AIMessage(content="Done."),
+        ]
+    )
+    result = asyncio.run(
+        build_graph(fake, make_tools(tool_ctx)).ainvoke({"messages": [HumanMessage(content="How big is Reliance?")]})
+    )
+    assert fake.calls[2].messages[-1].content == RETRY_NEXT_TOOL_INSTRUCTION
+    assert [m.name for m in result["messages"] if isinstance(m, ToolMessage)] == ["find_securities", "get_stock"]
+
+
+def test_async_no_tools_bound_uses_answer_now_instruction():
+    fake = ScriptedChatModel([AIMessage(content=""), AIMessage(content="Plain answer.")])
+    graph = build_graph(fake, [])
+
+    result = asyncio.run(graph.ainvoke({"messages": [HumanMessage(content="What is delivery %?")]}))
+
+    assert len(fake.calls) == 2
+    assert fake.calls[0].tools == []
+    assert fake.calls[1].tools == []
+    assert fake.calls[1].messages[-1].content == RETRY_ANSWER_INSTRUCTION
+    assert all(m.content != RETRY_ANSWER_INSTRUCTION for m in result["messages"])
+    assert result["messages"][-1].content == "Plain answer."
+
+
+def test_sync_and_async_do_not_retry_other_errors(tool_ctx):
+    tools = make_tools(tool_ctx)
+    errors = [
+        ollama.ResponseError("model not found", status_code=404),
+        ollama.ResponseError("out of memory", status_code=500),
+        ConnectionRefusedError("refused"),
+        TimeoutError("timed out"),
+        RuntimeError("boom"),
+    ]
+    for exc in errors:
+        fake_sync = ScriptedChatModel([exc, AIMessage(content="Should not reach")])
+        with pytest.raises(type(exc)):
+            build_graph(fake_sync, tools).invoke({"messages": [HumanMessage(content="Hi")]})
+        assert len(fake_sync.calls) == 1
+
+        fake_async = ScriptedChatModel([exc, AIMessage(content="Should not reach")])
+        with pytest.raises(type(exc)):
+            asyncio.run(build_graph(fake_async, tools).ainvoke({"messages": [HumanMessage(content="Hi")]}))
+        assert len(fake_async.calls) == 1
+
+
+def test_retry_after_tool_cap_uses_unbound_model_and_answer_now_instruction(tool_ctx):
+    tools = make_tools(tool_ctx)
+    script: list[AIMessage] = [
+        AIMessage(
+            content="",
+            tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id=f"c{i}")],
+        )
+        for i in range(MAX_TOOL_ROUNDS)
+    ]
+    script.extend([AIMessage(content=""), AIMessage(content="Final summary.")])
+    fake = ScriptedChatModel(script)
+    graph = build_graph(fake, tools)
+
+    result = graph.invoke({"messages": [HumanMessage(content="Keep checking RELIANCE")]})
+
+    tool_messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert len(tool_messages) == MAX_TOOL_ROUNDS
+    assert len(fake.calls) == MAX_TOOL_ROUNDS + 2
+    assert fake.calls[-2].tools == []
+    assert fake.calls[-1].tools == []
+    assert fake.calls[-1].messages[-1].content == RETRY_ANSWER_INSTRUCTION
+    assert result["messages"][-1].content == "Final summary."

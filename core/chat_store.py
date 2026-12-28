@@ -54,6 +54,7 @@ _SCHEMA_STATEMENTS = (
         context_json TEXT,
         created_at   TEXT NOT NULL,
         elapsed_ms   INTEGER,
+        predictions  INTEGER,
         UNIQUE (session_id, seq)
     )
     """,
@@ -99,6 +100,7 @@ class MessageRecord:
     context: ChatContext | None
     created_at: datetime
     elapsed_ms: int | None
+    predictions: bool | None = None  # whether the account could see predictions; None before it was recorded
 
 
 class BadCursor(ValueError):
@@ -178,6 +180,7 @@ def _row_to_message(row: tuple[Any, ...]) -> MessageRecord:
         context=json.loads(row[8]) if row[8] is not None else None,
         created_at=_parse_ts(row[9]),
         elapsed_ms=row[10],
+        predictions=None if row[11] is None else bool(row[11]),
     )
 
 
@@ -196,6 +199,9 @@ class ChatStore:
         with self._write() as conn:
             for statement in _SCHEMA_STATEMENTS:
                 conn.execute(statement)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(chat_messages)")}
+            if "predictions" not in columns:  # a database made before the column existed
+                conn.execute("ALTER TABLE chat_messages ADD COLUMN predictions INTEGER")
             conn.execute("PRAGMA user_version = 1")
 
     def _connect(self) -> sqlite3.Connection:
@@ -304,6 +310,7 @@ class ChatStore:
         context: ChatContext | None = None,
         elapsed_ms: int | None = None,
         message_id: str | None = None,
+        predictions: bool | None = None,
     ) -> MessageRecord:
         """Append a message to ``username``'s session and bump ``updated_at``."""
         if role not in _VALID_ROLES:
@@ -333,9 +340,23 @@ class ChatStore:
 
             conn.execute(
                 "INSERT INTO chat_messages "
-                "(id, session_id, seq, role, text, status, steps_json, sources_json, context_json, created_at, elapsed_ms) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (msg_id, session_id, seq, role, text, status, steps_json, sources_json, context_json, now_str, elapsed_ms),
+                "(id, session_id, seq, role, text, status, steps_json, sources_json, context_json, created_at, "
+                "elapsed_ms, predictions) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    msg_id,
+                    session_id,
+                    seq,
+                    role,
+                    text,
+                    status,
+                    steps_json,
+                    sources_json,
+                    context_json,
+                    now_str,
+                    elapsed_ms,
+                    None if predictions is None else int(predictions),
+                ),
             )
             conn.execute(
                 "UPDATE chat_sessions SET updated_at = ? WHERE id = ? AND username = ?",
@@ -354,6 +375,7 @@ class ChatStore:
             context=json.loads(context_json) if context_json is not None else None,
             created_at=now_dt,
             elapsed_ms=elapsed_ms,
+            predictions=predictions,
         )
 
     def messages(self, username: str, session_id: str) -> list[MessageRecord]:
@@ -361,7 +383,7 @@ class ChatStore:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT m.id, m.session_id, m.seq, m.role, m.text, m.status, "
-                "m.steps_json, m.sources_json, m.context_json, m.created_at, m.elapsed_ms "
+                "m.steps_json, m.sources_json, m.context_json, m.created_at, m.elapsed_ms, m.predictions "
                 "FROM chat_messages m "
                 "JOIN chat_sessions s ON s.id = m.session_id "
                 "WHERE m.session_id = ? AND s.username = ? "

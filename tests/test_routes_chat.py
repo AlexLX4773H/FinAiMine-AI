@@ -22,6 +22,7 @@ from api.routes_chat import PendingTurn
 from config.settings import load_settings
 from core.auth import SessionChecker
 from core.chat_store import DEFAULT_TITLE
+from core.chat_visibility import HIDDEN_ANSWER_TEXT
 from main import create_app
 from tests.fakes import ScriptedChatModel
 
@@ -791,6 +792,46 @@ def test_the_default_client_is_made_on_first_use_and_closed_at_shutdown(tmp_path
         assert app.state.ollama_client() is client
         assert not client.is_closed
     assert client.is_closed
+
+
+def test_old_answers_with_predictions_are_hidden_once_predictions_are_off(tmp_path, wh_root, config_root, models):
+    account = {"user": "carol", "role": "reader", "predictions": True}
+    app = build_app(tmp_path, wh_root, config_root, models, auth="session")
+    app.state.session_checker = SessionChecker(
+        WORKSPACE, transport=httpx.MockTransport(lambda _: httpx.Response(200, json=account)), ttl_s=0
+    )
+    client = TestClient(app)
+    carol = as_user("carol")
+    sid = client.post("/api/chat/sessions", json={"context": None}, headers=carol).json()["id"]
+
+    def ask(text: str, *replies: AIMessage) -> ScriptedChatModel:
+        fake = models.push(ScriptedChatModel(list(replies)))
+        resp = client.post(f"/api/chat/sessions/{sid}/messages", json={"text": text, "context": None}, headers=carol)
+        assert resp.status_code == 200, resp.text
+        return fake
+
+    def answers() -> list[dict]:
+        body = client.get(f"/api/chat/sessions/{sid}", headers=carol).json()
+        return [m for m in body["messages"] if m["role"] == "assistant"]
+
+    call = {"name": "get_predictions", "args": {"symbol": "RELIANCE", "horizon": "1M"}, "id": "c1"}
+    ask("What is delivery?", AIMessage(content="Plain answer."))
+    ask("And the 1M guess?", AIMessage(content="", tool_calls=[call]), AIMessage(content="SECRET up."))
+    ask("Repeat it", AIMessage(content="SECRET again."))
+    before = answers()
+    assert [m["text"] for m in before] == ["Plain answer.", "SECRET up.", "SECRET again."]
+
+    account["predictions"] = False
+    fake = ask("Repeat it once more", AIMessage(content="Not available."))
+    assert "SECRET" not in str(fake.calls[0].messages)
+    body = client.get(f"/api/chat/sessions/{sid}", headers=carol).text
+    assert "SECRET" not in body and "prediction" not in body
+    hidden = [m for m in answers() if m["text"] == HIDDEN_ANSWER_TEXT]
+    assert len(hidden) == 2 and all(m["steps"] == [] and m["sources"] == [] for m in hidden)
+    assert [m["text"] for m in answers()][::3] == ["Plain answer.", "Not available."]
+
+    account["predictions"] = True
+    assert answers()[:3] == before
 
 
 def test_viewer_chat_turn_over_http_hides_predictions_and_wiki(tmp_path, wh_root, config_root, models):

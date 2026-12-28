@@ -1,6 +1,7 @@
 import base64
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -56,6 +57,24 @@ def test_schema_version_and_wal(tmp_path):
     assert journal_mode.lower() == "wal"
     assert user_version == 1
     assert any("chat_sessions" in name or "user" in name for name in indexes)
+
+
+def test_predictions_flag_round_trips_and_an_older_database_is_upgraded(tmp_path):
+    db_path = tmp_path / "chat.db"
+    store = ChatStore(db_path)
+    sess = store.create_session("alice", None)
+    store.add_message("alice", sess.id, role="assistant", text="old answer")
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("ALTER TABLE chat_messages DROP COLUMN predictions")
+        conn.commit()
+
+    for _ in range(2):  # opening it again must not try to add the column twice
+        store = ChatStore(db_path)
+    added = [store.add_message("alice", sess.id, role="assistant", text="new", predictions=on) for on in (True, False)]
+
+    loaded = store.messages("alice", sess.id)
+    assert [(m.text, m.predictions) for m in loaded] == [("old answer", None), ("new", True), ("new", False)]
+    assert loaded[1:] == added
 
 
 def test_users_never_see_each_others_sessions(tmp_path):

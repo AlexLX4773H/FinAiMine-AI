@@ -11,6 +11,7 @@ from core.calc import (
     num,
     pct,
     round_or_none,
+    rupees_text,
     snippet,
     spark,
     window_return_pct,
@@ -153,6 +154,29 @@ def test_round_or_none():
     assert round_or_none(1.23456, 2) == 1.23
     assert round_or_none(float("nan"), 2) is None
     assert round_or_none(None, 2) is None
+
+
+@pytest.mark.parametrize(
+    ("amount", "shown"),
+    [
+        (8944998154240.0, "₹8,94,500 crore"),
+        (4403067617280.0, "₹4,40,307 crore"),
+        (1.23456789e14, "₹1,23,45,679 crore"),
+        (1e10, "₹1,000 crore"),
+        (9_999_999_999, "₹1,000 crore"),
+        (9_876_500_000, "₹987.65 crore"),
+        (1e7, "₹1.00 crore"),
+        (4_550_000, "₹45,50,000"),
+        (950, "₹950"),
+        (0, "₹0"),
+        (-2.5e11, "-₹25,000 crore"),
+        (None, None),
+        (math.nan, None),
+        (math.inf, None),
+    ],
+)
+def test_rupees_text(amount, shown):
+    assert rupees_text(amount) == shown
 
 
 def test_snippet_decodes_entities_after_stripping_tags():

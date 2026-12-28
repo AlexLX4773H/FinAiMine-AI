@@ -16,6 +16,7 @@ import ollama
 import pytest
 
 from agent.gate import RunGate
+from agent.graph import FALLBACK_ANSWER, RETRY_ANSWER_INSTRUCTION, RETRY_TOOL_INSTRUCTION
 from agent.llm import ModelStatus
 from agent.runner import FOLLOW_UP_REMINDER, ChatEvent, TurnRequest, TurnRunner, _build_history, make_title
 from agent.tools import ToolContext
@@ -1678,6 +1679,7 @@ def test_build_history_filters_predictions_and_wiki_by_role_and_flag(tmp_path, s
         sess.id,
         role="assistant",
         text="a-wiki-secret",
+        predictions=False,
         steps=[{"id": "3", "tool": "search_workspace_wiki", "label": "Searching the FinAiMine Wiki", "state": "done",
                 "source": "FinAiMine Wiki", "as_of": None}],
         sources=[{"table": "FinAiMine Wiki", "as_of": None}],
@@ -1698,6 +1700,7 @@ def test_build_history_filters_predictions_and_wiki_by_role_and_flag(tmp_path, s
         sess.id,
         role="assistant",
         text="a-wiki-step-only-secret",
+        predictions=False,
         steps=[{"id": "5", "tool": "search_workspace_wiki", "label": "Searching the FinAiMine Wiki", "state": "done",
                 "source": None, "as_of": None}],
         sources=[],
@@ -1781,3 +1784,205 @@ def test_build_history_filters_multi_horizon_prediction_turns(tmp_path):
     assert "a-plain" in on
     assert "a-multi-src-secret" in on
     assert "a-multi-step-secret" in on
+
+
+def test_malformed_tool_call_error_retries_and_streams_tool_step_without_leaking_instruction(
+    tmp_path, settings, wh_root, config_root
+):
+    malformed = ollama.ResponseError(
+        '{"error":"expected element type <function> but have <parameter>"}',
+        status_code=500,
+    )
+    turn1_fake = ScriptedChatModel(
+        [
+            malformed,
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="retry_tc")],
+            ),
+            AIMessage(content="RELIANCE closed at ₹2,936.25."),
+        ]
+    )
+    turn2_fake = ScriptedChatModel([AIMessage(content="Second turn answer.")])
+    models = iter([turn1_fake, turn2_fake])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: next(models))
+    sess = store.create_session("alice", None)
+
+    events1 = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "How big is Reliance?"))
+    _assert_ends_with_single_done_or_error(events1)
+    assert events1[-1].name == "done"
+    token_text = "".join(ev.data["text"] for ev in events1 if ev.name == "token")
+    assert token_text == "RELIANCE closed at ₹2,936.25."
+    assert RETRY_TOOL_INSTRUCTION not in token_text
+    assert [ev.data["state"] for ev in events1 if ev.name == "step"] == ["running", "done"]
+    assert all(ev.data["id"] == "retry_tc" for ev in events1 if ev.name == "step")
+
+    stored_after_1 = store.messages("alice", sess.id)
+    assert [m.role for m in stored_after_1] == ["user", "assistant"]
+    assert stored_after_1[1].status == "complete"
+    assert stored_after_1[1].text == "RELIANCE closed at ₹2,936.25."
+    assert all(RETRY_TOOL_INSTRUCTION not in m.text for m in stored_after_1)
+
+    events2 = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Follow-up?"))
+    _assert_ends_with_single_done_or_error(events2)
+    assert events2[-1].name == "done"
+    assert all(RETRY_TOOL_INSTRUCTION not in str(m.content) for m in turn2_fake.calls[0].messages)
+
+
+def test_blank_then_success_and_unclosed_think_retry_stream_cleanly(
+    tmp_path, settings, wh_root, config_root
+):
+    fake = ScriptedChatModel(
+        [
+            AIMessage(content=""),
+            AIMessage(content="<think>unclosed plan"),
+            AIMessage(content="Recovered cleanly."),
+        ]
+    )
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Explain delivery %"))
+    _assert_ends_with_single_done_or_error(events)
+    assert events[-1].name == "done"
+    token_text = "".join(ev.data["text"] for ev in events if ev.name == "token")
+    assert token_text == "Recovered cleanly."
+    assert store.messages("alice", sess.id)[1].text == "Recovered cleanly."
+    assert len(fake.calls) == 3
+
+
+def test_blank_three_times_streams_and_saves_fallback_sentence(
+    tmp_path, settings, wh_root, config_root
+):
+    fake = ScriptedChatModel(
+        [
+            AIMessage(content=""),
+            AIMessage(content="<think>still thinking</think>"),
+            AIMessage(content=""),
+        ]
+    )
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "How big is Infosys?"))
+    _assert_ends_with_single_done_or_error(events)
+    assert events[-1].name == "done"
+    token_text = "".join(ev.data["text"] for ev in events if ev.name == "token")
+    assert token_text == FALLBACK_ANSWER
+    stored = store.messages("alice", sess.id)[1]
+    assert stored.status == "complete"
+    assert stored.text == FALLBACK_ANSWER
+    assert events[-1].data["message"]["text"] == FALLBACK_ANSWER
+    assert len(fake.calls) == 3
+    assert RETRY_TOOL_INSTRUCTION not in token_text
+
+
+def test_blank_after_tool_result_retries_and_fallback_keeps_completed_steps(
+    tmp_path, settings, wh_root, config_root
+):
+    fake = ScriptedChatModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="c_rel")],
+            ),
+            AIMessage(content=""),
+            AIMessage(content=""),
+            AIMessage(content=""),
+        ]
+    )
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Check RELIANCE"))
+    _assert_ends_with_single_done_or_error(events)
+    assert events[-1].name == "done"
+    assert "".join(ev.data["text"] for ev in events if ev.name == "token") == FALLBACK_ANSWER
+    stored = store.messages("alice", sess.id)[1]
+    assert stored.status == "complete"
+    assert stored.text == FALLBACK_ANSWER
+    assert len(stored.steps) == 1
+    assert stored.steps[0]["state"] == "done"
+    assert fake.calls[2].messages[-1].content == RETRY_ANSWER_INSTRUCTION
+    assert fake.calls[3].messages[-1].content == RETRY_ANSWER_INSTRUCTION
+
+
+def test_other_ollama_errors_are_not_retried(tmp_path, settings, wh_root, config_root):
+    fake = ScriptedChatModel(
+        [
+            ollama.ResponseError("model not found", status_code=404),
+            AIMessage(content="Should not run"),
+        ]
+    )
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Ping"))
+    _assert_ends_with_single_done_or_error(events)
+    assert events[-1].name == "error"
+    assert events[-1].data["code"] == "model_unavailable"
+    assert len(fake.calls) == 1
+
+
+def test_cancel_during_retry_stops_cleanly(tmp_path, settings, wh_root, config_root):
+    malformed = ollama.ResponseError(
+        '{"error":"expected element type <function> but have <parameter>"}',
+        status_code=500,
+    )
+    hold = asyncio.Event()
+    retry_started = asyncio.Event()
+    fake = ScriptedChatModel(
+        [
+            malformed,
+            ScriptedStep(
+                message=AIMessage(content="Never delivered"),
+                gate=hold,
+                started=retry_started,
+            ),
+        ]
+    )
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    async def scenario() -> None:
+        assert gate.claim_session(sess.id) is True
+        ticket = gate.try_join()
+        assert ticket is not None
+
+        async def consume() -> None:
+            async for _ev in runner.run(
+                TurnRequest("alice", sess.id, "Cancel retry", None, role="reader", predictions=True),
+                ticket,
+            ):
+                pass
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(retry_started.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    stored = store.messages("alice", sess.id)
+    assert stored[1].status == "stopped"
+    assert len(fake.calls) == 2
+    _assert_gate_clear(gate, sess.id)
+
+
+def test_idle_timeout_fires_during_retry(tmp_path, settings, wh_root, config_root):
+    idle_settings = replace(settings, chat_idle_timeout_s=0.3, chat_run_timeout_s=5.0)
+    malformed = ollama.ResponseError(
+        '{"error":"expected element type <function> but have <parameter>"}',
+        status_code=500,
+    )
+    hold = asyncio.Event()
+    fake = ScriptedChatModel([malformed, ScriptedStep(message=AIMessage(content="Late"), gate=hold)])
+    runner, store, gate = _make_runner(tmp_path, idle_settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Stall retry"))
+    _assert_ends_with_single_done_or_error(events)
+    assert events[-1].name == "error"
+    assert events[-1].data["code"] == "timeout"
+    assert len(fake.calls) == 2
+    _assert_gate_clear(gate, sess.id)

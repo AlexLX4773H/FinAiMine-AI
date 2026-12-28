@@ -42,6 +42,7 @@ from api.deps import (
 from config.settings import Settings
 from core.auth import UI_SESSION_COOKIE, User
 from core.chat_store import BadCursor, ChatStore, SessionRecord
+from core.chat_visibility import without_predictions
 from core.chat_wire import message_wire, session_wire
 from core.universe import Universe
 
@@ -123,6 +124,8 @@ def create_session(body: CreateSessionIn, user: CurrentUser, store: Store, unive
 def get_session(session_id: str, user: CurrentUser, store: Store) -> dict:
     record = _own_session(store, user.username, session_id)
     messages = store.messages(user.username, session_id)
+    if not user.predictions:
+        messages = without_predictions(messages)
     return {"session": session_wire(record), "messages": [message_wire(message) for message in messages]}
 
 
