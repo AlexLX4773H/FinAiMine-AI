@@ -511,7 +511,7 @@ def test_the_prompt_of_each_screen(india, american, role, predictions):
     for word in ("NSE", "lakh", "crore", "₹", "rupee", "NAV", "fund", "elivery", "IST", "TCS", NO_US_RULE):
         assert word not in text.replace("fundamental", ""), word
     for word in ("S&P 500", "$1,234.56", "million", "billion", "trillion", "New York", "Today is 2026-12-08",
-                 "AAPL (Apple)", "India screen", "exactly", "disclaimer"):  # fmt: skip
+                 "AAPL (Apple)", "India screen", "exactly", "disclaimer", "index level is in points"):  # fmt: skip
         assert word in text, word
     assert text.split("\n\n")[-1].startswith('For each new question, including a short follow-up such as "And ')
     assert len(text.split()) < len(plain.split()) + 40 and "confidence" not in text.lower()

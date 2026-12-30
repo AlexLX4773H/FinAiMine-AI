@@ -61,7 +61,8 @@ _US_WORDS = (
     ("If a symbol or fund code is not tracked", "If a symbol is not tracked"),
     (
         "- Show prices and NAVs in Indian rupees (₹) using Indian number grouping (lakh, crore).",
-        "- Show prices in US dollars ($1,234.56), and large amounts in million, billion or trillion.",
+        "- Show prices in US dollars ($1,234.56), and large amounts in million, billion or trillion. "
+        "An index level is in points (6,789.01 points), never dollars.",
     ),
     ("And TCS?", "And MSFT?"),
     ("for the stock, fund or period it names", "for the stock or period it names"),
