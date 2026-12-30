@@ -1,11 +1,14 @@
 """Stock rows and stock detail, built from the warehouse and nothing else.
 
-Every per-stock series is put on the market's session calendar (the ^NSEI dates, or the union
-of all dates when ^NSEI is absent) ending at the latest session of the same snapshot (the max
+Every per-stock series is put on the market's session calendar (the index's dates, or the union
+of all dates when the index is absent) ending at the latest session of the same snapshot (the max
 of those dates) before anything is calculated. A stock with no row, or a null close, on the
 latest session therefore has no close, change or return: it never borrows an older value.
 Numbers are rounded here, at the response boundary; ``core.calc`` stays unrounded. Missing is
 ``None``, never 0.
+
+The rules are the same for every country; the warehouse says which index to use. Fields named
+``nifty`` hold that index.
 
 The snapshot is built once per set of table versions and the stock views once per snapshot,
 universe and spike ratio (``Warehouse.derived`` / ``Warehouse.memo``). Both are shared between
@@ -50,7 +53,7 @@ from core.calc import (
     window_return_pct,
 )
 from core.universe import Universe, UniverseStock, symbol_of
-from core.warehouse import NIFTY_TICKER, Warehouse
+from core.warehouse import FeatureHistory, Warehouse
 
 STOCK_SOURCE = "gold_stock_features,gold_sentiment_agg,gold_predictions,silver_fundamentals"
 STOCK_SOURCE_NO_PREDICTIONS = "gold_stock_features,gold_sentiment_agg,silver_fundamentals"
@@ -92,26 +95,17 @@ def normalise_symbol(raw: str) -> str:
 # ---- market calendar -------------------------------------------------------------------
 
 
-def _session_dates(features: pd.DataFrame) -> pd.Series:
-    """The market's session dates as ISO strings: the ^NSEI dates, else every date seen."""
+def _session_dates(features: pd.DataFrame, index_ticker: str) -> pd.Series:
+    """The market's session dates as ISO strings: the index's dates, else every date seen."""
     if features.empty or "date" not in features.columns:
         return pd.Series(dtype=object)
-    nifty_dates = features.loc[features["ticker"] == NIFTY_TICKER, "date"].dropna()
-    return nifty_dates if not nifty_dates.empty else features["date"].dropna()
+    index_dates = features.loc[features["ticker"] == index_ticker, "date"].dropna()
+    return index_dates if not index_dates.empty else features["date"].dropna()
 
 
-def _latest_session(features: pd.DataFrame) -> str | None:
-    """The latest session (ISO): the last ^NSEI date, else the last date of any row."""
-    dates = _session_dates(features)
-    return None if dates.empty else str(dates.max())
-
-
-def _calendar(features: pd.DataFrame, latest: str | None) -> pd.Index:
-    """The market's sessions up to ``latest`` (ISO), ascending, as ``datetime.date``."""
-    if latest is None:
-        return pd.Index([], dtype=object)
-    sessions = {date.fromisoformat(d) for d in _session_dates(features) if d <= latest}
-    return pd.Index(sorted(sessions), dtype=object)
+def _calendar(session_dates: pd.Series) -> pd.Index:
+    """The market's sessions, ascending, as ``datetime.date``."""
+    return pd.Index(sorted(date.fromisoformat(d) for d in session_dates.unique()), dtype=object)
 
 
 def _on_calendar(frame: pd.DataFrame, column: str, calendar: pd.Index) -> pd.Series:
@@ -122,18 +116,18 @@ def _on_calendar(frame: pd.DataFrame, column: str, calendar: pd.Index) -> pd.Ser
     return series[~series.index.duplicated(keep="last")].reindex(calendar)
 
 
-def _nifty_close(features: pd.DataFrame, calendar: pd.Index) -> pd.Series:
-    nifty_rows = features[features["ticker"] == NIFTY_TICKER] if "ticker" in features.columns else features
-    return _on_calendar(nifty_rows, "close", calendar)
-
-
 # ---- tables, loaded once per table version -------------------------------------------
 
 
 def _by_ticker(frame: pd.DataFrame) -> Mapping[str, pd.DataFrame]:
     if frame.empty or "ticker" not in frame.columns:
         return MappingProxyType({})
-    return MappingProxyType({ticker: group for ticker, group in frame.groupby("ticker")})
+    groups = frame.groupby("ticker", observed=True).indices
+    # A partitioned history has one unbroken run per ticker: slice it as a view, copy only the rest.
+    return MappingProxyType({
+        ticker: frame.iloc[at[0] : at[-1] + 1] if at[-1] - at[0] + 1 == len(at) else frame.iloc[at]
+        for ticker, at in groups.items()
+    })
 
 
 @dataclass(frozen=True, eq=False)  # compared by identity: it keys the stock-view memo
@@ -144,12 +138,14 @@ class Snapshot:
     """
 
     as_of: str | None
+    index_ticker: str
     calendar: pd.Index
     nifty: pd.Series
     has_nifty: bool
     nifty_ret_1d: float | None
     nifty_ret_1m: float | None
-    features: Mapping[str, pd.DataFrame]
+    latest_rows: Mapping[str, pd.Series]  # every column, of the latest session only
+    features: Mapping[str, pd.DataFrame]  # the ``HISTORY`` columns of every session
     sentiment: Mapping[str, pd.DataFrame]
     predictions: Mapping[str, pd.DataFrame]
     fundamentals: Mapping[str, pd.DataFrame]
@@ -164,25 +160,49 @@ def _up_to(frame: pd.DataFrame, latest: str | None) -> pd.DataFrame:
 
 def load_snapshot(wh: Warehouse) -> Snapshot:
     """Every table read once with its dates normalised; built again only when a table's version moves."""
-    return wh.derived(SNAPSHOT_TABLES, "snapshot", _build_snapshot)
+    index_ticker = wh.market.index_ticker
+    return wh.derived(
+        SNAPSHOT_TABLES, "snapshot", lambda *frames: _build_snapshot(*frames, index_ticker), feature_history=True
+    )
 
 
 def _build_snapshot(
-    features: pd.DataFrame, sentiment: pd.DataFrame, predictions: pd.DataFrame, fundamentals: pd.DataFrame
+    source: FeatureHistory,
+    sentiment: pd.DataFrame,
+    predictions: pd.DataFrame,
+    fundamentals: pd.DataFrame,
+    index_ticker: str,
 ) -> Snapshot:
     """The snapshot of these tables; ``as_of`` comes from this same snapshot."""
-    features = iso_dates(features)
-    latest = _latest_session(features)
-    calendar = _calendar(features, latest)
-    nifty = _nifty_close(features, calendar)
+    features = source.rows
+    raw_dates: list[object] = []
+    iso = pd.Series(dtype=object)
+    if not features.empty and "date" in features.columns:
+        # Each distinct date is parsed once, not once per stock.
+        codes, distinct = pd.factorize(features["date"])
+        raw_dates = list(distinct)
+        iso = iso_dates(pd.DataFrame({"date": distinct}))["date"]
+        features["date"] = np.append(iso.to_numpy(dtype=object), np.nan)[codes]  # a missing date has code -1
+    session_dates = _session_dates(features, index_ticker)
+    latest = None if session_dates.empty else str(session_dates.max())
+    calendar = _calendar(session_dates)
+    latest_rows: dict[str, pd.Series] = {}
+    if latest is not None:
+        # Indicators are only shown for the latest session, so only its rows are read with them. A
+        # ticker's last row of that session wins.
+        current = source.current([raw for raw, day in zip(raw_dates, iso) if day == latest])
+        latest_rows = {row["ticker"]: row for _, row in current.iterrows()}
     by_ticker = _by_ticker(features)
+    nifty = _on_calendar(by_ticker.get(index_ticker, pd.DataFrame()), "close", calendar)
     return Snapshot(
         as_of=latest,
+        index_ticker=index_ticker,
         calendar=calendar,
         nifty=nifty,
-        has_nifty=NIFTY_TICKER in by_ticker,
+        has_nifty=index_ticker in by_ticker,
         nifty_ret_1d=window_return_pct(nifty, days=1),
         nifty_ret_1m=window_return_pct(nifty, months=1),
+        latest_rows=MappingProxyType(latest_rows),
         features=by_ticker,
         sentiment=_by_ticker(_up_to(iso_dates(sentiment), latest)),
         predictions=_by_ticker(iso_dates(predictions, PREDICTION_DATES)),
@@ -191,7 +211,7 @@ def _build_snapshot(
 
 
 def nifty_quote(t: Snapshot) -> tuple[float | None, float | None]:
-    """The Nifty's ``(close, change)`` on the latest session, rounded; both None when it has no close there."""
+    """The index's ``(close, change)`` on the latest session, rounded; both None when it has no close there."""
     close = num(t.nifty.iloc[-1]) if len(t.nifty) else None
     if close is None:
         return None, None
@@ -221,8 +241,7 @@ class _Latest:
 def _latest(t: Snapshot, ticker: str, s: Settings) -> _Latest:
     frame = t.features.get(ticker, pd.DataFrame())
     closes = _on_calendar(frame, "close", t.calendar)
-    on_day = frame[frame["date"] == t.as_of] if not frame.empty and t.as_of is not None else frame.iloc[0:0]
-    row = on_day.iloc[-1] if not on_day.empty else _EMPTY_ROW
+    row = t.latest_rows.get(ticker, _EMPTY_ROW)
 
     close = num(closes.iloc[-1]) if len(closes) else None
     delivery_pct = _field(row, "delivery_pct")
@@ -585,9 +604,9 @@ def build_stock_history(
 
 
 def build_nifty_history(wh: Warehouse, start: date | None, end: date | None) -> IndexHistory:
-    """The Nifty 50's own daily closes (``start..end`` inclusive); a null close stays null."""
+    """The index's own daily closes (``start..end`` inclusive); a null close stays null."""
     t = load_snapshot(wh)
-    rows = _own_rows(t, NIFTY_TICKER, start, end)
+    rows = _own_rows(t, t.index_ticker, start, end)
     return IndexHistory(
         as_of=t.as_of,
         source=HISTORY_SOURCE,

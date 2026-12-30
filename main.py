@@ -19,11 +19,12 @@ import uvicorn
 from agent.gate import RunGate
 from agent.llm import make_chat_model, model_status, warm_up
 from agent.runner import ToolObserver, TurnRunner
-from agent.tools import ToolContext
-from api.deps import today_ist
+from agent.tools import MarketData, ToolContext
+from api.deps import today_in
 from config.settings import Settings, load_settings
 from core.auth import Role, SessionChecker
 from core.chat_store import ChatStore
+from core.markets import IN, MARKETS, US, MarketId
 from core.state_store import StateStore
 from core.universe import load_universe
 from core.warehouse import Warehouse
@@ -136,6 +137,7 @@ def create_app(
     app.state.settings = settings
     app.state.session_checker = session_checker
     app.state.warehouse = warehouse if warehouse is not None else Warehouse(settings.warehouse_path)
+    app.state.us_warehouse = Warehouse(settings.warehouse_path, market=US)
     if state_store is None:
         settings.state_db_path.parent.mkdir(parents=True, exist_ok=True)
         state_store = StateStore(settings.state_db_path)
@@ -145,17 +147,31 @@ def create_app(
     app.state.ollama_client = shared_ollama
     app.state.workspace_model_factory = model_factory or (lambda: make_chat_model(settings, num_predict=600))
 
-    def tool_context(username: str, role: Role, predictions: bool) -> ToolContext:
+    def market_data(market: MarketId) -> MarketData:
+        wh = app.state.warehouse if market == IN.id else app.state.us_warehouse
+        return MarketData(wh, load_universe(settings.config_store_path, wh, market=MARKETS[market]))
+
+    def tool_context(
+        username: str, role: Role, predictions: bool, *, market: MarketId = "IN", us_access: bool = False
+    ) -> ToolContext:
+        """What a turn's tools may read. Nothing about US stocks reaches an account without access to them."""
+        if market == US.id and not us_access:
+            raise PermissionError("US stocks are not available to this account")
+        screen = market_data(market)
+        other = market_data("US" if market == IN.id else "IN") if us_access else None
         return ToolContext(
-            warehouse=app.state.warehouse,
-            universe=load_universe(settings.config_store_path, app.state.warehouse),
+            warehouse=screen.warehouse,
+            universe=screen.universe,
             settings=settings,
             state_store=app.state.state_store,
             username=username,
-            today=today_ist(),
+            today=today_in(MARKETS[market]),
             role=role,
             predictions=predictions,
+            other=other,
         )
+
+    app.state.tool_context = tool_context
 
     app.state.turn_runner = TurnRunner(
         store=app.state.chat_store,

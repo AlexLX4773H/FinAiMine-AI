@@ -128,18 +128,31 @@ _GET_PREDICTIONS_DESC = (
 
 
 @dataclass(frozen=True)
+class MarketData:
+    """One country's tables and tracked stocks; ``warehouse.market`` says which country."""
+
+    warehouse: Warehouse
+    universe: Universe
+
+
+@dataclass(frozen=True)
 class ToolContext:
-    """Per-turn read-only dependencies bound into each tool closure."""
+    """Per-turn read-only dependencies bound into each tool closure.
+
+    ``warehouse``, ``universe`` and ``today`` belong to the country of the screen. ``other`` is the other
+    country's data, or None when this account may not see it.
+    """
 
     warehouse: Warehouse
     universe: Universe
     settings: Settings
     state_store: StateStore
     username: str
-    today: date  # IST, for "ytd" and news windows
+    today: date  # in the screen country's zone, for "ytd" and news windows
     role: Role
     predictions: bool
     session_cookie: str | None = field(default=None, repr=False)
+    other: MarketData | None = None
 
 
 def _dumps(payload: dict[str, Any]) -> str:

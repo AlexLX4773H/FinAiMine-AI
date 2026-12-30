@@ -6,7 +6,7 @@ functions), so the stream and the REST routes can't drift apart.
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from dataclasses import asdict, dataclass
 from typing import Annotated, Literal
 
@@ -37,7 +37,7 @@ from api.deps import (
     get_run_gate,
     get_settings,
     get_turn_runner,
-    get_universe,
+    get_universe_of,
     require_json_write,
 )
 from config.settings import Settings
@@ -66,7 +66,7 @@ json_write = [Depends(current_user), Depends(require_json_write)]
 
 CurrentUser = Annotated[User, Depends(current_user)]
 Store = Annotated[ChatStore, Depends(get_chat_store)]
-UniverseDep = Annotated[Universe, Depends(get_universe)]
+UniverseOf = Annotated[Callable[[MarketId], Universe], Depends(get_universe_of)]
 
 
 def _requested_market(market: Literal["in", "us"], user: User) -> MarketId:
@@ -78,15 +78,15 @@ def _requested_market(market: Literal["in", "us"], user: User) -> MarketId:
 
 
 def _checked_context(
-    context: ChatContextIn | None, market: MarketId, universe: Universe | None
+    context: ChatContextIn | None, market: MarketId, universe_of: Callable[[MarketId], Universe]
 ) -> dict | None:
     """Validate the context against the chat's market and its stock universe."""
     if context is None:
         return None
     if isinstance(context, FundsContext) and market == "US":
         raise HTTPException(422, "Funds context is unavailable in US chats.")
-    if isinstance(context, StockContext) and (
-        universe is None or not any(stock.symbol == context.symbol for stock in universe.stocks)
+    if isinstance(context, StockContext) and not any(
+        stock.symbol == context.symbol for stock in universe_of(market).stocks
     ):
         raise HTTPException(422, f"FinAiMine doesn't track {context.symbol}.")
     return context.model_dump()
@@ -129,9 +129,9 @@ def list_sessions(
 
 
 @router.post("/sessions", status_code=201, response_model=ChatSessionOut, dependencies=json_write)
-def create_session(body: CreateSessionIn, user: CurrentUser, store: Store, universe: UniverseDep) -> dict:
+def create_session(body: CreateSessionIn, user: CurrentUser, store: Store, universe_of: UniverseOf) -> dict:
     market = _requested_market(body.market, user)
-    context = _checked_context(body.context, market, universe if market == "IN" else None)
+    context = _checked_context(body.context, market, universe_of)
     return session_wire(store.create_session(user.username, context, market=market))
 
 
@@ -230,7 +230,7 @@ async def begin_turn(
     user: CurrentUser,
     store: Store,
     gate: Annotated[RunGate, Depends(get_run_gate)],
-    universe: UniverseDep,
+    universe_of: UniverseOf,
 ) -> AsyncIterator[PendingTurn]:
     """Every pre-stream check, in order, so a refusal is a plain JSON error and no stream byte was sent.
 
@@ -239,7 +239,7 @@ async def begin_turn(
     the chat's claim (409), and a place in the run queue (429, giving the claim back).
     """
     record = await run_in_threadpool(_own_session, store, user, session_id)
-    context = _checked_context(body.context, record.market, universe if record.market == "IN" else None)
+    context = await run_in_threadpool(_checked_context, body.context, record.market, universe_of)
     if not gate.claim_session(session_id):
         raise HTTPException(409, CHAT_BUSY)
     ticket = gate.try_join()

@@ -2,7 +2,8 @@
 
 ``as_of``, the stock rows, the Nifty block and the sentiment counts all come from the same
 ``Snapshot``, so they describe the same latest session. Everything per-stock is reused from
-``core.stock_rows`` (rows, the one model rule, the one "day with sentiment data" rule).
+``core.stock_rows`` (rows, the one model rule, the one "day with sentiment data" rule). The Nifty
+block holds the warehouse's own index, so for US tables it is the S&P 500.
 """
 
 import statistics
@@ -184,7 +185,13 @@ def _model_block(t: Snapshot, uni: Universe) -> OverviewModel:
 def build_market_overview(
     wh: Warehouse, uni: Universe, s: Settings, *, predictions: bool = True
 ) -> MarketOverview:
+    """The overview, memoised like the stock views: with 500 stocks it takes seconds. Shared: never mutate it."""
     t = load_snapshot(wh)
+    token = (t, tuple(uni.stocks), s.delivery_spike_ratio)
+    return wh.memo(("overview", predictions), token, lambda: _build_overview(wh, t, uni, s, predictions))
+
+
+def _build_overview(wh: Warehouse, t: Snapshot, uni: Universe, s: Settings, predictions: bool) -> MarketOverview:
     views = views_for(wh, t, uni, s)
     rows = [v.row if predictions else strip_row_model(v.row) for v in views]
     spikes = _delivery_spikes(views)

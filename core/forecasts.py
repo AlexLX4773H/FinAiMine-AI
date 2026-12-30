@@ -1,14 +1,16 @@
 """Multi-horizon prediction forecasts, history, rankings, and track record.
 
 Reads ``gold_prediction_guesses``, ``gold_prediction_outcomes``, and ``gold_prediction_backtests``
-through ``Warehouse.derived`` and mirrors FinAiMine-Data's counting rules for the default model.
+and mirrors FinAiMine-Data's counting rules for the default model. The first two grow by thousands
+of rows a day, so they are read in pieces and reduced to the counts and each period's newest guesses.
 Missing values stay ``None`` (never 0). No confidence or probability percentages are emitted.
 
 What a tool returns is worded for a small local model: dates are written out, percentages have two
 decimals and the past-test comparison is a finished phrase, because it gets those conversions wrong.
 """
 
-from collections.abc import Mapping
+import re
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Literal
@@ -18,7 +20,7 @@ import pandas as pd
 
 from core.calc import num, pct, round_or_none, round_price
 from core.universe import Universe
-from core.warehouse import Warehouse
+from core.warehouse import COLUMNS, Warehouse, release_build_memory
 
 DEFAULT_MODEL_ID = "pooled-gb"
 
@@ -31,6 +33,7 @@ PREDICTIONS_SOURCE = ",".join(PREDICTION_TABLES)
 HISTORY_LIMIT = 10
 TOP_LIMIT = 5
 SHOWN_DP = 2
+REDUCE_ROWS = 100_000  # guesses held as text at a time while the table is read
 
 HorizonId = Literal["1D", "2D", "1W", "2W", "1M", "3M", "6M", "1Y"]
 
@@ -58,22 +61,9 @@ HORIZON_IDS: tuple[str, ...] = tuple(h.id for h in HORIZONS)
 _REQUIRED_GUESS_COLS = frozenset(
     {"guess_id", "model_id", "ticker", "horizon", "as_of_date", "predicted_return"}
 )
-_GUESS_ROW_COLS = (
-    "guess_id",
-    "ticker",
-    "horizon",
-    "as_of_date",
-    "target_date_est",
-    "_direction",
-    "_pred_ret",
-    "_implied_close",
-    "_scored",
-    "_counted",
-    "_right",
-    "_out_target_date",
-    "_realized_return",
-    "_reason",
-)
+_SERIES = ["ticker", "horizon"]
+# What an outcome says about its guess, as bits.
+_SCORED, _DONE, _RIGHT = 1, 2, 4
 
 
 @dataclass(frozen=True)
@@ -92,7 +82,7 @@ class LiveRecord:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)  # tens of thousands are kept
 class _GuessEntry:
     ticker: str
     horizon: str
@@ -196,40 +186,6 @@ def _target_date_for(entry: _GuessEntry, sessions: int) -> str:
     return add_weekdays(entry.as_of_date, sessions)
 
 
-def _to_entry(row: tuple[Any, ...]) -> _GuessEntry:
-    (
-        _guess_id,
-        ticker,
-        horizon,
-        as_of_date,
-        target_date_est,
-        direction,
-        pred_ret,
-        implied_close,
-        scored,
-        counted,
-        right,
-        out_target_date,
-        realized_return,
-        reason,
-    ) = row
-    return _GuessEntry(
-        ticker=str(ticker),
-        horizon=str(horizon),
-        as_of_date=str(as_of_date)[:10],
-        target_date_est=_opt_text(target_date_est)[:10] if _opt_text(target_date_est) else None,
-        direction=str(direction),
-        predicted_return=num(pred_ret),
-        implied_close=num(implied_close),
-        scored=bool(scored),
-        counted=_opt_bool(counted),
-        right=_opt_bool(right),
-        out_target_date=_opt_text(out_target_date)[:10] if _opt_text(out_target_date) else None,
-        realized_return=num(realized_return),
-        reason=_opt_text(reason),
-    )
-
-
 def _show_date(iso_date: str) -> str:
     """``2027-01-22`` as ``22 Jan 2027``."""
     d = date.fromisoformat(iso_date)
@@ -268,165 +224,198 @@ def _past_tests_map(backtests: pd.DataFrame) -> dict[str, str]:
     return out
 
 
-def _prepare_outcomes(outcomes: pd.DataFrame) -> pd.DataFrame:
-    if outcomes.empty or "guess_id" not in outcomes.columns:
-        return pd.DataFrame(columns=["guess_id"])
-    prepared = pd.DataFrame(
+_HEX_ID = re.compile("[0-9a-f]{32}").fullmatch
+
+
+def _id_keys(ids: pd.Series) -> np.ndarray:
+    """Guess ids as sortable bytes: 17 for a usual one, which is 32 hex digits.
+
+    Any other id keeps its text. The first byte tells the two apart, and the last is never zero,
+    because NumPy drops trailing zeros.
+    """
+    texts = map(str, ids.to_numpy(dtype=object))  # iterating the Series itself is ten times slower
+    return np.array(
+        [b"H" + bytes.fromhex(text) + b"!" if _HEX_ID(text) else b"S" + text.encode() + b"!" for text in texts],
+        dtype="S",
+    )
+
+
+def _normalise_guesses(frame: pd.DataFrame) -> pd.DataFrame:
+    """The columns the snapshot needs. A guess without a usable date can't be placed in time, so it is left out."""
+    returns = pd.to_numeric(frame["predicted_return"], errors="coerce").astype(float)
+    guesses = pd.DataFrame(
         {
-            "guess_id": outcomes["guess_id"].astype(str),
-            "_out_target_date": _iso_col(_optional_col(outcomes, "target_date")),
-            "_realized_return": pd.to_numeric(
-                _optional_col(outcomes, "realized_return"), errors="coerce"
-            ).astype(float),
-            "_counted": _bool_series(_optional_col(outcomes, "counted")),
-            "_right": _bool_series(_optional_col(outcomes, "right")),
-            "_reason": _optional_col(outcomes, "reason"),
+            "guess_id": frame["guess_id"].astype(str),
+            "ticker": frame["ticker"].astype(str).str.upper(),
+            "horizon": frame["horizon"].astype(str),
+            "as_of_date": _iso_col(frame["as_of_date"]),
+            "_issued_sort": _optional_col(frame, "issued_at").fillna("").astype(str),
+            "target_date_est": _iso_col(_optional_col(frame, "target_date_est")),
+            "_direction": _direction_series(_optional_col(frame, "direction"), returns),
+            "_pred_ret": returns,
+            "_implied_close": pd.to_numeric(_optional_col(frame, "implied_close"), errors="coerce").astype(float),
         }
     )
-    return prepared.drop_duplicates(subset=["guess_id"], keep="last")
+    return guesses[guesses["as_of_date"].notna()]
+
+
+def _newest(guesses: pd.DataFrame) -> pd.DataFrame:
+    """Each series' newest ``HISTORY_LIMIT`` guesses, newest first, ordered as FinAiMine-Data orders them."""
+    ordered = guesses.sort_values(["as_of_date", "_issued_sort", "guess_id"], ascending=False)
+    return ordered.groupby(_SERIES, sort=False).head(HISTORY_LIMIT)
+
+
+def _pieces(batches: Iterable[pd.DataFrame]) -> Iterator[pd.DataFrame]:
+    """The default model's guesses, about ``REDUCE_ROWS`` at a time."""
+    held: list[pd.DataFrame] = []
+    for batch in batches:
+        held.append(batch[batch["model_id"].astype(str) == DEFAULT_MODEL_ID])
+        if sum(map(len, held)) >= REDUCE_ROWS:
+            yield pd.concat(held, ignore_index=True)
+            held = []
+    if any(map(len, held)):
+        yield pd.concat(held, ignore_index=True)
+
+
+def _apply_outcomes(
+    batches: Iterable[pd.DataFrame], ids: np.ndarray, shown: np.ndarray
+) -> tuple[np.ndarray, dict[bytes, tuple[str | None, float | None, bool | None, bool | None, str | None]]]:
+    """Each guess's outcome bits, in the order of the sorted ``ids``, and the outcomes of the ``shown`` ones.
+
+    A guess with several outcomes keeps the table's last.
+    """
+    status = np.zeros(len(ids), dtype=np.uint8)
+    details = {}
+    for batch in batches:
+        keys = _id_keys(batch["guess_id"])
+        at = np.minimum(np.searchsorted(ids, keys), len(ids) - 1)
+        known = ids[at] == keys
+        batch, keys, at = batch[known], keys[known], at[known]
+        counted = _bool_series(_optional_col(batch, "counted"))
+        right = _bool_series(_optional_col(batch, "right"))
+        done = (counted.fillna(False) & right.notna()).to_numpy(dtype=bool)
+        is_right = done & right.fillna(False).to_numpy(dtype=bool)
+        status[at] = _SCORED + _DONE * done + _RIGHT * is_right  # for a repeated id, NumPy keeps the last value
+        wanted = shown[at]
+        if wanted.any():
+            rows = batch[wanted]
+            details.update(
+                zip(
+                    keys[wanted].tolist(),
+                    zip(
+                        _iso_col(_optional_col(rows, "target_date")),
+                        map(num, _optional_col(rows, "realized_return")),
+                        map(_opt_bool, counted[wanted]),
+                        map(_opt_bool, right[wanted]),
+                        map(_opt_text, _optional_col(rows, "reason")),
+                    ),
+                )
+            )
+    return status, details
 
 
 def _build_snapshot(
-    guesses: pd.DataFrame,
-    outcomes: pd.DataFrame,
+    guess_batches: Iterable[pd.DataFrame],
+    outcome_batches: Iterable[pd.DataFrame],
     backtests: pd.DataFrame,
 ) -> ForecastSnapshot:
-    past_tests = _past_tests_map(backtests)
-    if guesses.empty or not _REQUIRED_GUESS_COLS.issubset(guesses.columns):
-        return ForecastSnapshot(
-            has_guesses=False,
-            as_of=None,
-            latest_by_ticker={},
-            latest_by_horizon={},
-            history_by_ticker_horizon={},
-            horizon_live={},
-            stock_horizon_live={},
-            past_tests=past_tests,
-        )
+    """The snapshot of these tables. Of all but the newest guesses only an id and a series code are held."""
+    codes: dict[tuple[str, str], int] = {}
+    key_parts: list[np.ndarray] = []
+    code_parts: list[np.ndarray] = []
+    newest = pd.DataFrame()
+    has_guesses = False
+    as_of: str | None = None
+    for piece in _pieces(guess_batches):
+        has_guesses = True
+        guesses = _normalise_guesses(piece)
+        if guesses.empty:
+            continue
+        key_parts.append(_id_keys(guesses["guess_id"]))
+        series = guesses.groupby(_SERIES, sort=False)
+        numbers = np.array([codes.setdefault(key, len(codes)) for key in series.size().index], dtype=np.int32)
+        code_parts.append(numbers[series.ngroup().to_numpy()])
+        as_of = max(filter(None, (as_of, guesses["as_of_date"].max())))
+        newest = _newest(pd.concat([newest, guesses], ignore_index=True))
 
-    sub = guesses[guesses["model_id"].astype(str) == DEFAULT_MODEL_ID]
-    if sub.empty:
-        return ForecastSnapshot(
-            has_guesses=False,
-            as_of=None,
-            latest_by_ticker={},
-            latest_by_horizon={},
-            history_by_ticker_horizon={},
-            horizon_live={},
-            stock_horizon_live={},
-            past_tests=past_tests,
-        )
-
-    pred_ret = pd.to_numeric(sub["predicted_return"], errors="coerce").astype(float)
-    raw_dir = _optional_col(sub, "direction")
-    raw_issued = _optional_col(sub, "issued_at")
-
-    g = pd.DataFrame(
-        {
-            "guess_id": sub["guess_id"].astype(str),
-            "ticker": sub["ticker"].astype(str).str.upper(),
-            "horizon": sub["horizon"].astype(str),
-            "as_of_date": _iso_col(sub["as_of_date"]),
-            "_issued_sort": raw_issued.fillna("").astype(str),
-            "target_date_est": _iso_col(_optional_col(sub, "target_date_est")),
-            "_direction": _direction_series(raw_dir, pred_ret),
-            "_pred_ret": pred_ret,
-            "_implied_close": pd.to_numeric(
-                _optional_col(sub, "implied_close"), errors="coerce"
-            ).astype(float),
-        }
-    )
-
-    # A guess without a usable date can't be placed in time, so it is left out rather than shown.
-    g = g[g["as_of_date"].notna()].reset_index(drop=True)
-    as_of_values = g["as_of_date"]
-    as_of = str(as_of_values.max())[:10] if not as_of_values.empty else None
-
-    out_df = _prepare_outcomes(outcomes)
-    if out_df.empty:
-        g["_scored"] = False
-        g["_out_target_date"] = None
-        g["_realized_return"] = np.nan
-        g["_counted"] = pd.Series(pd.NA, index=g.index, dtype="boolean")
-        g["_right"] = pd.Series(pd.NA, index=g.index, dtype="boolean")
-        g["_reason"] = None
-    else:
-        scored_ids = set(out_df["guess_id"].tolist())
-        g["_scored"] = g["guess_id"].isin(scored_ids)
-        g = g.merge(out_df, on="guess_id", how="left")
-        g["_counted"] = g["_counted"].astype("boolean")
-        g["_right"] = g["_right"].astype("boolean")
-
-    # Vectorised live scoring sums matching FinAiMine-Data's _live_score rules.
-    done = g["_counted"].fillna(False).to_numpy(dtype=bool) & g["_right"].notna().to_numpy(dtype=bool)
-    is_right = done & g["_right"].fillna(False).to_numpy(dtype=bool)
-    is_pending = ~g["_scored"].to_numpy(dtype=bool)
-    score_cols = pd.DataFrame(
-        {
-            "ticker": g["ticker"],
-            "horizon": g["horizon"],
-            "_done": done.astype(np.int64),
-            "_is_right": is_right.astype(np.int64),
-            "_is_pending": is_pending.astype(np.int64),
-        }
-    )
-
-    horizon_live: dict[str, LiveRecord] = {}
-    h_agg = score_cols.groupby("horizon", sort=False)[["_done", "_is_right", "_is_pending"]].sum()
-    for hid, done_n, right_n, pending_n in h_agg.itertuples(name=None):
-        horizon_live[str(hid)] = _make_live_record(int(done_n), int(right_n), int(pending_n))
-
-    stock_horizon_live: dict[tuple[str, str], LiveRecord] = {}
-    sh_agg = score_cols.groupby(["ticker", "horizon"], sort=False)[
-        ["_done", "_is_right", "_is_pending"]
-    ].sum()
-    for (ticker, hid), done_n, right_n, pending_n in sh_agg.itertuples(name=None):
-        stock_horizon_live[(str(ticker), str(hid))] = _make_live_record(
-            int(done_n), int(right_n), int(pending_n)
-        )
-
-    # Sort once newest-first: mirrors FinAiMine-Data's _sort_guesses_newest_first.
-    ordered = g.sort_values(
-        ["as_of_date", "_issued_sort", "guess_id"],
-        ascending=[False, False, False],
-    )
-
-    # Latest row per (ticker, horizon); skip if newest row has non-finite predicted_return.
-    latest_df = ordered.drop_duplicates(subset=["ticker", "horizon"], keep="first")
+    counts = np.zeros((3, len(codes)), dtype=np.int64)
     latest_by_ticker: dict[str, dict[str, _GuessEntry]] = {}
     latest_by_horizon: dict[str, dict[str, _GuessEntry]] = {}
-    for row in latest_df.loc[:, _GUESS_ROW_COLS].itertuples(index=False, name=None):
-        entry = _to_entry(row)
-        if entry.predicted_return is None:
-            continue
-        latest_by_ticker.setdefault(entry.ticker, {})[entry.horizon] = entry
-        latest_by_horizon.setdefault(entry.horizon, {})[entry.ticker] = entry
+    history: dict[tuple[str, str], list[_GuessEntry]] = {}
+    if codes:
+        ids, position = np.unique(np.concatenate(key_parts), return_inverse=True)
+        series_code = np.concatenate(code_parts)
+        del key_parts, code_parts
+        newest_keys = _id_keys(newest["guess_id"])
+        shown = np.zeros(len(ids), dtype=bool)
+        shown[np.searchsorted(ids, newest_keys)] = True
+        status, details = _apply_outcomes(outcome_batches, ids, shown)
+        of_guess = status[position]
+        for row, matches in enumerate((of_guess & _DONE > 0, of_guess & _RIGHT > 0, of_guess == 0)):
+            counts[row] = np.bincount(series_code[matches], minlength=len(codes))
 
-    # Keep only the newest HISTORY_LIMIT guesses per (ticker, horizon) for fast lookups.
-    hist_df = ordered.groupby(["ticker", "horizon"], sort=False).head(HISTORY_LIMIT)
-    history_map: dict[tuple[str, str], list[_GuessEntry]] = {}
-    for row in hist_df.loc[:, _GUESS_ROW_COLS].itertuples(index=False, name=None):
-        entry = _to_entry(row)
-        if entry.predicted_return is None:
-            continue
-        history_map.setdefault((entry.ticker, entry.horizon), []).append(entry)
-    history_by_ticker_horizon = {key: tuple(entries) for key, entries in history_map.items()}
+        texts: dict[str, str] = {}  # each date once
+        seen: set[tuple[str, str]] = set()
+        for key, row in zip(newest_keys.tolist(), newest.itertuples(index=False, name=None)):
+            _, ticker, horizon, as_of_date, _, target, direction, predicted, implied = row
+            series_key = (ticker, horizon)
+            is_latest = series_key not in seen
+            seen.add(series_key)
+            predicted = num(predicted)
+            if predicted is None:  # shown nowhere, and an older guess doesn't take its place as the latest
+                continue
+            out_target, realized, counted, right, reason = details.get(key, (None,) * 5)
+            entry = _GuessEntry(
+                ticker=ticker,
+                horizon=horizon,
+                as_of_date=texts.setdefault(as_of_date, as_of_date),
+                target_date_est=None if _opt_text(target) is None else texts.setdefault(target, target),
+                direction=direction,
+                predicted_return=predicted,
+                implied_close=num(implied),
+                scored=key in details,
+                counted=counted,
+                right=right,
+                out_target_date=_opt_text(out_target),
+                realized_return=realized,
+                reason=reason,
+            )
+            history.setdefault(series_key, []).append(entry)
+            if is_latest:
+                latest_by_ticker.setdefault(ticker, {})[horizon] = entry
+                latest_by_horizon.setdefault(horizon, {})[ticker] = entry
 
+    by_horizon: dict[str, np.ndarray] = {}
+    for (_, horizon), code in codes.items():
+        by_horizon[horizon] = by_horizon.get(horizon, 0) + counts[:, code]
     return ForecastSnapshot(
-        has_guesses=True,
+        has_guesses=has_guesses,
         as_of=as_of,
         latest_by_ticker=latest_by_ticker,
         latest_by_horizon=latest_by_horizon,
-        history_by_ticker_horizon=history_by_ticker_horizon,
-        horizon_live=horizon_live,
-        stock_horizon_live=stock_horizon_live,
-        past_tests=past_tests,
+        history_by_ticker_horizon={key: tuple(entries) for key, entries in history.items()},
+        horizon_live={horizon: _make_live_record(*map(int, total)) for horizon, total in by_horizon.items()},
+        stock_horizon_live={key: _make_live_record(*map(int, counts[:, code])) for key, code in codes.items()},
+        past_tests=_past_tests_map(backtests),
     )
 
 
 def load_forecast_snapshot(wh: Warehouse) -> ForecastSnapshot:
     """Return the cached default-model forecast snapshot for ``wh``."""
-    return wh.derived(PREDICTION_TABLES, "forecast_snapshot", _build_snapshot)
+    tables = wh.pin(PREDICTION_TABLES)
+
+    def build() -> ForecastSnapshot:
+        usable = _REQUIRED_GUESS_COLS.issubset(tables.columns(GUESSES_TABLE))
+        scored = "guess_id" in tables.columns(OUTCOMES_TABLE)
+        snap = _build_snapshot(
+            tables.batches(GUESSES_TABLE, COLUMNS[GUESSES_TABLE]) if usable else (),
+            tables.batches(OUTCOMES_TABLE, COLUMNS[OUTCOMES_TABLE]) if scored else (),
+            tables.table(BACKTESTS_TABLE),
+        )
+        release_build_memory()
+        return snap
+
+    return wh.memo("forecast_snapshot", tables.versions(PREDICTION_TABLES), build)
 
 
 def _forecast_item(snap: ForecastSnapshot, entry: _GuessEntry, spec: HorizonSpec) -> dict[str, Any]:

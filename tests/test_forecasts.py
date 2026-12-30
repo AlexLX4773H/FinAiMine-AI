@@ -460,7 +460,7 @@ def test_unusable_dates_never_break_the_other_forecasts():
         _guess("g-undated", "RELIANCE.NS", "2026-12-08", "1M", 0.02) | {"as_of_date": None},
         _guess("g-bad", "TCS.NS", "2026-12-08", "1W", 0.02) | {"as_of_date": "soon"},
     ]
-    snap = _build_snapshot(pd.DataFrame(guesses), pd.DataFrame(), pd.DataFrame())
+    snap = _build_snapshot([pd.DataFrame(guesses)], [], pd.DataFrame())
     assert snap.as_of == "2026-12-08"
     assert {t: list(by_h) for t, by_h in snap.latest_by_ticker.items()} == {"RELIANCE.NS": ["1W"]}
     entry = snap.latest_by_ticker["RELIANCE.NS"]["1W"]

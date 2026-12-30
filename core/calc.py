@@ -35,7 +35,7 @@ def pct(fraction: object) -> float | None:
     return None if value is None else num(value * 100)
 
 
-def _indian_grouping(digits: str) -> str:
+def group_indian(digits: str) -> str:
     """``894500`` as ``8,94,500``."""
     head, tail = digits[:-3], digits[-3:]
     pairs = [head[max(0, end - 2) : end] for end in range(len(head), 0, -2)][::-1]
@@ -52,11 +52,11 @@ def rupees_text(amount: object) -> str | None:
         return None
     crore = abs(value) / 1e7
     if round(crore, 2) >= 1000:
-        shown = f"{_indian_grouping(f'{crore:.0f}')} crore"
+        shown = f"{group_indian(f'{crore:.0f}')} crore"
     elif crore >= 1:
         shown = f"{crore:.2f} crore"
     else:
-        shown = _indian_grouping(f"{abs(value):.0f}")
+        shown = group_indian(f"{abs(value):.0f}")
     return f"{'-' if value < 0 else ''}₹{shown}"
 
 

@@ -1,8 +1,8 @@
 """FastAPI dependencies shared by the platform routes."""
 
 import logging
+from collections.abc import Callable
 from datetime import date, datetime
-from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import Depends, HTTPException, Request
@@ -13,6 +13,7 @@ from agent.runner import TurnRunner
 from config.settings import Settings
 from core.auth import UI_SESSION_COOKIE, User, WorkspaceUnavailable
 from core.chat_store import ChatStore
+from core.markets import IN, MARKETS, US, Market, MarketId
 from core.state_store import StateStore
 from core.universe import Universe, load_universe
 from core.warehouse import Warehouse
@@ -53,6 +54,13 @@ def get_ollama_client(request: Request) -> httpx.AsyncClient:
 def get_universe(request: Request) -> Universe:
     settings = get_settings(request)
     return load_universe(settings.config_store_path, get_warehouse(request))
+
+
+def get_universe_of(request: Request) -> Callable[[MarketId], Universe]:
+    """Loads a country's universe when asked. Only the chat needs both: every other route is India's."""
+    state = request.app.state
+    warehouses = {IN.id: state.warehouse, US.id: state.us_warehouse}
+    return lambda market: load_universe(state.settings.config_store_path, warehouses[market], market=MARKETS[market])
 
 
 def current_user(request: HTTPConnection) -> User:
@@ -110,4 +118,8 @@ def require_json_write(request: Request, user: User = Depends(current_user)) -> 
 
 def today_ist() -> date:
     """Today's date in India (a dependency so tests can pin it)."""
-    return datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    return today_in(IN)
+
+
+def today_in(market: Market) -> date:
+    return datetime.now(market.tz).date()
