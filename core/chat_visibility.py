@@ -1,18 +1,22 @@
-"""Which saved answers an account may see once its predictions are turned off.
+"""Which saved answers an account may see once its predictions or its US stocks are turned off.
 
-Nothing is deleted: the answers come back if predictions are turned on again.
+Nothing is deleted: the answers come back if they are turned on again.
 """
 
 from collections.abc import Sequence
 from dataclasses import replace
 
 from core.chat_store import MessageRecord
+from core.markets import MARKETS
 
 PREDICTION_TOOL = "get_predictions"
 PREDICTION_SOURCES = frozenset(
-    {"gold_predictions", "gold_prediction_guesses", "gold_prediction_outcomes", "gold_prediction_backtests"}
+    market.db_prefix + table
+    for market in MARKETS.values()
+    for table in ("gold_predictions", "gold_prediction_guesses", "gold_prediction_outcomes", "gold_prediction_backtests")
 )
 HIDDEN_ANSWER_TEXT = "This answer is hidden because model estimates are not available to this account."
+HIDDEN_US_ANSWER_TEXT = "This answer is hidden because US stocks are not available to this account."
 
 
 def message_has_source(msg: MessageRecord, tables: frozenset[str]) -> bool:
@@ -47,5 +51,20 @@ def without_predictions(messages: Sequence[MessageRecord]) -> list[MessageRecord
     hidden = prediction_answer_ids(messages)
     return [
         replace(msg, text=HIDDEN_ANSWER_TEXT, steps=[], sources=[]) if msg.id in hidden else msg
+        for msg in messages
+    ]
+
+
+def without_us(messages: Sequence[MessageRecord]) -> list[MessageRecord]:
+    """The chat with the answers that used US data, or could repeat it, replaced by a short note.
+
+    ``uses_us`` already carries over from answer to answer, so later ones are not hidden for their place
+    in the chat: those written without access never saw US data. Apply ``without_predictions`` first, because
+    it reads the steps and sources that this removes.
+    """
+    return [
+        replace(msg, text=HIDDEN_US_ANSWER_TEXT, steps=[], sources=[], cross_country=False)
+        if msg.role == "assistant" and msg.uses_us
+        else msg
         for msg in messages
     ]

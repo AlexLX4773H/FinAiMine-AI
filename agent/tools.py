@@ -1,20 +1,35 @@
 """Warehouse-backed LangChain tools for the FinAiMine Assistant."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+import functools
+import inspect
 import json
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
+from urllib.parse import quote
 
 import httpx
 from langchain_core.tools import BaseTool, tool
 import pandas as pd
 from pydantic import BeforeValidator
 
-from api.schemas import ModelOut, StockRow
+from agent.countries import (
+    COUNTRY_NAMES,
+    CURRENCY_WORDS,
+    MAX_TOOL_OUTPUT_CHARS,
+    MarketData,
+    Result,
+    describe,
+    dumps,
+    index_of,
+    serialise,
+    source_names,
+)
+from api.schemas import ModelOut, NewsItem, NewsResponse, SearchResult, StockRow, StocksResponse
 from config.settings import Settings
 from core.auth import Role, SESSION_SCOPE_HEADER, UI_SESSION_COOKIE, WorkspaceUnavailable
-from core.calc import round_or_none, rupees_text
+from core.calc import round_or_none
 from core.forecasts import (
     GUESSES_TABLE,
     HORIZON_BY_ID,
@@ -28,6 +43,7 @@ from core.forecasts import (
 )
 from core.funds import FUNDS_SOURCE, build_fund_detail, build_funds_response
 from core.market import build_market_overview
+from core.markets import IN, MARKETS, US, Market
 from core.news import query_news
 from core.search import search
 from core.state_store import StateStore
@@ -40,16 +56,16 @@ from core.stock_rows import (
     load_snapshot,
     normalise_symbol,
 )
-from core.universe import Universe
+from core.universe import Universe, UniverseStock
 from core.warehouse import Warehouse
 from core.wiki import AccessDenied, WIKI_SOURCE, search_wiki
 
-MAX_TOOL_OUTPUT_CHARS = 6000
 MAX_HISTORY_POINTS = 24
 MAX_COMPARE_SYMBOLS = 6
 MAX_SCREEN_LIMIT = 10
 MAX_NEWS_LIMIT = 10
 MAX_NEWS_DAYS = 30
+MAX_ALSO_FOUND = 3
 
 Period = Literal["1m", "3m", "6m", "ytd", "1y", "3y", "5y", "10y"]
 SortField = Literal[
@@ -67,6 +83,8 @@ SortField = Literal[
     "market_cap",
     "close",
 ]
+# Delivery is an Indian figure: the US has none to sort by.
+UsSortField = Literal[tuple(name for name in get_args(SortField) if name != "delivery_pct")]
 SortOrder = Literal["desc", "asc"]
 SentimentFilter = Literal["bullish", "bearish", "neutral"]
 
@@ -127,12 +145,27 @@ _GET_PREDICTIONS_DESC = (
 )
 
 
-@dataclass(frozen=True)
-class MarketData:
-    """One country's tables and tracked stocks; ``warehouse.market`` says which country."""
-
-    warehouse: Warehouse
-    universe: Universe
+_FIND_SECURITIES_DESC = (
+    "Search tracked NSE stocks, mutual funds, and NIFTY 50 by symbol, code, or name prefix. "
+    "Prices are in rupees; null means FinAiMine has no value."
+)
+_PRICE_HISTORY_DESC = (
+    "Get return, high/low, drawdown, NIFTY 50 comparison, and up to 24 sampled points for an NSE symbol or 'nifty50' "
+    "over period (1m, 3m, 6m, ytd, 1y, 3y, 5y, 10y). Prices are in rupees; null means FinAiMine has no value."
+)
+_SCREEN_STOCKS_DESC = (
+    "Screen and rank tracked Nifty 50 stocks by sort_by and order ('desc' or 'asc'), up to 10 rows, excluding nulls; "
+    "optional filters: delivery_spike, rsi_min, rsi_max, above_sma_200. Prices are in rupees; null means FinAiMine has no value."
+)
+_GET_NEWS_DESC = (
+    "Get recent news articles and sentiment counts, optionally filtered by NSE symbols, sentiment ('bullish', 'bearish', "
+    "or 'neutral'), days (1 to 30, default 7), and limit (1 to 10, default 10). Prices are in rupees; null means FinAiMine has no value."
+)
+_GET_MY_WATCHLIST_DESC = (
+    "Get the signed-in user's saved watchlist stocks and mutual funds with their tracked names. "
+    "Prices are in rupees; null means FinAiMine has no value."
+)
+_OWN_RETURNS_NOTE = "Each return is in the stock's own currency."
 
 
 @dataclass(frozen=True)
@@ -154,46 +187,26 @@ class ToolContext:
     session_cookie: str | None = field(default=None, repr=False)
     other: MarketData | None = None
 
-
-def _dumps(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, ensure_ascii=False, allow_nan=False)
-
-
-def _serialise(payload: dict[str, Any], list_targets: Sequence[tuple[dict[str, Any], str]] = ()) -> str:
-    """Serialise ``payload`` to JSON, trimming list targets to stay within ``MAX_TOOL_OUTPUT_CHARS``."""
-    encoded = _dumps(payload)
-    if len(encoded) <= MAX_TOOL_OUTPUT_CHARS:
-        return encoded
-    if list_targets:
-        payload["truncated"] = True
-        while len(_dumps(payload)) > MAX_TOOL_OUTPUT_CHARS:
-            non_empty = [
-                (container, key)
-                for container, key in list_targets
-                if isinstance(container.get(key), list) and container[key]
-            ]
-            if not non_empty:
-                break
-            container, key = max(non_empty, key=lambda pair: len(pair[0][pair[1]]))
-            container[key].pop()
-        encoded = _dumps(payload)
-    return encoded
+    @property
+    def screen(self) -> MarketData:
+        return MarketData(self.warehouse, self.universe, self.today)
 
 
 def _not_tracked(label: str) -> str:
-    return _dumps({"error": f"FinAiMine doesn't track {label}.", "source": None, "as_of": None})
+    return dumps({"error": f"FinAiMine doesn't track {label}.", "source": None, "as_of": None})
 
 
-def _is_nifty_name(raw: str) -> bool:
-    return raw.strip().lower() in ("nifty50", "nifty 50", "^nsei")
+INDEX_LABELS = {"IN": "NIFTY 50", "US": "S&P 500"}
+INDEX_SYMBOLS = {"IN": "nifty50", "US": "sp500"}
 
 
 def _clean_symbol_label(raw: object) -> str:
     text = str(raw or "").strip()
     if not text:
         return ""
-    if _is_nifty_name(text):
-        return "NIFTY 50"
+    index = index_of(text)
+    if index is not None:
+        return INDEX_LABELS[index]
     return normalise_symbol(text)
 
 
@@ -212,9 +225,13 @@ def result_provenance(tool_output: str) -> tuple[str | None, str | None]:
     return clean_source, clean_as_of
 
 
-def step_label(tool_name: str, args: dict) -> str:
-    """Return the plain-language step label shown in the UI for a tool call."""
+def step_label(tool_name: str, args: dict, screen: Market = IN) -> str:
+    """Return the plain-language step label shown in the UI for a tool call made on ``screen``."""
     safe_args = args if isinstance(args, dict) else {}
+    named = _lower_text(safe_args.get("country"))
+    market = next((m for m in MARKETS.values() if COUNTRY_NAMES[m.id].lower() == named), screen)
+    # Only the other country is named: the user knows which screen they are on.
+    away = f"{COUNTRY_NAMES[market.id]} " if market != screen else ""
     if tool_name == "find_securities":
         query = " ".join(str(safe_args.get("query") or "").split())
         if not query:
@@ -246,10 +263,10 @@ def step_label(tool_name: str, args: dict) -> str:
         return "Comparing stocks"
 
     if tool_name == "screen_stocks":
-        return "Screening the Nifty 50"
+        return f"Screening the {market.index_name}"
 
     if tool_name == "get_market_overview":
-        return "Reading the market overview"
+        return f"Reading the {away}market overview"
 
     if tool_name == "get_predictions":
         sym = _clean_symbol_label(safe_args.get("symbol"))
@@ -260,8 +277,8 @@ def step_label(tool_name: str, args: dict) -> str:
         if sym:
             return f"Reading {sym} predictions"
         if horizon:
-            return f"Reading {horizon} predictions"
-        return "Reading predictions"
+            return f"Reading {away}{horizon} predictions"
+        return f"Reading {away}predictions"
 
     if tool_name == "search_workspace_wiki":
         return "Searching the FinAiMine Wiki"
@@ -272,7 +289,7 @@ def step_label(tool_name: str, args: dict) -> str:
             syms = [label for s in raw_syms if (label := _clean_symbol_label(s))]
             if syms:
                 return f"Reading news for {', '.join(syms)}"
-        return "Reading market news"
+        return f"Reading {away}market news"
 
     if tool_name == "get_funds":
         raw_codes = safe_args.get("codes")
@@ -288,25 +305,34 @@ def step_label(tool_name: str, args: dict) -> str:
     return f"Running {tool_name}"
 
 
-def _brief_model(model: ModelOut | None) -> dict[str, Any] | None:
+def _brief_model(result: Result, data: MarketData, model: ModelOut | None) -> dict[str, Any] | None:
     """Return a compact model estimate together with its baseline and beats_baseline flag."""
     if model is None:
         return None
     return {
         "predicted_return_pct": model.predicted_return_pct,
-        "implied_close": model.implied_close,
+        "implied_close": result.price(data, model.implied_close, model.as_of_date),
         "baseline_return_pct": model.baseline_return_pct,
         "beats_baseline": model.beats_baseline,
     }
 
 
-def _row_summary(row: StockRow, model: ModelOut | None, *, include_predictions: bool) -> dict[str, Any]:
+def _without_delivery(data: MarketData, fields: dict[str, Any]) -> dict[str, Any]:
+    """The fields without the delivery ones for a US stock, which never has them."""
+    if data.market == IN:
+        return fields
+    return {key: value for key, value in fields.items() if not key.startswith("delivery_")}
+
+
+def _row_summary(
+    result: Result, data: MarketData, row: StockRow, model: ModelOut | None, as_of: str | None, *, include_predictions: bool
+) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "symbol": row.symbol,
         "name": row.name,
         "date": row.date,
-        "close": row.close,
-        "change": row.change,
+        "close": result.price(data, row.close, row.date),
+        "change": result.price(data, row.change, row.date),
         "ret_1d_pct": row.ret_1d_pct,
         "ret_1w_pct": row.ret_1w_pct,
         "ret_1m_pct": row.ret_1m_pct,
@@ -320,29 +346,50 @@ def _row_summary(row: StockRow, model: ModelOut | None, *, include_predictions: 
         "sentiment_7d": row.sentiment_7d.model_dump(),
     }
     if include_predictions:
-        summary["model"] = _brief_model(model)
+        summary["model"] = _brief_model(result, data, model)
     summary.update(
         {
             "pe": row.pe,
-            "market_cap": rupees_text(row.market_cap),
+            "market_cap": result.large(data, row.market_cap, as_of),
             "volatility_20d_pct": row.volatility_20d_pct,
             "pos_52w": row.pos_52w,
             "above_sma_200": row.above_sma_200,
         }
     )
-    return summary
+    return _without_delivery(data, summary)
 
 
-def _compact_mover(row: StockRow) -> dict[str, Any]:
+def _compact_mover(result: Result, data: MarketData, row: StockRow) -> dict[str, Any]:
+    return _without_delivery(
+        data,
+        {
+            "symbol": row.symbol,
+            "name": row.name,
+            "close": result.price(data, row.close, row.date),
+            "change": result.price(data, row.change, row.date),
+            "ret_1d_pct": row.ret_1d_pct,
+            "delivery_pct": row.delivery_pct,
+            "delivery_spike": row.delivery_spike,
+        },
+    )
+
+
+def _news_item(data: MarketData, item: NewsItem) -> dict[str, Any]:
     return {
-        "symbol": row.symbol,
-        "name": row.name,
-        "close": row.close,
-        "change": row.change,
-        "ret_1d_pct": row.ret_1d_pct,
-        "delivery_pct": row.delivery_pct,
-        "delivery_spike": row.delivery_spike,
+        "published_at_ist" if data.market == IN else "published_at": item.published_at_ist,
+        "source": item.source,
+        "headline": item.headline,
+        "snippet": item.snippet,
+        "symbols": item.symbols,
+        "sentiment_label": item.sentiment_label,
+        "sentiment_compound": item.sentiment_compound,
+        "url": item.url,
     }
+
+
+def _shared_day(days: Sequence[str | None]) -> str | None:
+    """The latest day that every country's data reaches."""
+    return min((day for day in days if day is not None), default=None)
 
 
 def _cutoff_for(anchor: date, period: str) -> date:
@@ -421,6 +468,8 @@ def _resolve_watchlist_items(raw: Any, ctx: ToolContext) -> tuple[list[dict[str,
         raw_id = entry.get("id")
         if kind not in ("stock", "fund") or not isinstance(raw_id, str) or not raw_id.strip():
             continue
+        if kind == "fund" and ctx.warehouse.market == US:
+            continue
         if kind == "fund":
             has_funds = True
         parsed.append((kind, raw_id.strip()))
@@ -440,10 +489,29 @@ def _resolve_watchlist_items(raw: Any, ctx: ToolContext) -> tuple[list[dict[str,
     return items, has_funds
 
 
-def _tool_with_doc(fn: Callable[..., str], description: str) -> BaseTool:
-    """Wrap ``fn`` as a LangChain tool with ``description`` set on both the tool and its schema."""
-    fn.__doc__ = description
-    return tool(fn)
+def _offer(
+    fn: Callable[..., str], description: str, *, without: Sequence[str] = (), types: Mapping[str, Any] | None = None
+) -> BaseTool:
+    """``fn`` as a LangChain tool. The model never sees the ``without`` arguments: they keep their defaults.
+
+    ``types`` narrows what an argument accepts.
+    """
+
+    @functools.wraps(fn)
+    def call(**arguments: Any) -> str:
+        return fn(**arguments)
+
+    signature = inspect.signature(fn)
+    shown = [
+        p.replace(annotation=(types or {}).get(p.name, p.annotation))
+        for p in signature.parameters.values()
+        if p.name not in without
+    ]
+    call.__name__ = fn.__name__.lstrip("_")
+    call.__doc__ = description
+    call.__signature__ = signature.replace(parameters=shown)
+    call.__annotations__ = {p.name: p.annotation for p in shown} | {"return": str}
+    return tool(call)
 
 
 def _upper_text(value: object) -> object:
@@ -451,133 +519,200 @@ def _upper_text(value: object) -> object:
     return value.strip().upper() or None if isinstance(value, str) else value
 
 
+def _lower_text(value: object) -> object:
+    return value.strip().lower() or None if isinstance(value, str) else value
+
+
+Country = Annotated[Literal["india", "us"] | None, BeforeValidator(_lower_text)]
+
+
 def make_tools(ctx: ToolContext) -> list[BaseTool]:
-    """Build the nine warehouse-backed tools bound to ``ctx`` in design order."""
+    """Build the warehouse-backed tools bound to ``ctx`` in design order."""
+    screen = ctx.screen
+    american = screen.market == US
+    # Only an account that may read both countries is offered the choice.
+    choice = ctx.other is not None
+    no_choice = () if choice else ("country",)
 
-    @tool
-    def find_securities(query: str) -> str:
-        """Search tracked NSE stocks, mutual funds, and NIFTY 50 by symbol, code, or name prefix. Prices are in rupees; null means FinAiMine has no value."""
-        resp = search(ctx.warehouse, ctx.universe, ctx.settings, query)
-        if len(resp.results) == 1 and resp.results[0].kind == "stock":
+    def begin() -> Result:
+        return Result(screen, ctx.other)
+
+    def stocks_of(data: MarketData) -> StocksResponse:
+        return build_stocks_response(data.warehouse, data.universe, ctx.settings, predictions=ctx.predictions)
+
+    def model_of(data: MarketData, symbol: str) -> ModelOut | None:
+        if not ctx.predictions:
+            return None
+        detail = build_detail(data.warehouse, data.universe, ctx.settings, symbol)
+        return detail.model if detail is not None else None
+
+    def _find_securities(query: str) -> str:
+        result = begin()
+        hits: list[tuple[MarketData, list[SearchResult]]] = []
+        for data in result.countries:
+            items = search(data.warehouse, data.universe, ctx.settings, query).results
+            # Funds have no place on the US screen.
+            hits.append((data, [item for item in items if not (american and item.kind == "fund")]))
+        own = hits[0][1]
+        away = [(data, item) for data, items in hits[1:] for item in items]
+        one = (screen, own[0]) if len(own) == 1 else away[0] if len(away) == 1 and not own else None
+        if one is not None and one[1].kind == "stock":
             # Given only a name and a price, the model fills in market cap and the like from memory.
-            return _get_stock(resp.results[0].id)
-        snap = load_snapshot(ctx.warehouse)
-        funds_resp = build_funds_response(ctx.warehouse, ctx.universe)
+            data, item = one
+            others = [
+                f"{other.id} ({other.name}), on the {result.name(where)} screen"
+                for where, other in away
+                if other.id != item.id
+            ]
+            found = result.find(item.id, result.name(data).lower())
+            if found is not None:
+                return _stock_text(result, *found, also_found=others[:MAX_ALSO_FOUND])
 
-        kinds = {item.kind for item in resp.results}
-        has_stocks = bool(kinds & {"stock", "index"})
-        has_funds = "fund" in kinds
-        if has_stocks and not has_funds:
-            source = "gold_stock_features"
-            as_of = snap.as_of
-        elif has_funds and not has_stocks:
-            source = FUNDS_SOURCE
-            as_of = funds_resp.as_of
-        else:
-            source = f"gold_stock_features,{FUNDS_SOURCE}"
-            dates = [d for d in (snap.as_of, funds_resp.as_of) if d is not None]
-            as_of = max(dates, default=None)
+        sources: list[str] = []
+        days: list[str | None] = []
+        results: list[dict[str, Any]] = []
+        filled = [(data, items) for data, items in hits if items]
+        for data, items in filled or hits[:1]:
+            snap_day = load_snapshot(data.warehouse).as_of
+            kinds = {item.kind for item in items}
+            has_stocks = bool(kinds & {"stock", "index"})
+            has_funds = "fund" in kinds
+            of_country: list[str | None] = []
+            if has_stocks or not has_funds:
+                sources.append(source_names(data.market, "gold_stock_features"))
+                of_country.append(snap_day)
+            if has_funds or not (has_stocks or american):
+                sources.append(FUNDS_SOURCE)
+                of_country.append(build_funds_response(data.warehouse, data.universe).as_of)
+            days.append(max((day for day in of_country if day is not None), default=None))
+            for item in items:
+                row = item.model_dump()
+                if item.kind == "stock":
+                    row["last"] = result.price(data, item.last, snap_day)
+                elif item.kind == "index" and (american or result.is_foreign(data)):
+                    row["unit"] = "points"
+                if result.is_foreign(data):
+                    row["screen"] = result.name(data)
+                results.append(row)
 
         payload: dict[str, Any] = {
-            "source": source,
-            "as_of": as_of,
+            "source": ",".join(sources),
+            "as_of": _shared_day(days),
             "query": query.strip(),
-            "results": [item.model_dump() for item in resp.results],
+            "results": results,
         }
-        if resp.results:
-            payload["note"] = "This only identifies securities. Before stating any other figure, call get_stock or get_funds."
-        return _serialise(payload, [(payload, "results")])
+        if results:
+            lookups = "get_stock" if american else "get_stock or get_funds"
+            payload["note"] = f"This only identifies securities. Before stating any other figure, call {lookups}."
+        return result.text(payload, [(payload, "results")], found=[data for data, _ in filled], subject=None)
 
     def _get_stock(symbol: str) -> str:
+        result = begin()
+        found = result.find(symbol)
+        return _not_tracked(normalise_symbol(symbol)) if found is None else _stock_text(result, *found)
+
+    def _stock_text(
+        result: Result, data: MarketData, stock: UniverseStock, *, also_found: Sequence[str] = ()
+    ) -> str:
         detail = build_detail(
-            ctx.warehouse, ctx.universe, ctx.settings, symbol, predictions=ctx.predictions
+            data.warehouse, data.universe, ctx.settings, stock.symbol, predictions=ctx.predictions
         )
         if detail is None:
-            return _not_tracked(normalise_symbol(symbol))
+            return _not_tracked(stock.symbol)
+        row = next((r for r in stocks_of(data).stocks if r.symbol == detail.symbol), None)
+        quote_day = detail.quote.date or detail.as_of
 
-        stocks_resp = build_stocks_response(
-            ctx.warehouse, ctx.universe, ctx.settings, predictions=ctx.predictions
-        )
-        row = next((r for r in stocks_resp.stocks if r.symbol == detail.symbol), None)
+        def price(amount: float | None) -> float | str | None:
+            return result.price(data, amount, quote_day)
 
         payload: dict[str, Any] = {
-            "source": detail.source,
+            "source": source_names(data.market, detail.source),
             "as_of": detail.as_of,
             "symbol": detail.symbol,
             "ticker": detail.ticker,
             "name": detail.name,
             "date": detail.quote.date,
-            "close": detail.quote.close,
-            "change": detail.quote.change,
+            "close": price(detail.quote.close),
+            "change": price(detail.quote.change),
             "ret_1d_pct": detail.quote.change_pct,
             "ret_1w_pct": row.ret_1w_pct if row is not None else None,
             "ret_1m_pct": row.ret_1m_pct if row is not None else None,
             "ret_1y_pct": row.ret_1y_pct if row is not None else None,
             "excess_1d_pts": detail.quote.excess_1d_pts,
             "excess_1m_pts": row.excess_1m_pts if row is not None else None,
-            "prev_close": detail.quote.prev_close,
-            "open": detail.quote.open,
-            "high": detail.quote.high,
-            "low": detail.quote.low,
+            "prev_close": price(detail.quote.prev_close),
+            "open": price(detail.quote.open),
+            "high": price(detail.quote.high),
+            "low": price(detail.quote.low),
             "volume": detail.quote.volume,
             "delivery_qty": detail.quote.delivery_qty,
             "delivery_pct": detail.quote.delivery_pct,
             "delivery_avg_20_pct": detail.quote.delivery_avg_20_pct,
             "delivery_spike": detail.quote.delivery_spike,
-            "week_52_high": detail.quote.week_52_high,
-            "week_52_low": detail.quote.week_52_low,
+            "week_52_high": price(detail.quote.week_52_high),
+            "week_52_low": price(detail.quote.week_52_low),
             "pos_52w": detail.quote.pos_52w,
             "rsi_14": detail.technicals.rsi_14,
-            "macd": detail.technicals.macd,
-            "macd_signal": detail.technicals.macd_signal,
-            "macd_hist": detail.technicals.macd_hist,
-            "sma_20": detail.technicals.sma_20,
-            "sma_50": detail.technicals.sma_50,
-            "sma_200": detail.technicals.sma_200,
-            "atr_14": detail.technicals.atr_14,
+            "macd": price(detail.technicals.macd),
+            "macd_signal": price(detail.technicals.macd_signal),
+            "macd_hist": price(detail.technicals.macd_hist),
+            "sma_20": price(detail.technicals.sma_20),
+            "sma_50": price(detail.technicals.sma_50),
+            "sma_200": price(detail.technicals.sma_200),
+            "atr_14": price(detail.technicals.atr_14),
             "above_sma_200": row.above_sma_200 if row is not None else None,
             "volatility_20d_pct": row.volatility_20d_pct if row is not None else None,
             "sentiment_7d": row.sentiment_7d.model_dump() if row is not None else None,
         }
         if ctx.predictions:
-            payload["model"] = detail.model.model_dump() if detail.model is not None else None
-            forecasts = forecasts_for(ctx.warehouse, detail.ticker)
+            model = detail.model
+            payload["model"] = None
+            if model is not None:
+                payload["model"] = model.model_dump() | {
+                    "implied_close": result.price(data, model.implied_close, model.as_of_date)
+                }
+            forecasts = forecasts_for(data.warehouse, detail.ticker, functools.partial(result.price, data))
             payload["forecasts"] = forecasts
             if forecasts:
-                payload["source"] = f"{detail.source},{GUESSES_TABLE}"
+                payload["source"] = source_names(data.market, f"{detail.source},{GUESSES_TABLE}")
         fundamentals = detail.fundamentals.model_dump() if detail.fundamentals is not None else None
         if fundamentals is not None:
-            fundamentals.update({key: rupees_text(fundamentals[key]) for key in ("market_cap", "revenue", "net_income")})
+            fundamentals["eps"] = result.price(data, fundamentals["eps"], detail.as_of)
+            for key in ("market_cap", "revenue", "net_income"):
+                fundamentals[key] = result.large(data, fundamentals[key], detail.as_of)
         payload["fundamentals"] = fundamentals
-        return _serialise(payload, [(payload, "forecasts")] if ctx.predictions else ())
+        if also_found:
+            payload["also_found"] = list(also_found)
+        payload = _without_delivery(data, payload)
+        trim = [(payload, "forecasts")] if ctx.predictions else ()
+        return result.text(payload, trim, found=[data], subject="This stock is")
 
-    _get_stock.__name__ = "get_stock"
-    get_stock = _tool_with_doc(
-        _get_stock, _GET_STOCK_DESC if ctx.predictions else _GET_STOCK_DESC_NO_PREDICTIONS
-    )
-
-    @tool
-    def get_price_history(symbol: str, period: Period = "6m") -> str:
-        """Get return, high/low, drawdown, NIFTY 50 comparison, and up to 24 sampled points for an NSE symbol or 'nifty50' over period (1m, 3m, 6m, ytd, 1y, 3y, 5y, 10y). Prices are in rupees; null means FinAiMine has no value."""
-        is_nifty = _is_nifty_name(symbol)
-        if is_nifty:
-            nifty_hist = build_nifty_history(ctx.warehouse, None, None)
-            canonical_symbol = "nifty50"
-            source = nifty_hist.source
-            as_of = nifty_hist.as_of
-            bars: Sequence[Any] = nifty_hist.bars
+    def _get_price_history(symbol: str, period: Period = "6m") -> str:
+        result = begin()
+        index = next((data for data in result.countries if data.market.id == index_of(symbol)), None)
+        if index is not None:
+            data = index
+            index_hist = build_nifty_history(data.warehouse, None, None)
+            canonical_symbol = INDEX_SYMBOLS[data.market.id]
+            source, as_of = index_hist.source, index_hist.as_of
+            bars: Sequence[Any] = index_hist.bars
         else:
-            stock_hist = build_stock_history(ctx.warehouse, ctx.universe, ctx.settings, symbol, None, None)
+            located = result.find(symbol)
+            stock_hist = None
+            if located is not None:
+                data, stock = located
+                stock_hist = build_stock_history(
+                    data.warehouse, data.universe, ctx.settings, stock.symbol, None, None
+                )
             if stock_hist is None:
                 return _not_tracked(normalise_symbol(symbol))
             canonical_symbol = stock_hist.symbol
-            source = stock_hist.source
-            as_of = stock_hist.as_of
+            source, as_of = stock_hist.source, stock_hist.as_of
             bars = stock_hist.bars
-            nifty_hist = build_nifty_history(ctx.warehouse, None, None)
+            index_hist = build_nifty_history(data.warehouse, None, None)
 
         anchor = date.fromisoformat(as_of) if as_of is not None else (
-            date.fromisoformat(bars[-1].date) if bars else ctx.today
+            date.fromisoformat(bars[-1].date) if bars else data.today
         )
         cutoff = _cutoff_for(anchor, period)
 
@@ -586,48 +721,69 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         )
         return_pct = round_or_none(raw_ret, 2)
 
-        if is_nifty:
-            nifty_return_pct = return_pct
+        if index is not None:
+            index_return_pct = return_pct
             excess_pts = 0.0 if return_pct is not None else None
         else:
-            _, _, _, _, _, _, raw_nifty_ret = _window_bars_and_return(nifty_hist.bars, as_of, cutoff)
-            nifty_return_pct = round_or_none(raw_nifty_ret, 2)
+            _, _, _, _, _, _, raw_index_ret = _window_bars_and_return(index_hist.bars, as_of, cutoff)
+            index_return_pct = round_or_none(raw_index_ret, 2)
             excess_pts = (
-                round_or_none(raw_ret - raw_nifty_ret, 2)
-                if raw_ret is not None and raw_nifty_ret is not None
+                round_or_none(raw_ret - raw_index_ret, 2)
+                if raw_ret is not None and raw_index_ret is not None
                 else None
             )
+
+        def close_on(close: float | None, day: str | None) -> float | str | None:
+            return close if index is not None else result.price(data, close, day)
 
         valid = [(bar.date, bar.close) for bar in window if bar.close is not None]
         if valid:
             high_date, high_close = max(valid, key=lambda pair: pair[1])
             low_date, low_close = min(valid, key=lambda pair: pair[1])
-            high = {"close": high_close, "date": high_date}
-            low = {"close": low_close, "date": low_date}
+            high = {"close": close_on(high_close, high_date), "date": high_date}
+            low = {"close": close_on(low_close, low_date), "date": low_date}
         else:
             high = None
             low = None
 
+        against = (
+            {"nifty_return_pct": index_return_pct}
+            if data.market == IN
+            else {"index": data.market.index_name, "index_return_pct": index_return_pct}
+        )
         payload: dict[str, Any] = {
-            "source": source,
+            "source": source_names(data.market, source),
             "as_of": as_of,
             "symbol": canonical_symbol,
             "period": period,
             "from": from_date,
             "to": to_date,
-            "start_close": start_close,
-            "end_close": end_close,
+            "start_close": close_on(start_close, from_date),
+            "end_close": close_on(end_close, to_date),
             "return_pct": return_pct,
             "high": high,
             "low": low,
             "max_drawdown_pct": _max_drawdown_pct(window),
-            "nifty_return_pct": nifty_return_pct,
+            **against,
             "excess_pts": excess_pts,
             "points": _sample_points(window),
         }
+        if index is not None and (american or result.is_foreign(data)):
+            payload["unit"] = "points"
+        notes: list[str] = []
         if window and not has_full:
-            payload["note"] = f"History starts {from_date}, which does not cover the full {period} window."
-        return _serialise(payload, [(payload, "points")])
+            notes.append(f"History starts {from_date}, which does not cover the full {period} window.")
+        if index is None and result.is_foreign(data):
+            notes.append(f"The points are in {CURRENCY_WORDS[data.market.id]}, and returns are in the stock's own currency.")
+        if notes:
+            payload["note"] = " ".join(notes)
+        return result.text(
+            payload,
+            [(payload, "points")],
+            found=[data],
+            subject="This stock is" if index is None else "This index is",
+            money=index is None,
+        )
 
     def _compare_stocks(symbols: list[str]) -> str:
         cleaned: list[str] = []
@@ -639,50 +795,52 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                 cleaned.append(norm)
 
         if len(cleaned) < 2:
-            return _dumps({"error": "Provide 2 to 6 NSE symbols to compare.", "source": None, "as_of": None})
+            kind = "US" if american else "NSE"
+            return dumps({"error": f"Provide 2 to 6 {kind} symbols to compare.", "source": None, "as_of": None})
 
         truncated = len(cleaned) > MAX_COMPARE_SYMBOLS
         if truncated:
             cleaned = cleaned[:MAX_COMPARE_SYMBOLS]
 
-        stocks_resp = build_stocks_response(
-            ctx.warehouse, ctx.universe, ctx.settings, predictions=ctx.predictions
-        )
-        by_symbol = {row.symbol: row for row in stocks_resp.stocks}
-        found: list[dict[str, Any]] = []
+        result = begin()
+        located: dict[tuple[str, str], MarketData] = {}
         not_tracked: list[str] = []
         for sym in cleaned:
-            row = by_symbol.get(sym)
-            if row is None:
+            hit = result.find(sym)
+            if hit is None:
                 not_tracked.append(sym)
-                continue
-            model = None
-            if ctx.predictions:
-                detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, sym)
-                model = detail.model if detail is not None else None
-            found.append(_row_summary(row, model, include_predictions=ctx.predictions))
+            else:
+                located[(hit[0].market.id, hit[1].symbol)] = hit[0]
+        responses = {data.market.id: stocks_of(data) for data in located.values()}
+        found: list[dict[str, Any]] = []
+        for (market, sym), data in located.items():
+            response = responses[market]
+            row = next(r for r in response.stocks if r.symbol == sym)
+            model = model_of(data, sym)
+            found.append(
+                _row_summary(result, data, row, model, response.as_of, include_predictions=ctx.predictions)
+            )
 
         if not found:
             return _not_tracked(", ".join(not_tracked))
 
+        used = [data for data in result.countries if data.market.id in responses]
         payload: dict[str, Any] = {
-            "source": stocks_resp.source,
-            "as_of": stocks_resp.as_of,
+            "source": ",".join(source_names(data.market, responses[data.market.id].source) for data in used),
+            "as_of": _shared_day([response.as_of for response in responses.values()]),
             "stocks": found,
         }
         if not_tracked:
             payload["not_tracked"] = not_tracked
         if truncated:
             payload["truncated"] = True
-        return _serialise(payload, [(payload, "stocks")])
+        if len(used) > 1:
+            payload["note"] = _OWN_RETURNS_NOTE
+        away = [sym for (_, sym), data in located.items() if result.is_foreign(data)]
+        subject = f"{', '.join(away)} {'is' if len(away) == 1 else 'are'}"
+        return result.text(payload, [(payload, "stocks")], found=used, subject=subject)
 
-    _compare_stocks.__name__ = "compare_stocks"
-    compare_stocks = _tool_with_doc(
-        _compare_stocks, _COMPARE_STOCKS_DESC if ctx.predictions else _COMPARE_STOCKS_DESC_NO_PREDICTIONS
-    )
-
-    @tool
-    def screen_stocks(
+    def _screen_stocks(
         sort_by: SortField = "ret_1d_pct",
         order: SortOrder = "desc",
         limit: int = MAX_SCREEN_LIMIT,
@@ -690,11 +848,11 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         rsi_min: float | None = None,
         rsi_max: float | None = None,
         above_sma_200: bool | None = None,
+        country: Country = None,
     ) -> str:
-        """Screen and rank tracked Nifty 50 stocks by sort_by and order ('desc' or 'asc'), up to 10 rows, excluding nulls; optional filters: delivery_spike, rsi_min, rsi_max, above_sma_200. Prices are in rupees; null means FinAiMine has no value."""
-        stocks_resp = build_stocks_response(
-            ctx.warehouse, ctx.universe, ctx.settings, predictions=ctx.predictions
-        )
+        result = begin()
+        data = result.chosen(country)
+        stocks_resp = stocks_of(data)
         candidates: list[StockRow] = []
         for row in stocks_resp.stocks:
             if delivery_spike is not None and row.delivery_spike is not delivery_spike:
@@ -716,61 +874,64 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             )
         )
         effective_limit = max(1, min(limit, MAX_SCREEN_LIMIT))
-        selected = present[:effective_limit]
-
-        rows_out: list[dict[str, Any]] = []
-        for row in selected:
-            model = None
-            if ctx.predictions:
-                detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, row.symbol)
-                model = detail.model if detail is not None else None
-            rows_out.append(_row_summary(row, model, include_predictions=ctx.predictions))
-
         payload: dict[str, Any] = {
-            "source": stocks_resp.source,
+            "source": source_names(data.market, stocks_resp.source),
             "as_of": stocks_resp.as_of,
             "sort_by": sort_by,
             "order": order,
             "matched": len(present),
             "excluded_missing": excluded_missing,
-            "stocks": rows_out,
+            "stocks": [
+                _row_summary(
+                    result, data, row, model_of(data, row.symbol), stocks_resp.as_of, include_predictions=ctx.predictions
+                )
+                for row in present[:effective_limit]
+            ],
         }
-        return _serialise(payload, [(payload, "stocks")])
+        return result.text(payload, [(payload, "stocks")], found=[data])
 
-    def _get_market_overview() -> str:
+    def _get_market_overview(country: Country = None) -> str:
+        result = begin()
+        data = result.chosen(country)
         ov = build_market_overview(
-            ctx.warehouse, ctx.universe, ctx.settings, predictions=ctx.predictions
+            data.warehouse, data.universe, ctx.settings, predictions=ctx.predictions
         )
 
         def _top_estimate(item: Any) -> dict[str, Any] | None:
-            detail = build_detail(ctx.warehouse, ctx.universe, ctx.settings, item.symbol)
-            if detail is None or detail.model is None:
+            model = model_of(data, item.symbol)
+            if model is None:
                 return None
             return {
                 "symbol": item.symbol,
                 "name": item.name,
                 "predicted_return_pct": item.predicted_return_pct,
-                "implied_close": item.implied_close,
-                "baseline_return_pct": detail.model.baseline_return_pct,
-                "beats_baseline": detail.model.beats_baseline,
+                "implied_close": result.price(data, item.implied_close, model.as_of_date),
+                "baseline_return_pct": model.baseline_return_pct,
+                "beats_baseline": model.beats_baseline,
             }
 
-        movers_out: dict[str, Any] = {
-            "gainers": [_compact_mover(r) for r in ov.movers.gainers],
-            "losers": [_compact_mover(r) for r in ov.movers.losers],
-            "delivery_spikes": [_compact_mover(r) for r in ov.movers.delivery_spikes],
-            "most_news": [_compact_mover(r) for r in ov.movers.most_news],
+        movers = {
+            "gainers": ov.movers.gainers,
+            "losers": ov.movers.losers,
+            "delivery_spikes": ov.movers.delivery_spikes,
+            "most_news": ov.movers.most_news,
         }
+        movers_out = _without_delivery(
+            data, {name: [_compact_mover(result, data, r) for r in rows] for name, rows in movers.items()}
+        )
+        level: dict[str, Any] = {
+            "close": ov.nifty.close,
+            "change": ov.nifty.change,
+            "change_pct": ov.nifty.change_pct,
+            "date": ov.nifty.date,
+        }
+        if american or result.is_foreign(data):
+            level["unit"] = "points"
         payload: dict[str, Any] = {
-            "source": ov.source,
+            "source": source_names(data.market, ov.source),
             "as_of": ov.as_of,
-            "nifty": {
-                "close": ov.nifty.close,
-                "change": ov.nifty.change,
-                "change_pct": ov.nifty.change_pct,
-                "date": ov.nifty.date,
-            },
-            "breadth": ov.breadth.model_dump(),
+            **({"nifty": level} if data.market == IN else {"index": {"name": data.market.index_name, **level}}),
+            "breadth": _without_delivery(data, ov.breadth.model_dump()),
             "movers": movers_out,
             "sentiment": {
                 "last_session": ov.sentiment.last_session.model_dump(),
@@ -787,94 +948,76 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                 "top_up": [est for e in ov.model.top_up if (est := _top_estimate(e)) is not None],
                 "top_down": [est for e in ov.model.top_down if (est := _top_estimate(e)) is not None],
             }
-        return _serialise(
-            payload,
-            [
-                (movers_out, "gainers"),
-                (movers_out, "losers"),
-                (movers_out, "delivery_spikes"),
-                (movers_out, "most_news"),
-            ],
-        )
+        return result.text(payload, [(movers_out, name) for name in movers_out], found=[data])
 
-    _get_market_overview.__name__ = "get_market_overview"
-    get_market_overview = _tool_with_doc(
-        _get_market_overview,
-        _MARKET_OVERVIEW_DESC if ctx.predictions else _MARKET_OVERVIEW_DESC_NO_PREDICTIONS,
-    )
-
-    @tool
-    def get_news(
+    def _get_news(
         symbols: list[str] | None = None,
         sentiment: SentimentFilter | None = None,
         days: int = 7,
         limit: int = MAX_NEWS_LIMIT,
+        country: Country = None,
     ) -> str:
-        """Get recent news articles and sentiment counts, optionally filtered by NSE symbols, sentiment ('bullish', 'bearish', or 'neutral'), days (1 to 30, default 7), and limit (1 to 10, default 10). Prices are in rupees; null means FinAiMine has no value."""
-        tracked_set = {st.symbol for st in ctx.universe.stocks}
-        tracked_syms: list[str] = []
+        result = begin()
+        wanted: dict[str, tuple[MarketData, list[str]]] = {}
         not_tracked: list[str] = []
-        if symbols:
-            for raw in symbols:
-                norm = normalise_symbol(raw)
-                if not norm:
-                    continue
-                if norm in tracked_set:
-                    if norm not in tracked_syms:
-                        tracked_syms.append(norm)
-                elif norm not in not_tracked:
-                    not_tracked.append(norm)
-            if not_tracked and not tracked_syms:
-                return _not_tracked(", ".join(not_tracked))
+        for raw in symbols or ():
+            norm = normalise_symbol(raw)
+            if not norm:
+                continue
+            hit = result.find(norm, country)
+            if hit is not None:
+                _, tracked_syms = wanted.setdefault(hit[0].market.id, (hit[0], []))
+                if hit[1].symbol not in tracked_syms:
+                    tracked_syms.append(hit[1].symbol)
+            elif norm not in not_tracked:
+                not_tracked.append(norm)
+        if not_tracked and not wanted:
+            return _not_tracked(", ".join(not_tracked))
 
         effective_days = max(1, min(days, MAX_NEWS_DAYS))
         effective_limit = max(1, min(limit, MAX_NEWS_LIMIT))
-        end_date = ctx.today
-        start_date = ctx.today - timedelta(days=effective_days - 1)
-
-        resp = query_news(
-            ctx.warehouse,
-            ctx.universe,
-            symbols=tracked_syms,
-            sentiment=sentiment,
-            source=None,
-            start=start_date,
-            end=end_date,
-            cursor=None,
-            limit=effective_limit,
-            today=ctx.today,
-        )
-        items = [
-            {
-                "published_at_ist": item.published_at_ist,
-                "source": item.source,
-                "headline": item.headline,
-                "snippet": item.snippet,
-                "symbols": item.symbols,
-                "sentiment_label": item.sentiment_label,
-                "sentiment_compound": item.sentiment_compound,
-                "url": item.url,
-            }
-            for item in resp.items
-        ]
+        feeds: list[tuple[MarketData, NewsResponse]] = []
+        for data, tracked_syms in wanted.values() or [(result.chosen(country), [])]:
+            feed = query_news(
+                data.warehouse,
+                data.universe,
+                symbols=tracked_syms,
+                sentiment=sentiment,
+                source=None,
+                start=data.today - timedelta(days=effective_days - 1),
+                end=data.today,
+                cursor=None,
+                limit=effective_limit,
+                today=data.today,
+            )
+            feeds.append((data, feed))
+        articles = [(data, item) for data, feed in feeds for item in feed.items]
+        if len(feeds) > 1:  # newest first, whichever clock an article is on
+            articles.sort(key=lambda pair: datetime.fromisoformat(pair[1].published_at_ist), reverse=True)
+        items = [_news_item(data, item) for data, item in articles[:effective_limit]]
+        summaries = [feed.summary for _, feed in feeds]
+        total = sum(summary.total for summary in summaries)
         payload: dict[str, Any] = {
-            "source": resp.source,
-            "as_of": resp.as_of,
+            "source": ",".join(source_names(data.market, feed.source) for data, feed in feeds),
+            "as_of": _shared_day([feed.as_of for _, feed in feeds]),
             "days": effective_days,
-            "total": resp.summary.total,
+            "total": total,
             "sentiment_counts": {
-                "bullish": resp.summary.bullish,
-                "bearish": resp.summary.bearish,
-                "neutral": resp.summary.neutral,
+                label: sum(getattr(summary, label) for summary in summaries)
+                for label in ("bullish", "bearish", "neutral")
             },
-            "most_covered": [c.model_dump() for c in resp.summary.most_covered],
+            "most_covered": [c.model_dump() for summary in summaries for c in summary.most_covered],
             "items": items,
         }
         if not_tracked:
             payload["not_tracked"] = not_tracked
-        if resp.summary.total > len(items):
+        if total > len(items):
             payload["truncated"] = True
-        return _serialise(payload, [(payload, "items")])
+        away = [sym for data, syms in wanted.values() if result.is_foreign(data) for sym in syms]
+        subject = f"{', '.join(away)} {'is' if len(away) == 1 else 'are'}" if away else "These stocks are"
+        return result.text(
+            payload, [(payload, "items")], found=[data for data, _ in feeds], subject=subject, money=False
+        )
 
     @tool
     def get_funds(codes: list[str] | None = None) -> str:
@@ -926,18 +1069,17 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         }
         if not_tracked:
             payload["not_tracked"] = not_tracked
-        return _serialise(payload, [(payload, "funds")])
+        return begin().text(payload, [(payload, "funds")], found=[screen])
 
-    @tool
-    def get_my_watchlist() -> str:
-        """Get the signed-in user's saved watchlist stocks and mutual funds with their tracked names. Prices are in rupees; null means FinAiMine has no value."""
+    def _get_my_watchlist() -> str:
+        key = "us:watchlist" if american else "watchlist"
         if ctx.settings.auth_mode == "session":
             if not ctx.session_cookie:
-                return _dumps({"error": "The saved watchlist is temporarily unavailable."})
+                return dumps({"error": "The saved watchlist is temporarily unavailable."})
             # Data owns dashboard preferences. Forward only the UI session cookie to its configured origin.
             try:
                 response = httpx.get(
-                    f"{ctx.settings.workspace_url}/api/me/state/watchlist",
+                    f"{ctx.settings.workspace_url}/api/me/state/{quote(key, safe='')}",
                     cookies={UI_SESSION_COOKIE: ctx.session_cookie},
                     headers={SESSION_SCOPE_HEADER: "ui"},
                     timeout=4.0,
@@ -945,12 +1087,12 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                     trust_env=False,
                 )
                 if response.status_code != 200:
-                    return _dumps({"error": "The saved watchlist is temporarily unavailable."})
+                    return dumps({"error": "The saved watchlist is temporarily unavailable."})
                 raw = response.json()["value"]
             except (httpx.HTTPError, ValueError, TypeError, KeyError):
-                return _dumps({"error": "The saved watchlist is temporarily unavailable."})
+                return dumps({"error": "The saved watchlist is temporarily unavailable."})
         else:
-            raw, _ = ctx.state_store.get(ctx.username, "watchlist")
+            raw, _ = ctx.state_store.get(ctx.username, key)
         items, has_funds = _resolve_watchlist_items(raw, ctx)
         if has_funds:
             funds_resp = build_funds_response(ctx.warehouse, ctx.universe)
@@ -967,118 +1109,131 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         }
         if not items:
             payload["note"] = "No watchlist saved yet."
-        return _serialise(payload, [(payload, "items")])
+        # India's list is only names. A US one says which US stocks the account follows.
+        found = [screen] if american and items else []
+        return begin().text(payload, [(payload, "items")], found=found, money=False)
 
-    tools: list[BaseTool] = [
-        find_securities,
-        get_stock,
-        get_price_history,
-        compare_stocks,
-        screen_stocks,
-        get_market_overview,
-    ]
-    if ctx.predictions:
-
-        def _get_predictions(
-            symbol: str | None = None,
-            horizon: Annotated[HorizonId | None, BeforeValidator(_upper_text)] = None,
-        ) -> str:
-            raw_sym = symbol.strip() if isinstance(symbol, str) else ""
-            if raw_sym:
-                wanted = normalise_symbol(raw_sym)
-                stock = next((st for st in ctx.universe.stocks if st.symbol == wanted), None)
-                if stock is None:
-                    return _not_tracked(wanted)
-                if horizon is None:
-                    as_of, items, missing, has_guesses = stock_forecasts_with_record(
-                        ctx.warehouse, stock.ticker
-                    )
-                    payload: dict[str, Any] = {
-                        "source": PREDICTIONS_SOURCE,
-                        "as_of": as_of,
-                        "symbol": stock.symbol,
-                        "name": stock.name,
-                        "forecasts": items,
-                    }
-                    if missing and has_guesses:
-                        payload["missing_horizons"] = missing
-                    if not has_guesses:
-                        payload["note"] = "Multi-horizon predictions are not available yet."
-                    elif not items:
-                        payload["note"] = f"No predictions are available for {stock.symbol} yet."
-                    return _serialise(payload, [(payload, "forecasts")])
-
-                as_of, latest, history, live, has_guesses = stock_history(
-                    ctx.warehouse, stock.ticker, horizon
-                )
-                spec = HORIZON_BY_ID[horizon]
-                payload = {
-                    "source": PREDICTIONS_SOURCE,
+    def _get_predictions(
+        symbol: str | None = None,
+        horizon: Annotated[HorizonId | None, BeforeValidator(_upper_text)] = None,
+        country: Country = None,
+    ) -> str:
+        result = begin()
+        raw_sym = symbol.strip() if isinstance(symbol, str) else ""
+        if raw_sym:
+            hit = result.find(raw_sym, country)
+            if hit is None:
+                return _not_tracked(normalise_symbol(raw_sym))
+            data, stock = hit
+            source = source_names(data.market, PREDICTIONS_SOURCE)
+            write = functools.partial(result.price, data)
+            if horizon is None:
+                as_of, items, missing, has_guesses = stock_forecasts_with_record(data.warehouse, stock.ticker, write)
+                payload: dict[str, Any] = {
+                    "source": source,
                     "as_of": as_of,
                     "symbol": stock.symbol,
                     "name": stock.name,
-                    "horizon": spec.id,
-                    "latest": latest,
-                    "live": live,
-                    "history": history,
+                    "forecasts": items,
                 }
+                if missing and has_guesses:
+                    payload["missing_horizons"] = missing
                 if not has_guesses:
                     payload["note"] = "Multi-horizon predictions are not available yet."
-                elif latest is None:
-                    payload["note"] = f"No {spec.id} predictions are available for {stock.symbol} yet."
-                return _serialise(payload, [(payload, "history")])
+                elif not items:
+                    payload["note"] = f"No predictions are available for {stock.symbol} yet."
+                return result.text(payload, [(payload, "forecasts")], found=[data], subject="This stock is")
 
-            records = track_record(ctx.warehouse)
-            if horizon is None:
-                # No stock lists here: given one period's list, the model passes it off as another's.
-                as_ofs: list[str] = []
-                for record in records:
-                    day, ups, downs, _, _, has_guesses = strongest_for_horizon(
-                        ctx.warehouse, ctx.universe, record["horizon"]
-                    )
-                    record.update({"up_count": ups, "down_count": downs})
-                    if day is not None:
-                        as_ofs.append(day)
-                payload = {
-                    "source": PREDICTIONS_SOURCE,
-                    "as_of": max(as_ofs, default=None),
-                    "track_record": records,
-                    "note": "To name stocks, call again with a horizon."
-                    if has_guesses
-                    else "Multi-horizon predictions are not available yet.",
-                }
-                return _serialise(payload, [(payload, "track_record")])
-
-            as_of, up_count, down_count, top_up, top_down, has_guesses = strongest_for_horizon(
-                ctx.warehouse, ctx.universe, horizon
-            )
+            as_of, latest, history, live, has_guesses = stock_history(data.warehouse, stock.ticker, horizon, write)
+            spec = HORIZON_BY_ID[horizon]
             payload = {
-                "source": PREDICTIONS_SOURCE,
+                "source": source,
                 "as_of": as_of,
-                "horizon": horizon,
-                "experimental": HORIZON_BY_ID[horizon].experimental,
-                "summary": f"For {horizon} the model guesses {up_count} stocks UP and {down_count} DOWN.",
-                "up_count": up_count,
-                "down_count": down_count,
-                "top_up": top_up,
-                "top_down": top_down,
+                "symbol": stock.symbol,
+                "name": stock.name,
+                "horizon": spec.id,
+                "latest": latest,
+                "live": live,
+                "history": history,
             }
-            payload.update(next(r for r in records if r["horizon"] == horizon))
             if not has_guesses:
-                del payload["summary"]
                 payload["note"] = "Multi-horizon predictions are not available yet."
-            return _serialise(payload, [(payload, "top_up"), (payload, "top_down")])
+            elif latest is None:
+                payload["note"] = f"No {spec.id} predictions are available for {stock.symbol} yet."
+            return result.text(payload, [(payload, "history")], found=[data], subject="This stock is")
 
-        _get_predictions.__name__ = "get_predictions"
-        tools.append(_tool_with_doc(_get_predictions, _GET_PREDICTIONS_DESC))
+        data = result.chosen(country)
+        source = source_names(data.market, PREDICTIONS_SOURCE)
+        records = track_record(data.warehouse)
+        if horizon is None:
+            # No stock lists here: given one period's list, the model passes it off as another's.
+            as_ofs: list[str] = []
+            for record in records:
+                day, ups, downs, _, _, has_guesses = strongest_for_horizon(
+                    data.warehouse, data.universe, record["horizon"]
+                )
+                record.update({"up_count": ups, "down_count": downs})
+                if day is not None:
+                    as_ofs.append(day)
+            payload = {
+                "source": source,
+                "as_of": max(as_ofs, default=None),
+                "track_record": records,
+                "note": "To name stocks, call again with a horizon."
+                if has_guesses
+                else "Multi-horizon predictions are not available yet.",
+            }
+            return result.text(payload, [(payload, "track_record")], found=[data], money=False)
 
-    tools.extend(
-        [
-            get_news,
-            get_funds,
-            get_my_watchlist,
-        ]
-    )
+        as_of, up_count, down_count, top_up, top_down, has_guesses = strongest_for_horizon(
+            data.warehouse, data.universe, horizon, functools.partial(result.price, data)
+        )
+        payload = {
+            "source": source,
+            "as_of": as_of,
+            "horizon": horizon,
+            "experimental": HORIZON_BY_ID[horizon].experimental,
+            "summary": f"For {horizon} the model guesses {up_count} stocks UP and {down_count} DOWN.",
+            "up_count": up_count,
+            "down_count": down_count,
+            "top_up": top_up,
+            "top_down": top_down,
+        }
+        payload.update(next(r for r in records if r["horizon"] == horizon))
+        if not has_guesses:
+            del payload["summary"]
+            payload["note"] = "Multi-horizon predictions are not available yet."
+        return result.text(payload, [(payload, "top_up"), (payload, "top_down")], found=[data])
+
+    def offer(fn: Callable[..., str], text: str, **options: Any) -> BaseTool:
+        """The tool in the screen's words. One with a ``country`` argument has it explained."""
+        chooses = choice and "country" in inspect.signature(fn).parameters
+        return _offer(fn, describe(text, screen.market, choice=chooses), **options)
+
+    with_estimates = ctx.predictions
+    tools: list[BaseTool] = [
+        offer(_find_securities, _FIND_SECURITIES_DESC),
+        offer(_get_stock, _GET_STOCK_DESC if with_estimates else _GET_STOCK_DESC_NO_PREDICTIONS),
+        offer(_get_price_history, _PRICE_HISTORY_DESC),
+        offer(_compare_stocks, _COMPARE_STOCKS_DESC if with_estimates else _COMPARE_STOCKS_DESC_NO_PREDICTIONS),
+        offer(
+            _screen_stocks,
+            _SCREEN_STOCKS_DESC,
+            without=(*no_choice, "delivery_spike") if american else no_choice,
+            types={"sort_by": UsSortField} if american else None,
+        ),
+        offer(
+            _get_market_overview,
+            _MARKET_OVERVIEW_DESC if with_estimates else _MARKET_OVERVIEW_DESC_NO_PREDICTIONS,
+            without=no_choice,
+        ),
+    ]
+    if with_estimates:
+        tools.append(offer(_get_predictions, _GET_PREDICTIONS_DESC, without=no_choice))
+    tools.append(offer(_get_news, _GET_NEWS_DESC, without=no_choice))
+    if not american:
+        tools.append(get_funds)
+    tools.append(offer(_get_my_watchlist, _GET_MY_WATCHLIST_DESC))
     if ctx.role != "viewer":
 
         @tool
@@ -1087,7 +1242,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             try:
                 excerpts = search_wiki(ctx.settings.workspace_url, "ui", ctx.session_cookie, query)
             except (AccessDenied, WorkspaceUnavailable):
-                return _dumps(
+                return dumps(
                     {"source": WIKI_SOURCE, "as_of": None, "error": "The wiki is temporarily unavailable."}
                 )
             payload = {
@@ -1095,7 +1250,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                 "as_of": None,
                 "entries": [entry.model_dump() for entry in excerpts],
             }
-            return _serialise(payload, [(payload, "entries")])
+            return serialise(payload, [(payload, "entries")])
 
         tools.append(search_workspace_wiki)
 

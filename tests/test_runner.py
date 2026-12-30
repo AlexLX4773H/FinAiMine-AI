@@ -66,7 +66,7 @@ def _make_runner(
         max_queue=settings.chat_max_queue,
     )
 
-    def build_ctx(username: str, role: Role, predictions: bool) -> ToolContext:
+    def build_ctx(username: str, role: Role, predictions: bool, *, market="IN", us_access=False) -> ToolContext:
         return ToolContext(
             warehouse=wh,
             universe=uni,

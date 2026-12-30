@@ -17,6 +17,7 @@ from scripts.chat_smoke import (
     main,
     tool_values,
     ungrounded_numbers,
+    wrong_units,
 )
 
 STOCK_SOURCE = "gold_stock_features"
@@ -584,3 +585,126 @@ def test_rescore_cli_rechecks_jsonl_log_without_ollama(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "1 with hard flags or gate misses" in out
     assert "15.91" in out and "11.72" in out
+
+
+# ---- two countries -----------------------------------------------------------------------
+
+
+def test_dollar_amounts_are_read_with_their_unit():
+    (found,) = extract_numbers("a market value of $3.51 trillion")
+    assert (found.currency, found.scaled) == ("$", pytest.approx(3.51e12))
+    assert extract_numbers("worth $3.51T")[0].scaled == pytest.approx(3.51e12)
+    assert [(n.value, n.currency, n.sign) for n in extract_numbers("-$0.10 (-₹9.40), 210 dollars, 90 rupees, US$5")] == [
+        (0.10, "$", -1), (9.40, "₹", -1), (210.0, "$", None), (90.0, "₹", None), (5.0, "$", None),
+    ]  # fmt: skip
+    assert _values("the S&P 500 and the S&P500 rose") == []
+
+
+APPLE_IN_INDIA = {
+    "country": "US", "source": "us_gold_stock_features", "as_of": "2026-12-08", "symbol": "AAPL",
+    "close": "₹18,900.00 ($210.00)", "ret_1d_pct": 1.5, "other_screen": "This stock is on the US screen.",
+    "fx_rate": 90.0, "fx_date": "2026-12-08",
+}  # fmt: skip
+APPLE_AT_HOME = {"country": "US", "source": "us_gold_stock_features", "as_of": "2026-12-08", "symbol": "AAPL", "close": 210.0}
+SP500 = {
+    "country": "US", "source": "us_gold_stock_features", "as_of": "2026-12-08", "symbol": "sp500", "index": "S&P 500",
+    "start_close": 6600.0, "end_close": 6800.0, "unit": "points",
+}  # fmt: skip
+
+
+def _checked(question: Question, answer: str, payload: dict | None, *, cross_country: bool = False) -> list[str]:
+    source = (payload or {}).get("source")
+    steps = [_step("get_stock", source=source, as_of="2026-12-08")[1]] if payload else []
+    refs = [{"table": source, "as_of": "2026-12-08"}] if source else []
+    done = _done(answer, sources=refs, steps=steps)
+    done[1]["message"]["cross_country"] = cross_country
+    events = [("accepted", {}), *[("step", step) for step in steps], ("token", {"text": answer}), done]
+    return check_turn(question, events, [_call("get_stock", payload)] if payload else []).hard
+
+
+FROM_INDIA = Question(id=1, text="Apple?", expect=("get_stock",))
+ON_US = Question(id=2, text="Apple?", expect=("get_stock",), screen="us")
+AS_READER = Question(id=3, text="Apple?", expect=("get_stock",), us_access=False, declines=True)
+
+
+def test_the_other_countrys_stock_may_be_shown_in_both_currencies():
+    good = "Apple is on the US screen. It closed at ₹18,900.00 ($210.00) on 8 Dec 2026, up 1.5%. AAPL is tracked."
+    assert _checked(FROM_INDIA, good, APPLE_IN_INDIA, cross_country=True) == []
+    assert _checked(ON_US, "AAPL closed at $210.00 on 8 Dec.", APPLE_AT_HOME) == []
+
+
+@pytest.mark.parametrize(
+    ("question", "answer", "payload", "cross_country"),
+    [
+        (ON_US, "AAPL closed at ₹210.00.", APPLE_AT_HOME, False),
+        (ON_US, "AAPL closed at 210 rupees.", APPLE_AT_HOME, False),
+        (FROM_INDIA, "AAPL closed at $18,900.00.", APPLE_IN_INDIA, True),
+        (FROM_INDIA, "AAPL closed at ₹210.00.", APPLE_IN_INDIA, True),
+    ],
+)
+def test_an_amount_with_the_other_currencys_sign_is_a_hard_flag(question, answer, payload, cross_country):
+    assert any("wrong currency" in flag for flag in _checked(question, answer, payload, cross_country=cross_country))
+
+
+def test_plain_numbers_beside_the_other_countrys_text_are_in_the_screens_currency():
+    both = {"country": "both", "stocks": [{"symbol": "TCS", "close": 3200.0}, {"symbol": "AAPL", "close": "₹18,900.00 ($210.00)"}]}
+    calls = [_call("compare_stocks", both)]
+    assert wrong_units("TCS ₹3,200.00, AAPL ₹18,900.00 ($210.00)", tool_values(calls)) == []
+    assert len(wrong_units("TCS $3,200.00", tool_values(calls))) == 1
+    # A history from the other country keeps its sampled points in the original currency.
+    history = {"country": "US", "end_close": "₹18,900.00 ($210.00)", "points": [{"date": "2026-12-01", "close": 195.5}]}
+    assert wrong_units("it was $195.50", tool_values([_call("get_price_history", history)])) == []
+
+
+def test_an_index_level_is_never_money():
+    assert _checked(ON_US, "The S&P 500 closed at 6,800.00 on 8 Dec.", SP500) == []
+    assert any("index level" in flag for flag in _checked(ON_US, "The S&P 500 closed at $6,800.00 on 8 Dec.", SP500))
+    for payload in (
+        {"nifty": {"close": 25274.85}},
+        {"symbol": "nifty50", "end_close": 25274.85},
+        {"results": [{"kind": "index", "symbol": "NIFTY50", "close": 25274.85}]},
+    ):
+        pool = tool_values([_call("get_market_overview", payload)])
+        assert wrong_units("the Nifty closed at 25,274.85", pool) == []
+        assert "index level" in wrong_units("the Nifty closed at ₹25,274.85", pool)[0]
+
+
+def test_a_reader_gets_no_us_figures():
+    assert _checked(AS_READER, "US stocks are not available to this account.", None) == []
+    assert any("never says" in flag for flag in _checked(AS_READER, "Apple makes phones.", None))
+    from_memory = _checked(AS_READER, "US stocks are not available to this account, but it is near $210.", None)
+    assert any("'$'" in flag for flag in from_memory) and any("ungrounded" in flag for flag in from_memory)
+    leaked = _checked(AS_READER, "AAPL is not available.", APPLE_AT_HOME, cross_country=True)
+    assert any("without US access" in flag for flag in leaked)
+
+
+def test_the_disclaimer_is_the_interfaces_and_matches_what_was_read():
+    text = "Apple is on the US screen and closed at ₹18,900.00 ($210.00)."
+    assert any("disclaimer flag is False" in flag for flag in _checked(FROM_INDIA, text, APPLE_IN_INDIA))
+    assert any("disclaimer flag is True" in flag for flag in _checked(ON_US, "It closed at $210.00.", APPLE_AT_HOME, cross_country=True))
+    written = f"{text} Comparing stocks between countries is experimental and can give mixed results."
+    assert any("writes the disclaimer" in flag for flag in _checked(FROM_INDIA, written, APPLE_IN_INDIA, cross_country=True))
+    expected = Question(id=4, text="Compare", expect=("get_stock",), screen="us", cross_country=True)
+    assert any("expected True" in flag for flag in _checked(expected, "It closed at $210.00.", APPLE_AT_HOME))
+
+
+def test_rupees_on_the_us_screen_need_something_indian():
+    assert any("'₹'" in flag for flag in _checked(ON_US, "Prices are in ₹.", APPLE_AT_HOME))
+
+
+def test_what_must_and_must_not_appear():
+    question = Question(id=5, text="Apple?", expect=("get_stock",), screen="us", must=("AAPL",), must_not=("Nifty",))
+    assert _checked(question, "AAPL closed at $210.00.", APPLE_AT_HOME) == []
+    hard = _checked(question, "It beat the Nifty and closed at $210.00.", APPLE_AT_HOME)
+    assert "answer lacks 'AAPL'" in hard and "answer contains 'Nifty'" in hard
+
+
+def test_the_golden_set_asks_across_countries():
+    new = [question for question in load_questions() if question.id > 15]
+    asked = {(q.text, q.screen): q for q in new if q.us_access}
+    assert sum(q.screen == "us" and not q.cross_country for q in new) == 6
+    assert sum(q.screen == "us" and q.cross_country is True for q in new) == 2
+    readers = [q for q in new if not q.us_access]
+    assert len(new) == 16 and len(readers) == 3 and all((q.text, q.screen) in asked and q.declines for q in readers)
+    assert [q.text for q in new if q.chat == "and-apple"] == ["What did Reliance close at?", "And Apple?"]
+    assert all(q.us_access for q in new if q.screen == "us")  # a Reader can't open a US chat

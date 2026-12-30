@@ -59,6 +59,11 @@ class RunGate:
         self._waiters = 0
         self._notify_task: asyncio.Task[None] | None = None
 
+    @property
+    def busy(self) -> bool:
+        """Whether a turn is running or waiting."""
+        return bool(self._active or self._waiting)
+
     def claim_session(self, session_id: str) -> bool:
         """Claim exclusive execution rights for ``session_id``; return ``False`` if already busy."""
         if session_id in self._sessions:

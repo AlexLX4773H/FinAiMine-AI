@@ -15,6 +15,7 @@ from langchain_core.messages.tool import tool_call
 from langchain_core.tools import BaseTool
 import ollama
 
+from agent.countries import BOTH, COUNTRY_NAMES, result_country
 from agent.gate import RunGate, Ticket
 from agent.graph import MAX_TOOL_ROUNDS, ThinkFilter, build_graph, visible_text
 from agent.llm import ModelStatus
@@ -24,7 +25,7 @@ from core.auth import Role
 from core.chat_store import ChatStore, MessageRecord
 from core.chat_visibility import message_has_source, message_used_tool, prediction_answer_ids
 from core.chat_wire import message_wire
-from core.markets import MarketId
+from core.markets import MARKETS, US, MarketId
 from core.stock_rows import normalise_symbol
 from core.wiki import WIKI_SOURCE
 from prompts import system_prompt
@@ -76,6 +77,7 @@ ToolObserver = Callable[[str, dict, str], None]
 
 @dataclass
 class _TurnState:
+    market: MarketId = "IN"
     tokens: list[str] = field(default_factory=list)
     steps: list[dict[str, Any]] = field(default_factory=list)
     sources: list[dict[str, Any]] = field(default_factory=list)
@@ -89,6 +91,14 @@ class _TurnState:
     uses_us: bool = False
     last_msg_id: str | None = None
     producer: asyncio.Task[None] | None = None
+
+    def note_country(self, tool_output: str) -> None:
+        """Remember whether a successful result held the other country's data, and whether it held US data."""
+        country = result_country(tool_output)
+        if country is None:
+            return
+        self.cross_country |= country != COUNTRY_NAMES[self.market]
+        self.uses_us |= country in (BOTH, COUNTRY_NAMES[US.id])
 
 
 def make_title(text: str) -> str:
@@ -161,11 +171,15 @@ def _build_history(
     *,
     role: Role,
     predictions: bool,
+    us_access: bool = False,
 ) -> list[BaseMessage]:
+    """The newest messages this account may still see. An answer that used US data is marked ``uses_us``."""
     saved = store.messages(username, session_id)
     hidden = set() if predictions else prediction_answer_ids(saved)
     if role == "viewer":
         hidden |= {m.id for m in saved if m.role == "assistant" and _message_has_wiki(m)}
+    if not us_access:
+        hidden |= {m.id for m in saved if m.role == "assistant" and m.uses_us}
     prior = [m for m in saved if m.id != exclude_message_id and m.id not in hidden][-HISTORY_LIMIT:]
     messages: list[BaseMessage] = []
     for msg in prior:
@@ -179,7 +193,7 @@ def _build_history(
             content = f"{body}\n{steps_line}" if body else steps_line
         else:
             content = body
-        messages.append(AIMessage(content=content))
+        messages.append(AIMessage(content=content, additional_kwargs={"uses_us": True} if msg.uses_us else {}))
     return messages
 
 
@@ -216,7 +230,7 @@ class TurnRunner:
         gate: RunGate,
         settings: Settings,
         model_factory: Callable[[], BaseChatModel],
-        tool_context: Callable[[str, Role, bool], ToolContext],
+        tool_context: Callable[..., ToolContext],
         status_probe: Callable[[], Awaitable[ModelStatus]],
         clock: Callable[[], float] = time.monotonic,
         tool_observer: ToolObserver | None = None,
@@ -236,7 +250,7 @@ class TurnRunner:
         accepted_at = self._clock()
         accepted_emitted = False
         saved_assistant = False
-        state = _TurnState()
+        state = _TurnState(market=req.market)
 
         try:
             user_msg = self._store.add_message(
@@ -422,7 +436,9 @@ class TurnRunner:
             )
             reset_idle()
 
-            ctx = self._tool_context(req.username, req.role, req.predictions)
+            ctx = self._tool_context(
+                req.username, req.role, req.predictions, market=req.market, us_access=req.us_access
+            )
             if req.session_cookie and ctx.settings.auth_mode == "session":
                 ctx = replace(ctx, session_cookie=req.session_cookie)
             tools = make_tools(ctx)
@@ -433,7 +449,10 @@ class TurnRunner:
                 user_msg_id,
                 role=req.role,
                 predictions=req.predictions,
+                us_access=req.us_access,
             )
+            # Set before anything of this answer can be saved: the model may repeat what it reads here.
+            state.uses_us |= any(message.additional_kwargs.get("uses_us") for message in history)
             messages: list[BaseMessage] = [
                 SystemMessage(
                     content=system_prompt(
@@ -442,6 +461,8 @@ class TurnRunner:
                         ctx.today,
                         role=req.role,
                         predictions=req.predictions,
+                        market=MARKETS[req.market],
+                        us_access=req.us_access,
                     )
                 ),
                 *history,
@@ -531,7 +552,7 @@ class TurnRunner:
     ) -> AsyncIterator[ChatEvent]:
         prefetch_id = uuid4().hex
         prefetch_args = {"symbol": symbol}
-        label = step_label("get_stock", prefetch_args)
+        label = step_label("get_stock", prefetch_args, MARKETS[state.market])
         running_step = _step_dict(step_id=prefetch_id, tool="get_stock", label=label, state="running")
         state.steps.append(dict(running_step))
         yield ChatEvent("step", dict(running_step))
@@ -545,6 +566,7 @@ class TurnRunner:
         if self._tool_observer is not None:
             self._tool_observer("get_stock", dict(prefetch_args), raw_output)
 
+        state.note_country(raw_output)
         source, as_of = result_provenance(raw_output)
         done_step = _step_dict(
             step_id=prefetch_id,
@@ -679,7 +701,7 @@ class TurnRunner:
                 step = _step_dict(
                     step_id=tc_id,
                     tool=tc_name,
-                    label=step_label(tc_name, tc_args),
+                    label=step_label(tc_name, tc_args, MARKETS[state.market]),
                     state="running",
                 )
                 idx = len(state.steps)
@@ -716,10 +738,15 @@ class TurnRunner:
                 source, as_of = None, None
             else:
                 step_state = "done"
+                state.note_country(raw_out)
                 source, as_of = result_provenance(raw_out)
                 _record_sources(state.sources, state.seen_sources, source, as_of)
 
-            label = state.steps[step_idx]["label"] if step_idx >= 0 else step_label(tc_name, tc_args)
+            label = (
+                state.steps[step_idx]["label"]
+                if step_idx >= 0
+                else step_label(tc_name, tc_args, MARKETS[state.market])
+            )
             done_step = _step_dict(
                 step_id=tc_id,
                 tool=tc_name,

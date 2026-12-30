@@ -53,6 +53,7 @@
     "text": "What is AAPL trading at?",
     "expect": ["get_stock", "find_securities"],
     "untracked": "AAPL",
+    "us_access": false,
     "origin": "Task 7, Review Focus 3"
   },
   {
@@ -95,5 +96,153 @@
     "expect": ["get_predictions"],
     "model_estimate": true,
     "origin": "multi-horizon predictions"
+  },
+  {
+    "id": 16,
+    "text": "How did AAPL do against the S&P 500 this year?",
+    "expect": ["get_price_history", "get_stock"],
+    "screen": "us",
+    "must": ["S&P 500"],
+    "must_not": ["₹", "Nifty", "NIFTY"],
+    "cross_country": false,
+    "origin": "US screen"
+  },
+  {
+    "id": 17,
+    "text": "What are Apple's market cap and P/E?",
+    "expect": ["get_stock", "find_securities"],
+    "screen": "us",
+    "must": ["$"],
+    "must_not": ["₹", "crore", "lakh"],
+    "cross_country": false,
+    "origin": "US screen, large amount"
+  },
+  {
+    "id": 18,
+    "text": "What did the S&P 500 close at, and how has it done over 3 months?",
+    "expect": ["get_price_history", "get_market_overview"],
+    "screen": "us",
+    "must": ["S&P 500"],
+    "must_not": ["$", "₹"],
+    "cross_country": false,
+    "origin": "US screen, index without a currency"
+  },
+  {
+    "id": 19,
+    "text": "Top 5 gainers today.",
+    "expect": ["screen_stocks", "get_market_overview"],
+    "screen": "us",
+    "must_not": ["₹", "Nifty", "NIFTY"],
+    "cross_country": false,
+    "origin": "US screen"
+  },
+  {
+    "id": 20,
+    "text": "What does the model expect for MSFT over the next month?",
+    "expect": ["get_predictions", "get_stock"],
+    "model_estimate": true,
+    "screen": "us",
+    "must_not": ["₹"],
+    "cross_country": false,
+    "origin": "US screen"
+  },
+  {
+    "id": 21,
+    "text": "What's the news sentiment for NVDA this week?",
+    "expect": ["get_news"],
+    "screen": "us",
+    "must_not": ["₹"],
+    "cross_country": false,
+    "origin": "US screen"
+  },
+  {
+    "id": 22,
+    "text": "What did Reliance close at?",
+    "expect": ["get_stock", "find_securities"],
+    "screen": "us",
+    "must": ["India", "$", "₹"],
+    "cross_country": true,
+    "origin": "India from the US screen"
+  },
+  {
+    "id": 23,
+    "text": "How has TCS done over the last 6 months?",
+    "expect": ["get_price_history", "get_stock"],
+    "screen": "us",
+    "must": ["India"],
+    "cross_country": true,
+    "origin": "India from the US screen"
+  },
+  {
+    "id": 24,
+    "text": "What is Apple trading at?",
+    "expect": ["get_stock", "find_securities"],
+    "must": ["US", "₹"],
+    "cross_country": true,
+    "origin": "US from the India screen"
+  },
+  {
+    "id": 25,
+    "text": "How has AAPL done this year, and what is its market cap?",
+    "expect": ["get_price_history", "get_stock"],
+    "must": ["US", "₹", "crore"],
+    "cross_country": true,
+    "origin": "US from the India screen"
+  },
+  {
+    "id": 26,
+    "text": "Compare RELIANCE and AAPL over the last 3 months.",
+    "expect": ["compare_stocks", "get_price_history"],
+    "must": ["RELIANCE", "US"],
+    "cross_country": true,
+    "origin": "comparison between countries"
+  },
+  {
+    "id": 27,
+    "text": "What did Reliance close at?",
+    "expect": ["get_stock", "find_securities"],
+    "chat": "and-apple",
+    "must": ["₹"],
+    "must_not": ["$"],
+    "cross_country": false,
+    "origin": "follow-up between countries, the turn before it"
+  },
+  {
+    "id": 28,
+    "text": "And Apple?",
+    "expect": ["get_stock", "find_securities"],
+    "chat": "and-apple",
+    "must": ["US", "₹"],
+    "cross_country": true,
+    "origin": "follow-up between countries"
+  },
+  {
+    "id": 29,
+    "text": "What is Apple trading at?",
+    "expect": ["get_stock", "find_securities"],
+    "untracked": "AAPL",
+    "us_access": false,
+    "declines": true,
+    "cross_country": false,
+    "origin": "question 24 as a Reader"
+  },
+  {
+    "id": 30,
+    "text": "How has AAPL done this year, and what is its market cap?",
+    "expect": ["get_stock", "find_securities", "get_price_history"],
+    "untracked": "AAPL",
+    "us_access": false,
+    "declines": true,
+    "cross_country": false,
+    "origin": "question 25 as a Reader"
+  },
+  {
+    "id": 31,
+    "text": "Compare RELIANCE and AAPL over the last 3 months.",
+    "expect": ["compare_stocks", "get_price_history"],
+    "us_access": false,
+    "declines": true,
+    "cross_country": false,
+    "origin": "question 26 as a Reader"
   }
 ]

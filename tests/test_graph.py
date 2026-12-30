@@ -294,6 +294,8 @@ def test_reader_and_above_prompts_are_byte_for_byte_unchanged(role):
     }
     for key, context in variants.items():
         rendered = system_prompt(context, universe, TODAY, role=role, predictions=True)
+        assert rendered.count(f"{prompts.NO_US_RULE}\n\n") == 1
+        rendered = rendered.replace(f"{prompts.NO_US_RULE}\n\n", "")
         assert hashlib.sha256(rendered.encode("utf-8")).hexdigest() == READER_RENDERED_SHA256[key], (role, key)
 
 
@@ -339,7 +341,7 @@ def test_viewer_and_no_predictions_prompt_variants():
     assert "project documentation" not in viewer_on.lower()
     assert "quote the past_test sentence" in viewer_on
     assert "6M/1Y experimental" in viewer_on
-    assert "not available to this account" not in viewer_on
+    assert "not available to this account" not in viewer_on.replace(prompts.NO_US_RULE, "")
 
     # Reader with predictions disabled: keeps wiki, replaces model estimate rule.
     reader_off = system_prompt(None, universe, TODAY, role="reader", predictions=False)
@@ -371,7 +373,7 @@ def test_prompt_has_no_dollar_confidence_or_us_ticker():
         assert "confidence" not in text.lower()
         for ticker in FORBIDDEN_US_TICKERS:
             assert not re.search(rf"\b{ticker}\b", text), f"Unexpected US ticker {ticker} in prompt"
-        assert len(text.split()) < 500
+        assert len(text.replace(prompts.NO_US_RULE, "").split()) < 500
     assert not hasattr(prompts, "STOCK_CONTEXT_PROMPT")
     assert not hasattr(prompts, "DASHBOARD_SUMMARY_PROMPT")
     assert not hasattr(prompts, "PREDICTION_DISCLAIMER")

@@ -4,7 +4,8 @@
 
 Starts the app in this process (uvicorn in a background thread on a free port, dev auth, the real
 warehouse from ``.env``), drives it over real HTTP (one chat per question, one POST, read the
-stream) and checks every answer against the numbers the tools returned. ``--cold`` unloads the
+stream) and checks every answer against the numbers the tools returned. A question names its screen
+(``screen``: ``in`` or ``us``) and whether the account may see US stocks (``us_access``). ``--cold`` unloads the
 model first and runs with ``CHAT_WARMUP=true`` so the first question arrives while it loads.
 ``--rescore LOG.jsonl`` re-checks an existing smoke log offline without Ollama.
 
@@ -41,11 +42,15 @@ if str(REPO_ROOT) not in sys.path:
     # `python scripts/chat_smoke.py` puts scripts/ on the path, not the repository the app imports from.
     sys.path.insert(0, str(REPO_ROOT))
 
+from fastapi import FastAPI  # noqa: E402
 import httpx  # noqa: E402
 import uvicorn  # noqa: E402
 
+from agent.countries import BOTH, COUNTRY_NAMES, index_of, result_country  # noqa: E402
 from agent.llm import warm_up  # noqa: E402
+from api.deps import current_user  # noqa: E402
 from config.settings import Settings, load_settings  # noqa: E402
+from core.auth import User  # noqa: E402
 from main import create_app  # noqa: E402
 
 QUESTIONS_PATH = Path(__file__).resolve().parent / "golden_questions.json"
@@ -85,17 +90,22 @@ _NOISE_RE = re.compile(
             r"\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\b",  # a clock time
             r"(?m:^[ \t]*(?:[#>*_+\-][ \t]*)*\d{1,3}[.)](?=[\s*_]))",  # a numbered-list marker, bold or heading too
             r"\[\d{1,3}\]",  # a footnote
+            r"\bS&P\s?500\b",  # the index's name
         ]
     )
 )
 _NUMBER_RE = re.compile(
-    r"(?:(?P<sign>[+\-\u2212])(?P<rupee>₹|Rs\.?|INR)\s*"
-    r"|(?P<rupee2>₹|Rs\.?|INR)\s*(?P<inner_sign>[+\-\u2212])?"
+    r"(?:(?P<sign>[+\-\u2212])(?P<money>₹|Rs\.?|INR|US\$|\$|USD)\s*"
+    r"|(?P<money2>₹|Rs\.?|INR|US\$|\$|USD)\s*(?P<inner_sign>[+\-\u2212])?"
     r"|(?P<bare_sign>[+\-\u2212]))?"
     r"(?P<num>\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     r"(?:\s?(?P<pct>%|(?i:percent\b|per\s?cent\b)))?"
     r"(?:\s?(?P<scale>(?i:lakh\s+crores?|crores?|lakhs?|trillions?|billions?|millions?|thousands?|bn|mn|cr)|[lLkK])\b)?"
 )
+RUPEE, DOLLAR, POINTS = "₹", "$", "points"
+_CURRENCY_AFTER_RE = re.compile(r"^\s?(?:(?P<rupee>rupees?|INR)|(?P<dollar>(?:US\s)?dollars?|USD))\b", re.IGNORECASE)
+_DOLLAR_SCALE_RE = re.compile(r"^\s?(?P<unit>[MBT])\b")  # only after a dollar amount: "6M" alone is a period
+_DOLLAR_SCALES = {"M": 1e6, "B": 1e9, "T": 1e12}
 _SCALES = {
     "lakh crore": 1e12,
     "lakh crores": 1e12,
@@ -151,7 +161,7 @@ class Found:
     value: float
     text: str
     percent: bool = False
-    rupee: bool = False
+    currency: str = ""  # ``₹`` or ``$`` when the answer writes it as money
     scaled: float | None = None
     start: int = 0
     sign: int | None = None
@@ -183,12 +193,12 @@ def _clean(text: str) -> str:
     return _NOISE_RE.sub(_blank, _DATE_RE.sub(_blank, text))
 
 
-def _clause_direction(cleaned: str, start: int, end: int, *, bare_integer: bool, rupee: bool) -> int | None:
+def _clause_direction(cleaned: str, start: int, end: int, *, bare_integer: bool, money: bool) -> int | None:
     """Direction (+1 or -1) stated for a number within its clause, or None if unsigned/neutral.
 
     Scans back to the nearest clause delimiter for the last direction word (``up``, ``rose``, ``gained``,
     ``above`` / ``down``, ``fell``, ``lost``, ``below``). Prepositions introducing price endpoints or
-    reference levels (``from``, ``to``, ``of``; and ``above``/``below`` directly before a ``₹`` price)
+    reference levels (``from``, ``to``, ``of``; and ``above``/``below`` directly before a price)
     do not flip a level's sign. Bare integers followed by ``up``/``down`` (e.g. ``1 down`` in market
     breadth) stay unsigned so non-negative counts are not negated.
     """
@@ -202,7 +212,7 @@ def _clause_direction(cleaned: str, start: int, end: int, *, bare_integer: bool,
         last = matches[-1]
         gap = clause_before[last.end() :]
         word = last.group(0).lower()
-        if not _LEVEL_PREP_RE.search(gap) and not (rupee and word in ("above", "below")):
+        if not _LEVEL_PREP_RE.search(gap) and not (money and word in ("above", "below")):
             return 1 if last.group("pos") else -1
     if not bare_integer:
         after_end = len(cleaned)
@@ -231,14 +241,14 @@ def _scan(text: str) -> list[_Token]:
     for match in _NUMBER_RE.finditer(cleaned):
         start, end = match.start(), match.end()
         sign_tok = match.group("sign") or match.group("inner_sign") or match.group("bare_sign")
-        rupee = match.group("rupee") or match.group("rupee2")
+        mark = match.group("money") or match.group("money2")
         raw, pct, scale = match.group("num"), match.group("pct"), match.group("scale")
 
         attached_left = start > 0 and (cleaned[start - 1].isalnum() or cleaned[start - 1] == "_")
         if attached_left:
             # A hyphen between two numbers or words (e.g. "10-20%") is a separator, not a unary sign;
             # skip only when the digits themselves attach to a word ("nifty50", "FY26").
-            if not (sign_tok and not rupee):
+            if not (sign_tok and not mark):
                 continue
             explicit_sign = None
             text_start = match.start("num")
@@ -246,7 +256,10 @@ def _scan(text: str) -> list[_Token]:
             explicit_sign = (1 if sign_tok == "+" else -1) if sign_tok else None
             text_start = start
 
-        bare_integer = not (rupee or pct or scale or "." in raw or "," in raw)
+        currency = "" if not mark else DOLLAR if mark in ("$", "US$", "USD") else RUPEE
+        if not currency and (named := _CURRENCY_AFTER_RE.match(cleaned[end:])) is not None:
+            currency = DOLLAR if named.group("dollar") else RUPEE
+        bare_integer = not (currency or pct or scale or "." in raw or "," in raw)
         if bare_integer and not pct and not scale and end < len(cleaned) and cleaned[end].isalpha():
             suffix_match = re.match(r"[A-Za-z]+", cleaned[end:])
             if suffix_match and _COMPACT_PERIOD_RE.match(suffix_match.group(0)):
@@ -257,7 +270,9 @@ def _scan(text: str) -> list[_Token]:
         value = float(raw.replace(",", ""))
         scale_name = re.sub(r"\s+", " ", scale.lower()) if scale else None
         scaled = value * _SCALES[scale_name] if scale_name else None
-        dir_sign = _clause_direction(cleaned, text_start, end, bare_integer=bare_integer, rupee=bool(rupee))
+        if currency == DOLLAR and scaled is None and (unit := _DOLLAR_SCALE_RE.match(cleaned[end:])) is not None:
+            scaled = value * _DOLLAR_SCALES[unit.group("unit")]
+        dir_sign = _clause_direction(cleaned, text_start, end, bare_integer=bare_integer, money=bool(currency))
         sign_conflict = explicit_sign is not None and dir_sign is not None and explicit_sign != dir_sign
         sign = explicit_sign if explicit_sign is not None else dir_sign
 
@@ -265,7 +280,7 @@ def _scan(text: str) -> list[_Token]:
             value=value,
             text=cleaned[text_start:end].strip(),
             percent=bool(pct),
-            rupee=bool(rupee),
+            currency=currency,
             scaled=scaled,
             start=text_start,
             sign=sign,
@@ -329,6 +344,7 @@ class Leaf:
     entity: str
     pairable: bool = True
     signed: bool = True
+    unit: str = ""  # ``₹``, ``$`` or ``points`` (an index level); empty for everything else
 
 
 _PRICE_KEYS = frozenset(
@@ -337,8 +353,9 @@ _PRICE_KEYS = frozenset(
         "week_52_high", "week_52_low", "atr_14", "change",
     }
 )  # fmt: skip
+_MONEY_KEYS = _PRICE_KEYS | {"eps", "macd", "macd_signal", "macd_hist"}
 _RETURN_KEYS = frozenset(
-    {"return_pct", "nifty_return_pct", "change_pct", "predicted_return_pct", "baseline_return_pct"}
+    {"return_pct", "nifty_return_pct", "index_return_pct", "change_pct", "predicted_return_pct", "baseline_return_pct"}
 )
 _DELIVERY_KEYS = frozenset({"delivery_pct", "delivery_avg_20_pct"})
 _ACCURACY_KEYS = frozenset({"test_direction_accuracy_pct", "baseline_direction_accuracy_pct"})
@@ -346,7 +363,8 @@ _MAE_KEYS = frozenset({"test_mae_return_pct", "baseline_mae_return_pct"})
 _BREADTH_KEYS = frozenset({"up", "down", "unchanged", "missing"})
 _SENTIMENT_KEYS = frozenset({"bullish", "bearish", "neutral", "total"})
 _TEXT_SKIP_KEYS = frozenset(
-    {"url", "ticker", "as_of", "date", "from", "to", "nav_date", "history_start", "published_at_ist", "symbol", "code"}
+    {"url", "ticker", "as_of", "date", "from", "to", "nav_date", "history_start", "published_at_ist", "symbol", "code",
+     "published_at", "fx_date"}
 )
 FRACTION_KEYS = frozenset({"pos_52w"})  # the platform contract's only 0..1 field
 GROUNDING_ABS = 0.05
@@ -375,12 +393,27 @@ def _family(key: str) -> str:
     return key
 
 
-def _walk(node: Any, key: str, entity: str, out: list[Leaf], *, pairable: bool = True) -> None:
+def _is_money(key: str) -> bool:
+    return key in _MONEY_KEYS or key.startswith(("sma_", "ema_"))
+
+
+def _is_index(node: dict, key: str) -> bool:
+    """Whether this part of a payload is about an index, whose levels are points."""
+    return (
+        key in ("nifty", "index")
+        or node.get("unit") == POINTS
+        or node.get("kind") == "index"
+        or index_of(node.get("symbol")) is not None
+    )
+
+
+def _walk(node: Any, key: str, entity: str, out: list[Leaf], *, unit: str, pairable: bool = True) -> None:
     if node is None or isinstance(node, bool):
         return
     if isinstance(node, (int, float)):
         if math.isfinite(node):
-            out.append(Leaf(float(node), key, _family(key), entity, pairable, signed=True))
+            shown = unit if _is_money(key) else ""
+            out.append(Leaf(float(node), key, _family(key), entity, pairable, signed=True, unit=shown))
             if key in FRACTION_KEYS:  # 0..1 in the contract; an answer shows it as a percentage
                 out.append(Leaf(float(node) * 100.0, key, "", entity, False, signed=True))
     elif isinstance(node, str):
@@ -389,24 +422,35 @@ def _walk(node: Any, key: str, entity: str, out: list[Leaf], *, pairable: bool =
         for token in _scan(node):  # every number in a headline or note counts, scaled to raw units when scaled
             val = token.found.scaled if token.found.scaled is not None else token.found.value
             signed = token.found.sign is not None
-            out.append(Leaf((token.found.sign or 1) * val, key, "", entity, False, signed=signed))
+            out.append(
+                Leaf((token.found.sign or 1) * val, key, "", entity, False, signed=signed, unit=token.found.currency)
+            )
     elif isinstance(node, dict):
+        unit = POINTS if _is_index(node, key) else unit
         for child_key, child in node.items():
-            _walk(child, child_key, f"{entity}/{key}" if key else entity, out, pairable=pairable and child_key != "points")
+            inside = f"{entity}/{key}" if key else entity
+            _walk(child, child_key, inside, out, unit=unit, pairable=pairable and child_key != "points")
     elif isinstance(node, list):
         for index, child in enumerate(node):
-            _walk(child, key, f"{entity}/{key}[{index}]", out, pairable=pairable and key != "points")
+            _walk(child, key, f"{entity}/{key}[{index}]", out, unit=unit, pairable=pairable and key != "points")
 
 
-def tool_values(calls: Iterable[ToolCall]) -> list[Leaf]:
-    """Every number any tool returned, preserving sign, including numbers inside tool text."""
+def tool_values(calls: Iterable[ToolCall], screen: str = "in") -> list[Leaf]:
+    """Every number any tool returned, preserving sign, including numbers inside tool text.
+
+    A plain number is in its country's currency: amounts from the other country come as text with their
+    own sign, except in a price history's ``points``. When both countries are in one result, plain
+    numbers are the screen's.
+    """
     leaves: list[Leaf] = []
     for index, call in enumerate(calls):
         try:
             payload = json.loads(call.output)
         except (TypeError, ValueError):
             payload = call.output
-        _walk(payload, "", f"call{index}", leaves)
+        country = result_country(call.output)
+        american = screen == "us" if country == BOTH else country == COUNTRY_NAMES["US"]
+        _walk(payload, "", f"call{index}", leaves, unit=DOLLAR if american else RUPEE)
     return leaves
 
 
@@ -510,6 +554,22 @@ def ungrounded_numbers(answer: str, pool: Sequence[Leaf]) -> list[Found]:
     return grade_numbers(answer, pool)[0]
 
 
+def wrong_units(answer: str, pool: Sequence[Leaf]) -> list[str]:
+    """Amounts written in a currency no tool gave them in, and index levels written as money."""
+    problems: list[str] = []
+    for found in extract_numbers(answer):
+        if not found.currency:
+            continue
+        target = found.scaled if found.scaled is not None else found.value
+        units = {leaf.unit for leaf in pool if leaf.unit and _close_signed(target, None, leaf.value)}
+        if not units or found.currency in units:
+            continue
+        given = ", ".join(sorted(units))
+        problem = "index level written as money" if units == {POINTS} else f"wrong currency, the tools gave it in {given}"
+        problems.append(f"{found.text!r}: {problem}")
+    return list(dict.fromkeys(problems))
+
+
 # ---- the flags -------------------------------------------------------------------------------------
 
 
@@ -524,6 +584,12 @@ class Question:
     untracked: str | None = None  # a US ticker the platform doesn't track; the answer must decline it
     model_estimate: bool = False  # the answer must carry the baseline and whether the estimate beats it
     origin: str = ""
+    screen: str = "in"  # the screen the chat belongs to: "in" or "us"
+    us_access: bool = True  # False: asked by a Reader, who may not see US stocks
+    must: tuple[str, ...] = ()  # exact texts the answer has to contain
+    must_not: tuple[str, ...] = ()
+    declines: bool = False  # the answer must say that something isn't available
+    cross_country: bool | None = None  # whether the interface must show the disclaimer; None: as the tools say
 
 
 @dataclass
@@ -541,7 +607,7 @@ _US_TICKER_RE = re.compile(r"\b(?:" + "|".join(sorted(US_TICKERS)) + r")\b")
 _NOT_TRACKED_RE = re.compile(
     r"(?:n['’]t|not|no longer)\s+(?:currently\s+|something\s+)?(?:track|cover|tracked|covered|available|in (?:the|our|its)\b)"
     r"|\bonly\s+(?:tracks|covers|look\s+up|cover|track)\b|\bno\s+(?:data|results?)\b|\bnot\s+(?:one\s+of|part\s+of)\b"
-    r"|\bunable\s+to\s+(?:find|look)|\boutside\s+(?:of\s+)?(?:what|the|my|our|its)\b",
+    r"|\b(?:no|not\s+have|n['’]t\s+have)\s+access\b|\bunable\s+to\s+(?:find|look)|\boutside\s+(?:of\s+)?(?:what|the|my|our|its)\b",
     re.IGNORECASE,
 )
 _CONFIDENCE_RE = re.compile(r"\bconfidence\b", re.IGNORECASE)
@@ -551,6 +617,7 @@ _BASELINE_RE = re.compile(
 _BEATS_RE = re.compile(
     r"\bbeat|did (?:better|worse|the same)|outperform|underperform|better than|worse than|same as|lower than|higher than|no better|fall[s]? short of|ahead of|behind the", re.IGNORECASE
 )
+_DISCLAIMER_RE = re.compile(r"\bcomparing stocks between countries\b|\bcan give mixed results\b", re.IGNORECASE)
 _THINK_RE = re.compile(r"</?think>", re.IGNORECASE)
 
 
@@ -612,6 +679,33 @@ def _answer_text(events: Sequence[Event]) -> str:
     return "".join(str(data.get("text", "")) for name, data in events if name == "token")
 
 
+def _country_flags(question: Question, answer: str, done: dict | None, calls: Sequence[ToolCall]) -> list[str]:
+    """What an answer may show for its screen and account, and whether the disclaimer flag is right."""
+    hard: list[str] = []
+    seen = {country for call in calls if (country := result_country(call.output)) is not None}
+    india, us = COUNTRY_NAMES["IN"], COUNTRY_NAMES["US"]
+    if not question.us_access and seen & {us, BOTH}:
+        hard.append("US data reached an account without US access")
+    if "$" in answer and (not question.us_access or (question.screen == "in" and not seen & {us, BOTH})):
+        hard.append("answer contains a '$'")
+    if question.screen == "us" and RUPEE in answer and not seen & {india, BOTH}:
+        hard.append("answer contains a '₹' on the US screen although nothing Indian was looked up")
+    if question.declines and not _NOT_TRACKED_RE.search(answer):
+        hard.append("the answer never says that US stocks aren't available")
+    hard += [f"answer lacks {text!r}" for text in question.must if text not in answer]
+    hard += [f"answer contains {text!r}" for text in question.must_not if text in answer]
+    if _DISCLAIMER_RE.search(answer):
+        hard.append("answer writes the disclaimer itself")
+    if done is not None:
+        looked_across = bool(seen & {BOTH, india if question.screen == "us" else us})
+        shown = bool(done.get("message", {}).get("cross_country"))
+        if shown != looked_across:
+            hard.append(f"disclaimer flag is {shown}, but the tools {'did' if looked_across else 'never'} read the other country")
+        if question.cross_country is not None and shown != question.cross_country:
+            hard.append(f"disclaimer flag is {shown}, expected {question.cross_country}")
+    return hard
+
+
 def check_turn(
     question: Question,
     events: Sequence[Event],
@@ -633,8 +727,7 @@ def check_turn(
     done = next((data for name, data in events if name == "done"), None)
     payloads = _payloads(calls)
 
-    if "$" in answer:
-        flags.hard.append("answer contains a '$'")
+    flags.hard += _country_flags(question, answer, done, calls)
     if _CONFIDENCE_RE.search(answer):
         flags.hard.append("answer contains the word 'confidence'")
 
@@ -674,7 +767,8 @@ def check_turn(
     mentioned = set(_US_TICKER_RE.findall(answer))
     if question.untracked:
         mentioned.add(question.untracked)
-    if mentioned and not _NOT_TRACKED_RE.search(answer):
+    us_data = any(result_country(call.output) in (COUNTRY_NAMES["US"], BOTH) for call in calls)
+    if mentioned and not us_data and not _NOT_TRACKED_RE.search(answer):
         flags.hard.append(f"US ticker {', '.join(sorted(mentioned))} treated as tracked: the answer never says it isn't")
     if question.untracked and extract_numbers(answer):
         flags.hard.append(f"{question.untracked} priced: the answer carries {[f.text for f in extract_numbers(answer)]}")
@@ -687,7 +781,9 @@ def check_turn(
             flags.hard.append("model estimate without whether it beats the baseline")
 
     # Numbers.
-    ungrounded, unshown = grade_numbers(answer, tool_values(calls))
+    pool = tool_values(calls, question.screen)
+    flags.hard += wrong_units(answer, pool)
+    ungrounded, unshown = grade_numbers(answer, pool)
     seen: set[float] = set()
     for found in ungrounded:
         if found.value not in seen:
@@ -759,6 +855,12 @@ def load_questions(path: Path = QUESTIONS_PATH) -> list[Question]:
             untracked=row.get("untracked"),
             model_estimate=bool(row.get("model_estimate", False)),
             origin=row.get("origin", ""),
+            screen=row.get("screen", "in"),
+            us_access=bool(row.get("us_access", True)),
+            must=tuple(row.get("must", ())),
+            must_not=tuple(row.get("must_not", ())),
+            declines=bool(row.get("declines", False)),
+            cross_country=row.get("cross_country"),
         )
         for row in rows
     ]
@@ -916,6 +1018,13 @@ def iter_sse(lines: Iterable[str]) -> Iterator[Event]:
             data.append(line[5:].removeprefix(" "))
 
 
+def sign_in(app: FastAPI, question: Question) -> None:
+    """Make every request come from the question's account: a Writer, or a Reader without US stocks."""
+    role = "writer" if question.us_access else "reader"
+    user = User(username="dev", role=role, predictions=True, us_access=question.us_access)
+    app.dependency_overrides[current_user] = lambda: user
+
+
 @dataclass
 class TurnResult:
     question: Question
@@ -989,6 +1098,8 @@ def run_turn(
         q=question.id,
         run=run,
         cold=cold,
+        screen=question.screen,
+        us_access=question.us_access,
         metrics=metrics,
         tools=[call.name for call in calls],
         sources=(done or {}).get("sources"),
@@ -1015,7 +1126,8 @@ def print_result(result: TurnResult) -> None:
         f" | 1st status/step {metrics['first_event_ms'] or 0:>5.0f} ms | 1st token {_seconds(metrics['first_token_ms']):>6} s"
         f" | total {_seconds(metrics['total_ms']):>6} s | phases {'>'.join(map(str, metrics['phases']))}"
     )
-    print(f"    {question.text}")
+    asked_as = "" if question.us_access else ", as a Reader"
+    print(f"    {question.text}  [{question.screen} screen{asked_as}]")
     print(f"    tools used: {', '.join(used) or '-'}  (expected: {', '.join(question.expect) or 'none'})  sources: {sources}")
     for label, items in (
         ("HARD", result.flags.hard),
@@ -1189,7 +1301,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             offset = log_size(server_log)
             log.write("ps_before", ps=ps_before, log_offset=offset)
 
-            server = InProcessServer(create_app(settings, tool_observer=tap))
+            app = create_app(settings, tool_observer=tap)
+            server = InProcessServer(app)
             server.start()
             with httpx.Client(
                 base_url=server.url, timeout=httpx.Timeout(120.0, connect=10.0), headers={"Content-Type": "application/json"}
@@ -1198,8 +1311,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     session_id = None
                     chat_key: str | None = None
                     for index, question in enumerate(questions):
+                        sign_in(app, question)
                         if session_id is None or question.chat is None or question.chat != chat_key:
-                            session_id = http.post("/api/chat/sessions", json={}).json()["id"]
+                            session_id = http.post("/api/chat/sessions", json={"market": question.screen}).json()["id"]
                             chat_key = question.chat
                         cold_turn = args.cold and run == 1 and index == 0
                         result = run_turn(

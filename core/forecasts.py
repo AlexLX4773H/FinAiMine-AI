@@ -10,7 +10,7 @@ decimals and the past-test comparison is a finished phrase, because it gets thos
 """
 
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Literal
@@ -36,6 +36,8 @@ SHOWN_DP = 2
 REDUCE_ROWS = 100_000  # guesses held as text at a time while the table is read
 
 HorizonId = Literal["1D", "2D", "1W", "2W", "1M", "3M", "6M", "1Y"]
+# Writes a guess's implied close for the reader, given the day the guess was made.
+WritePrice = Callable[[float | None, str], object]
 
 
 @dataclass(frozen=True)
@@ -418,12 +420,18 @@ def load_forecast_snapshot(wh: Warehouse) -> ForecastSnapshot:
     return wh.memo("forecast_snapshot", tables.versions(PREDICTION_TABLES), build)
 
 
-def _forecast_item(snap: ForecastSnapshot, entry: _GuessEntry, spec: HorizonSpec) -> dict[str, Any]:
+def _as_number(price: float | None, _day: str) -> object:
+    return price
+
+
+def _forecast_item(
+    snap: ForecastSnapshot, entry: _GuessEntry, spec: HorizonSpec, write: WritePrice
+) -> dict[str, Any]:
     item: dict[str, Any] = {
         "horizon": spec.id,
         "direction": entry.direction,
         "predicted_return_pct": _show_pct(entry.predicted_return),
-        "implied_close": round_price(entry.implied_close),
+        "implied_close": write(round_price(entry.implied_close), entry.as_of_date),
         "as_of_date": _show_date(entry.as_of_date),
         "target_date": _show_date(_target_date_for(entry, spec.sessions)),
         "past_test": snap.past_tests.get(spec.id),
@@ -441,7 +449,7 @@ def _result_label(entry: _GuessEntry) -> str:
     return "right" if entry.right else "wrong"
 
 
-def forecasts_for(wh: Warehouse, ticker: str) -> list[dict[str, Any]]:
+def forecasts_for(wh: Warehouse, ticker: str, write: WritePrice = _as_number) -> list[dict[str, Any]]:
     """Latest compact forecast per horizon (1D..1Y) for the default model and one ticker."""
     snap = load_forecast_snapshot(wh)
     by_horizon = snap.latest_by_ticker.get(ticker.upper())
@@ -451,12 +459,12 @@ def forecasts_for(wh: Warehouse, ticker: str) -> list[dict[str, Any]]:
     for spec in HORIZONS:
         entry = by_horizon.get(spec.id)
         if entry is not None:
-            out.append(_forecast_item(snap, entry, spec))
+            out.append(_forecast_item(snap, entry, spec, write))
     return out
 
 
 def stock_forecasts_with_record(
-    wh: Warehouse, ticker: str
+    wh: Warehouse, ticker: str, write: WritePrice = _as_number
 ) -> tuple[str | None, list[dict[str, Any]], list[str], bool]:
     """Latest forecast per horizon plus this stock's own live record for each period."""
     snap = load_forecast_snapshot(wh)
@@ -472,14 +480,14 @@ def stock_forecasts_with_record(
             continue
         as_ofs.append(entry.as_of_date)
         live = snap.stock_horizon_live.get((upper, spec.id), _EMPTY_LIVE)
-        item = _forecast_item(snap, entry, spec)
+        item = _forecast_item(snap, entry, spec, write)
         item["live"] = live.as_dict()
         items.append(item)
     return max(as_ofs, default=None), items, missing, snap.has_guesses
 
 
 def stock_history(
-    wh: Warehouse, ticker: str, horizon: str
+    wh: Warehouse, ticker: str, horizon: str, write: WritePrice = _as_number
 ) -> tuple[str | None, dict[str, Any] | None, list[dict[str, Any]], dict[str, Any], bool]:
     """One stock's latest guess, up to 10 recent guesses, and live record for ``horizon``."""
     snap = load_forecast_snapshot(wh)
@@ -489,7 +497,7 @@ def stock_history(
     live = snap.stock_horizon_live.get((upper, hid), _EMPTY_LIVE).as_dict()
     entries = snap.history_by_ticker_horizon.get((upper, hid), ())
     latest_entry = snap.latest_by_ticker.get(upper, {}).get(hid)
-    latest = _forecast_item(snap, latest_entry, spec) if latest_entry is not None else None
+    latest = _forecast_item(snap, latest_entry, spec, write) if latest_entry is not None else None
     history: list[dict[str, Any]] = []
     for entry in entries:
         result = _result_label(entry)
@@ -526,7 +534,7 @@ def track_record(wh: Warehouse) -> list[dict[str, Any]]:
 
 
 def strongest_for_horizon(
-    wh: Warehouse, uni: Universe, horizon: str
+    wh: Warehouse, uni: Universe, horizon: str, write: WritePrice = _as_number
 ) -> tuple[str | None, int | None, int | None, list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Counts and top 5 up/down guesses over enabled stocks for ``horizon``."""
     snap = load_forecast_snapshot(wh)
@@ -555,7 +563,7 @@ def strongest_for_horizon(
             "name": name,
             "direction": entry.direction,
             "predicted_return_pct": _show_pct(entry.predicted_return),
-            "implied_close": round_price(entry.implied_close),
+            "implied_close": write(round_price(entry.implied_close), entry.as_of_date),
             "as_of_date": _show_date(entry.as_of_date),
             "target_date": _show_date(_target_date_for(entry, spec.sessions)),
         }

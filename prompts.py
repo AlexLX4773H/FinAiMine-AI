@@ -3,6 +3,7 @@
 from datetime import date
 
 from core.auth import Role
+from core.markets import IN, US, Market
 from core.universe import Universe, symbol_of
 
 SYSTEM_PROMPT = """\
@@ -37,6 +38,40 @@ LOOKUP_RULE = (
     'For each new question, including a short follow-up such as "And TCS?", your first move is to call a tool '
     "for the stock, fund or period it names. Do not announce a lookup in words and then answer without making it."
 )
+
+
+# What stands between the rules and the question's context: which other stocks this account may ask about.
+NO_US_RULE = (
+    "US stocks are not available to this account. If asked about one, say so and don't answer from memory."
+)
+_OTHER_COUNTRY = (
+    "{stocks} stocks ({index}) are tracked too, with the same tools. If a stock is on the {name} screen, say so first, "
+    "then answer. Quote converted amounts exactly. Don't write a disclaimer."
+)
+OTHER_COUNTRY_RULES = {
+    "IN": _OTHER_COUNTRY.format(stocks="US", index=US.index_name, name="US"),
+    "US": _OTHER_COUNTRY.format(stocks="Indian", index=IN.index_name, name="India"),
+}
+# The US screen's prompt is India's with these words changed, so that a rule is never kept in two places.
+_US_WORDS = (
+    ("Indian equities (NSE Nifty 50), mutual funds, and", "US equities (S&P 500) and"),
+    ("Indian equities (NSE Nifty 50) and mutual funds", "US equities (S&P 500)"),
+    ("number, price, NAV, return", "number, price, return"),
+    ("for a new stock, fund, or period", "for a new stock or period"),
+    ("If a symbol or fund code is not tracked", "If a symbol is not tracked"),
+    (
+        "- Show prices and NAVs in Indian rupees (₹) using Indian number grouping (lakh, crore).",
+        "- Show prices in US dollars ($1,234.56), and large amounts in million, billion or trillion.",
+    ),
+    ("And TCS?", "And MSFT?"),
+    ("for the stock, fund or period it names", "for the stock or period it names"),
+)
+
+
+def _in_us_words(text: str) -> str:
+    for indian, american in _US_WORDS:
+        text = text.replace(indian, american)
+    return text
 
 
 def _context_line(context: dict | None, universe: Universe) -> str | None:
@@ -109,12 +144,20 @@ def system_prompt(
     *,
     role: Role,
     predictions: bool,
+    market: Market = IN,
+    us_access: bool = False,
 ) -> str:
-    """Return ``SYSTEM_PROMPT`` (scoped to ``role`` and ``predictions``) plus context and date lines."""
-    parts = [_base_prompt(include_wiki=role != "viewer", include_predictions=predictions)]
+    """Return ``SYSTEM_PROMPT`` (scoped to ``role`` and ``predictions``) plus context and date lines.
+
+    ``market`` is the country of the screen, and ``universe`` and ``today`` are that country's.
+    """
+    base, lookup, zone = _base_prompt(include_wiki=role != "viewer", include_predictions=predictions), LOOKUP_RULE, "IST"
+    if market == US:
+        base, lookup, zone = _in_us_words(base), _in_us_words(lookup), "New York"
+    parts = [base, OTHER_COUNTRY_RULES[market.id] if us_access else NO_US_RULE]
     ctx_line = _context_line(context, universe)
     if ctx_line is not None:
         parts.append(ctx_line)
-    parts.append(f"Today is {today.isoformat()} (IST); the data is end-of-day.")
-    parts.append(LOOKUP_RULE)
+    parts.append(f"Today is {today.isoformat()} ({zone}); the data is end-of-day.")
+    parts.append(lookup)
     return "\n\n".join(parts)

@@ -7,6 +7,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 
 import httpx
 from fastapi import FastAPI
@@ -16,17 +17,19 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 import uvicorn
 
+from agent.countries import MarketData
 from agent.gate import RunGate
 from agent.llm import make_chat_model, model_status, warm_up
 from agent.runner import ToolObserver, TurnRunner
-from agent.tools import MarketData, ToolContext
+from agent.tools import ToolContext
 from api.deps import today_in
 from config.settings import Settings, load_settings
 from core.auth import Role, SessionChecker
 from core.chat_store import ChatStore
 from core.markets import IN, MARKETS, US, MarketId
+from core.prepare import keep_prepared
 from core.state_store import StateStore
-from core.universe import load_universe
+from core.universe import Universe, load_universe
 from core.warehouse import Warehouse
 from api.routes_me import router as me_router
 from api.routes_index import router as index_router
@@ -106,14 +109,20 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         logger.info("FinAiMine-AI service is starting up on %s:%d...", settings.host, settings.port)
-        warm_task = asyncio.create_task(warm_up(settings, shared_ollama())) if settings.chat_warmup else None
+        background: list[asyncio.Task[None]] = []
+        if settings.chat_warmup:
+            markets = [(market, partial(load_market, market)) for market in MARKETS]
+            background = [
+                asyncio.create_task(warm_up(settings, shared_ollama())),
+                asyncio.create_task(keep_prepared(markets, settings, lambda: app.state.run_gate.busy)),
+            ]
         try:
             yield
         finally:
-            if warm_task is not None:
-                warm_task.cancel()
+            for task in background:
+                task.cancel()
                 with suppress(asyncio.CancelledError):
-                    await warm_task
+                    await task
             if owned_ollama is not None:
                 await owned_ollama.aclose()
             if owned_checker is not None:
@@ -147,9 +156,12 @@ def create_app(
     app.state.ollama_client = shared_ollama
     app.state.workspace_model_factory = model_factory or (lambda: make_chat_model(settings, num_predict=600))
 
-    def market_data(market: MarketId) -> MarketData:
+    def load_market(market: MarketId) -> tuple[Warehouse, Universe]:
         wh = app.state.warehouse if market == IN.id else app.state.us_warehouse
-        return MarketData(wh, load_universe(settings.config_store_path, wh, market=MARKETS[market]))
+        return wh, load_universe(settings.config_store_path, wh, market=MARKETS[market])
+
+    def market_data(market: MarketId) -> MarketData:
+        return MarketData(*load_market(market), today_in(MARKETS[market]))
 
     def tool_context(
         username: str, role: Role, predictions: bool, *, market: MarketId = "IN", us_access: bool = False
@@ -165,7 +177,7 @@ def create_app(
             settings=settings,
             state_store=app.state.state_store,
             username=username,
-            today=today_in(MARKETS[market]),
+            today=screen.today,
             role=role,
             predictions=predictions,
             other=other,
