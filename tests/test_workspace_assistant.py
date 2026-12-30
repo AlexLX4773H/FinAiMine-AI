@@ -1,13 +1,20 @@
 from contextlib import contextmanager
 from dataclasses import replace
+import inspect
 import json
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
+from agent.countries import MarketData, result_country, result_uses_us
+from agent.runner import _TurnState
 from agent.tools import make_tools
+from api.routes_workspace_assistant import COUNTRY_RULE, NO_MATCH, NO_US_ACCESS, SYSTEM_PROMPT
 from core import wiki
+from core.markets import US
+from core.warehouse import Warehouse
 from tests.fakes import ScriptedChatModel
 from tests.test_agent_tools import ctx
 from tests.test_routes_chat import build_app, models
@@ -389,9 +396,6 @@ def test_never_follows_cross_country_links_and_drops_us_without_access():
 
 
 def test_search_wiki_requires_us_access_and_never_caches(monkeypatch):
-    import inspect
-    import pytest
-
     sig = inspect.signature(wiki.search_wiki)
     assert "us_access" in sig.parameters
     assert sig.parameters["us_access"].default is inspect.Parameter.empty
@@ -411,8 +415,6 @@ def test_search_wiki_requires_us_access_and_never_caches(monkeypatch):
 def test_workspace_api_reader_without_us_access_gets_denial_and_mixed_answers_india(
     tmp_path, wh_root, config_root, models, monkeypatch,
 ):
-    from api.routes_workspace_assistant import NO_MATCH, NO_US_ACCESS
-
     # Even if Data erroneously sends US entries to a reader without us_access:
     calls = fake_wiki(monkeypatch, _mixed_entries(), role="reader", us_access=False)
     model = models.push(ScriptedChatModel([AIMessage(content="Indian news answer. [1]")]))
@@ -435,6 +437,8 @@ def test_workspace_api_reader_without_us_access_gets_denial_and_mixed_answers_in
     assert all(set(src.keys()) == {"id", "kind", "title", "href"} for src in body["sources"])
     sent_payload = json.loads(model.calls[0].messages[-1].content)
     assert all("country" not in p and "market" not in p for p in sent_payload["excerpts"])
+    assert model.calls[0].messages[0].content == SYSTEM_PROMPT
+    assert "country" not in SYSTEM_PROMPT
 
     # Writer with us_access and no US entries gets today's NO_MATCH
     fake_wiki(monkeypatch, ENTRIES, role="writer", us_access=True)
@@ -458,8 +462,7 @@ def test_workspace_api_labels_country_for_us_and_mixed_excerpts(
     body = resp.json()
     assert all(set(src.keys()) == {"id", "kind", "title", "href"} for src in body["sources"])
 
-    sys_content = model.calls[0].messages[0].content
-    assert "country" in sys_content.lower()
+    assert model.calls[0].messages[0].content == f"{SYSTEM_PROMPT}\n{COUNTRY_RULE}"
     sent_payload = json.loads(model.calls[0].messages[-1].content)
     countries = {p["country"] for p in sent_payload["excerpts"]}
     assert countries == {"India", "US"}
@@ -482,10 +485,6 @@ def test_workspace_api_labels_country_for_us_and_mixed_excerpts(
 
 
 def test_dashboard_wiki_tool_marks_uses_us_without_cross_country(ctx, monkeypatch):
-    from agent.countries import MarketData, result_country, result_uses_us
-    from core.markets import US
-    from core.warehouse import Warehouse
-
     entries = _mixed_entries()
     fake_wiki(monkeypatch, entries)
     settings = replace(ctx.settings, workspace_url="http://workspace.test")
@@ -535,8 +534,6 @@ def test_dashboard_wiki_tool_marks_uses_us_without_cross_country(ctx, monkeypatc
 
 
 def test_runner_sets_uses_us_but_not_cross_country_for_us_wiki(monkeypatch):
-    from agent.runner import _TurnState
-
     state = _TurnState(market="IN")
     state.note_country(json.dumps({
         "source": wiki.WIKI_SOURCE,
