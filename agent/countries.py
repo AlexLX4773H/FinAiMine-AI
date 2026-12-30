@@ -223,3 +223,12 @@ def result_country(tool_output: str) -> str | None:
         return None
     country = parsed.get("country") if isinstance(parsed, dict) else None
     return country if country in (*COUNTRY_NAMES.values(), BOTH) else None
+
+
+def result_uses_us(tool_output: str) -> bool:
+    """True when a tool's JSON output marks itself ``uses_us`` (wiki results omit ``country``)."""
+    try:
+        parsed = json.loads(tool_output)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("uses_us") is True

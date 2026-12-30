@@ -15,7 +15,7 @@ from langchain_core.messages.tool import tool_call
 from langchain_core.tools import BaseTool
 import ollama
 
-from agent.countries import BOTH, COUNTRY_NAMES, result_country
+from agent.countries import BOTH, COUNTRY_NAMES, result_country, result_uses_us
 from agent.gate import RunGate, Ticket
 from agent.graph import MAX_TOOL_ROUNDS, ThinkFilter, build_graph, visible_text
 from agent.llm import ModelStatus
@@ -94,6 +94,8 @@ class _TurnState:
 
     def note_country(self, tool_output: str) -> None:
         """Remember whether a successful result held the other country's data, and whether it held US data."""
+        if result_uses_us(tool_output):
+            self.uses_us = True
         country = result_country(tool_output)
         if country is None:
             return

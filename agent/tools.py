@@ -58,7 +58,7 @@ from core.stock_rows import (
 )
 from core.universe import Universe, UniverseStock
 from core.warehouse import Warehouse
-from core.wiki import AccessDenied, WIKI_SOURCE, search_wiki
+from core.wiki import AccessDenied, WIKI_SOURCE, excerpt_payload, needs_country_label, search_wiki
 
 MAX_HISTORY_POINTS = 24
 MAX_COMPARE_SYMBOLS = 6
@@ -1240,16 +1240,26 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         def search_workspace_wiki(query: str) -> str:
             """Look up FinAiMine project documentation: data sources, tables and columns, lineage, jobs, schedules, pipelines, notebooks, and workspace workflows. Use specific names or keywords. Returns wiki entry titles, links and excerpts."""
             try:
-                excerpts = search_wiki(ctx.settings.workspace_url, "ui", ctx.session_cookie, query)
+                excerpts = search_wiki(
+                    ctx.settings.workspace_url,
+                    "ui",
+                    ctx.session_cookie,
+                    query,
+                    us_access=choice,
+                    prefer=screen.market.id,
+                )
             except (AccessDenied, WorkspaceUnavailable):
                 return dumps(
                     {"source": WIKI_SOURCE, "as_of": None, "error": "The wiki is temporarily unavailable."}
                 )
-            payload = {
+            uses_us = choice and needs_country_label(excerpts)
+            payload: dict[str, Any] = {
                 "source": WIKI_SOURCE,
                 "as_of": None,
-                "entries": [entry.model_dump() for entry in excerpts],
+                "entries": [excerpt_payload(entry, label_country=uses_us) for entry in excerpts],
             }
+            if uses_us:
+                payload["uses_us"] = True
             return serialise(payload, [(payload, "entries")])
 
         tools.append(search_workspace_wiki)

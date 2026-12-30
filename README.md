@@ -40,6 +40,17 @@ It can't see portfolios uploaded to the dashboard. Those stay in FinAiMine-Data'
 
 Language models still make mistakes, so check anything important against the dashboard. Nothing here is financial advice.
 
+## India and US screens
+
+Each chat belongs to the country screen where it was started:
+
+- **India screen:** answers for Indian stocks (Nifty 50), mutual funds, and the Nifty 50 index in rupees (₹, lakh/crore).
+- **US screen:** answers for US stocks (S&P 500) and the S&P 500 index in US dollars ($, million/billion/trillion). Mutual funds and delivery figures are India-only.
+- **US access:** only accounts with `us_access` enabled in FinAiMine-Data (writers and above by default; if the flag is missing or not `true`, there is no US access) can open US chats or get US data and US wiki entries. Predictions follow each account's `predictions` flag in both countries.
+- **Cross-country questions and disclaimer:** accounts with US access can ask about the other country from either screen. Amounts are converted into the screen's currency (with the original in brackets), and the interface shows: *"Comparing stocks between countries is experimental and can give mixed results."* Documentation-only wiki answers do not trigger that disclaimer. If an account loses `us_access`, earlier answers that used US data (including US wiki entries) are hidden and left out of the model's history.
+- **Exchange rates:** USD/INR rates come from the screen country's `fx_rates` table (`silver/fx_rates` for India, `us_silver/fx_rates` for the US). A rate is used only when it is from the same day or up to seven days older; otherwise amounts stay in their original currency and the answer says it couldn't convert.
+- **Wiki answers:** the dashboard Assistant prefers the current screen's country when a question names neither; the Data Assistant considers both countries for accounts with US access and labels excerpts by country when US entries are included.
+
 ## How it works
 
 ```mermaid
@@ -230,6 +241,7 @@ Settings live in `deploy/.env`. After a change, run `docker compose -f deploy/do
 | `OLLAMA_NUM_CTX` | `16384` | Context size. Lower it if the model runs out of memory |
 | `OLLAMA_KEEP_ALIVE` | `30m` | How long the model stays loaded after an answer |
 | `CHAT_MAX_CONCURRENT_RUNS` | `1` | Answers generated at the same time |
+| `CHAT_WARMUP` | `true` | Warms up the model and now also prepares each country's cached market data in the background before the first question |
 | `FINAIMINE_AUTH_MODE` | `session` | Keep this. `dev` signs everyone in as admin |
 
 `host.docker.internal` means "the machine Docker runs on". Inside a container, `localhost` means the container itself, so don't use it here.

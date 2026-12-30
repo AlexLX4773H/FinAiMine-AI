@@ -2,6 +2,7 @@
 
 import json
 import re
+from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -18,6 +19,9 @@ from core.auth import (
     us_access_from_whoami,
     valid_session_cookie,
 )
+from core.markets import IN, US, MarketId
+
+EntryMarket = Literal["in", "us", "both"]
 
 WIKI_SOURCE = "FinAiMine Wiki"
 QUESTION_LIMIT = 1200
@@ -38,6 +42,17 @@ _LINEAGE_INTENT = re.compile(
     r"\b(?:sources?|jobs?|lineage|upstream|populat\w*|writ\w*|produc\w*|feed\w*|ingest\w*|comes?\s+from)\b",
     re.IGNORECASE,
 )
+_US_QUESTION_CAPS = re.compile(r"\b(?:US|SEC)\b")
+_US_QUESTION_WORDS = re.compile(
+    r"(?<![a-z0-9_])u\.s\.(?![a-z0-9_])|\busa\b|\bamerican\b|\bs&p(?:500)?\b|\bnew\s+york\b|\bus_[a-z0-9_]+",
+    re.IGNORECASE,
+)
+_IN_QUESTION = re.compile(
+    r"\b(?:india|indian|nse|bse|nifty(?:50)?|amfi|bhavcopy|rupees?|mutual\s+funds?)\b"
+    r"|(?<![a-z0-9_])(?:bronze|silver|gold)\.[a-z0-9_]+",
+    re.IGNORECASE,
+)
+_COUNTRY_LABELS: dict[EntryMarket, str] = {"in": "India", "us": "US", "both": "both"}
 
 
 class AccessDenied(Exception):
@@ -53,6 +68,43 @@ class WikiSource(BaseModel):
 
 class WikiExcerpt(WikiSource):
     excerpt: str
+    market: EntryMarket = "in"
+
+
+def question_markets(text: str) -> frozenset[MarketId]:
+    """Return the markets named by ``text`` (``IN``, ``US``, both, or empty when unclear)."""
+    found: set[MarketId] = set()
+    if _US_QUESTION_CAPS.search(text) or _US_QUESTION_WORDS.search(text):
+        found.add(US.id)
+    if _IN_QUESTION.search(text):
+        found.add(IN.id)
+    return frozenset(found)
+
+
+def _entry_market(entry: dict) -> EntryMarket:
+    raw = entry.get("market")
+    return raw if raw in ("in", "us", "both") else "in"
+
+
+def _same_side(origin: EntryMarket, dest: EntryMarket) -> bool:
+    return origin == dest or (origin != "both" and dest == "both")
+
+
+def _table_family(title: str) -> str:
+    return title.split(".", 1)[-1].casefold().removeprefix("us_")
+
+
+def needs_country_label(excerpts: list[WikiExcerpt]) -> bool:
+    """True when excerpts include a US entry (alone or mixed with other entries)."""
+    return any(excerpt.market == "us" for excerpt in excerpts)
+
+
+def excerpt_payload(excerpt: WikiExcerpt, *, label_country: bool) -> dict[str, str]:
+    """Serialize one excerpt for the model, omitting ``market`` and adding ``country`` only when needed."""
+    data = excerpt.model_dump(exclude={"market"})
+    if label_country:
+        data["country"] = _COUNTRY_LABELS[excerpt.market]
+    return data
 
 
 def _get_json(base: str, path: str, scope: str, cookie: str | None) -> dict:
@@ -125,25 +177,39 @@ def _links(entry: dict, label: str) -> list[dict]:
     return [item for item in destinations if isinstance(item, dict)] if isinstance(destinations, list) else []
 
 
-def _lineage_excerpt(entry: dict) -> WikiExcerpt:
+def _lineage_excerpt(entry: dict, market_by_id: dict[str, EntryMarket] | None = None) -> WikiExcerpt:
     lines = [_text(entry, "summary", 250), _text(entry, "details", 320)]
     kind = _text(entry, "kind", 40)
+    origin = _entry_market(entry)
     labels = {
         "table": ("Primary producer", "Sources", "Upstream tables"),
         "job": ("External sources", "Writes tables"),
         "source": ("Ingestion jobs", "Downstream tables"),
     }
     for label in labels.get(kind, ()):
-        titles = [_text(link, "title", 100) for link in _links(entry, label)[:6]]
+        titles = [
+            _text(link, "title", 100)
+            for link in _links(entry, label)
+            if market_by_id is None
+            or not isinstance(link.get("id"), str)
+            or link["id"] not in market_by_id
+            or _same_side(origin, market_by_id[link["id"]])
+        ][:6]
         if any(titles):
             lines.append(f"{label}: {', '.join(filter(None, titles))}.")
     return WikiExcerpt(
         id=_text(entry, "id", 200), kind=kind, title=_text(entry, "title", 180),
         href=_href(entry.get("href")), excerpt="\n".join(filter(None, lines))[:EXCERPT_CHARS],
+        market=origin,
     )
 
 
-def _lineage(entries: list[dict], query: str) -> list[WikiExcerpt]:
+def _lineage(
+    entries: list[dict],
+    query: str,
+    *,
+    market_by_id: dict[str, EntryMarket] | None = None,
+) -> list[WikiExcerpt]:
     """Follow primary producers and inputs from the active tables named by a lineage question."""
     if not _LINEAGE_INTENT.search(query):
         return []
@@ -161,11 +227,14 @@ def _lineage(entries: list[dict], query: str) -> list[WikiExcerpt]:
             continue
         title_words = _words(title)
         title_terms = set(title_words)
-        if not title_terms & terms:
+        overlap = title_terms & terms
+        if not overlap:
+            continue
+        if _entry_market(entry) == "us" and overlap == {"us"}:
             continue
         exact = len(title_words) > 1 and " ".join(title_words) in " ".join(words)
         summary = _terms(_text(entry, "summary", 500))
-        score = 20 * exact + 8 * (words[-1] in title_terms) + 4 * len(terms & title_terms) + len(terms & summary)
+        score = 20 * exact + 8 * (words[-1] in title_terms) + 4 * len(overlap) + len(terms & summary)
         ranked.append((score, exact, entry))
     if not ranked:
         return []
@@ -173,16 +242,17 @@ def _lineage(entries: list[dict], query: str) -> list[WikiExcerpt]:
     _, exact, first = ranked[0]
     targets = [first]
     if not exact:
-        # An unqualified name can refer to the same table at more than one medallion layer.
-        family = first["title"].split(".", 1)[-1]
-        targets.extend(table for _, _, table in ranked[1:] if table["title"].split(".", 1)[-1] == family)
+        # An unqualified name can refer to the same table at more than one medallion layer or country.
+        family = _table_family(first["title"])
+        targets.extend(table for _, _, table in ranked[1:] if _table_family(table["title"]) == family)
 
     def related(tables: list[dict], label: str) -> list[dict]:
         found = []
         for table in tables:
+            origin = _entry_market(table)
             for link in _links(table, label):
                 key = link.get("id")
-                if isinstance(key, str) and key in index:
+                if isinstance(key, str) and key in index and _same_side(origin, _entry_market(index[key])):
                     found.append(index[key])
         return found
 
@@ -191,18 +261,10 @@ def _lineage(entries: list[dict], query: str) -> list[WikiExcerpt]:
     selected = targets + related(targets, "Primary producer") + related(tables, "Sources") + upstream
     selected += related(upstream, "Primary producer")
     unique = {entry["id"]: entry for entry in selected}
-    return [_lineage_excerpt(entry) for entry in list(unique.values())[:MAX_LINEAGE_SOURCES]]
+    return [_lineage_excerpt(entry, market_by_id) for entry in list(unique.values())[:MAX_LINEAGE_SOURCES]]
 
 
-def _excerpts(entries: list, query: str) -> list[WikiExcerpt]:
-    query = query[:QUESTION_LIMIT]
-    entries = [entry for entry in entries if isinstance(entry, dict)]
-    lineage = _lineage(entries, query)
-    if lineage:
-        return lineage
-    query_terms = _terms(query)
-    if not query_terms:
-        return []
+def _keyword_candidates(entries: list[dict], query_terms: set[str]) -> list[tuple[int, WikiExcerpt]]:
     candidates = []
     for entry in entries:
         entry_id = _text(entry, "id", 200)
@@ -223,14 +285,98 @@ def _excerpts(entries: list, query: str) -> list[WikiExcerpt]:
             candidates.append((score, WikiExcerpt(
                 id=entry_id, kind=kind, title=title, href=_href(entry.get("href")),
                 excerpt="\n\n".join(part for part in (summary, best_passage) if part),
+                market=_entry_market(entry),
             )))
     candidates.sort(key=lambda item: item[0], reverse=True)
-    return [entry for _, entry in candidates[:MAX_SOURCES]]
+    return candidates
 
 
-def search_wiki(base: str, scope: str, cookie: str | None, query: str) -> list[WikiExcerpt]:
+def _fair_share(first: list[WikiExcerpt], second: list[WikiExcerpt], limit: int) -> list[WikiExcerpt]:
+    """Interleave two countries' results without duplicates so neither is dropped by ``limit``."""
+    out: list[WikiExcerpt] = []
+    seen: set[str] = set()
+    iters = [iter(first), iter(second)]
+    while len(out) < limit and iters:
+        next_iters = []
+        for it in iters:
+            for item in it:
+                if item.id not in seen:
+                    seen.add(item.id)
+                    out.append(item)
+                    next_iters.append(it)
+                    break
+            if len(out) >= limit:
+                break
+        iters = next_iters
+    return out
+
+
+def _search_pool(pool: list[dict], query: str, market_by_id: dict[str, EntryMarket]) -> list[WikiExcerpt]:
+    markets = {_entry_market(entry) for entry in pool}
+    if not ({"in", "us"} <= markets):
+        lineage = _lineage(pool, query, market_by_id=market_by_id)
+        if lineage:
+            return lineage
+        query_terms = _terms(query)
+        if not query_terms:
+            return []
+        return [entry for _, entry in _keyword_candidates(pool, query_terms)[:MAX_SOURCES]]
+
+    in_pool = [entry for entry in pool if _entry_market(entry) != "us"]
+    us_pool = [entry for entry in pool if _entry_market(entry) != "in"]
+    in_lineage = _lineage(in_pool, query, market_by_id=market_by_id)
+    us_lineage = _lineage(us_pool, query, market_by_id=market_by_id)
+    if in_lineage or us_lineage:
+        return _fair_share(in_lineage, us_lineage, MAX_LINEAGE_SOURCES)
+
+    query_terms = _terms(query)
+    if not query_terms:
+        return []
+    in_hits = _keyword_candidates(in_pool, query_terms)
+    us_hits = _keyword_candidates(us_pool, query_terms)
+    if not in_hits:
+        return [entry for _, entry in us_hits[:MAX_SOURCES]]
+    if not us_hits:
+        return [entry for _, entry in in_hits[:MAX_SOURCES]]
+    first, second = (us_hits, in_hits) if us_hits[0][0] > in_hits[0][0] else (in_hits, us_hits)
+    return _fair_share([entry for _, entry in first], [entry for _, entry in second], MAX_SOURCES)
+
+
+def _excerpts(
+    entries: list,
+    query: str,
+    *,
+    us_access: bool = False,
+    prefer: MarketId | None = None,
+) -> list[WikiExcerpt]:
+    query = query[:QUESTION_LIMIT]
+    raw_entries = [entry for entry in entries if isinstance(entry, dict)]
+    market_by_id = {entry["id"]: _entry_market(entry) for entry in raw_entries if isinstance(entry.get("id"), str)}
+    allowed = raw_entries if us_access else [entry for entry in raw_entries if _entry_market(entry) != "us"]
+    asked = question_markets(query)
+    if len(asked) == 1:
+        wanted = "us" if US.id in asked else "in"
+        pool = [entry for entry in allowed if _entry_market(entry) in (wanted, "both")]
+        return _search_pool(pool, query, market_by_id)
+    if len(asked) == 2 or prefer is None:
+        return _search_pool(allowed, query, market_by_id)
+    wanted = "us" if prefer == US.id else "in"
+    preferred = [entry for entry in allowed if _entry_market(entry) in (wanted, "both")]
+    hits = _search_pool(preferred, query, market_by_id)
+    return hits if hits else _search_pool(allowed, query, market_by_id)
+
+
+def search_wiki(
+    base: str,
+    scope: str,
+    cookie: str | None,
+    query: str,
+    *,
+    us_access: bool,
+    prefer: MarketId | None = None,
+) -> list[WikiExcerpt]:
     body = _get_json(base, "/api/wiki", scope, cookie)
     entries = body.get("entries")
     if not isinstance(entries, list):
         raise WorkspaceUnavailable("Workspace returned an unexpected wiki index")
-    return _excerpts(entries, query)
+    return _excerpts(entries, query, us_access=us_access, prefer=prefer)
