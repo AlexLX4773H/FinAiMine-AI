@@ -1,8 +1,10 @@
 """The US tables beside India's: separate folders, the same rules, the market's own index and clock."""
 
+import gc
 import json
 import shutil
 import threading
+import weakref
 from dataclasses import replace
 from datetime import date, timedelta
 
@@ -20,7 +22,7 @@ from core.market import build_market_overview
 from core.markets import IN, US
 from core.news import query_news
 from core.search import search
-from core.stock_rows import build_detail, build_nifty_history, build_stock_history, build_stocks_response
+from core.stock_rows import build_detail, build_nifty_history, build_stock_history, build_stocks_response, load_snapshot
 from core.universe import load_universe
 from core.warehouse import TABLES, Warehouse
 from main import create_app
@@ -228,6 +230,21 @@ def test_a_pinned_view_keeps_its_version(us_root):
     assert (count(pinned), count(wh)) == (1, 2)
     assert len(pinned.rows("silver_news", ("url",), [("ticker", "in", ["AAPL", "BRK-B"])])) == 1
     assert pinned.versions(("silver_news",)) != wh.versions(("silver_news",))
+
+
+def test_an_answer_nobody_asks_for_again_does_not_keep_the_old_history(us_root, config_root, settings):
+    """The overview is cached apart from the stock rows, with and without predictions."""
+    wh = Warehouse(us_root, market=US, recheck_s=0.0)
+    uni = load_universe(config_root, wh, market=US)
+    for predictions in (True, False):
+        build_market_overview(wh, uni, settings, predictions=predictions)
+    old = weakref.ref(load_snapshot(wh))
+    path = str(us_root / "us_gold" / "stock_features")
+    write_deltalake(path, pa.table(DeltaTable(path).to_pyarrow_dataset().head(1)), mode="append")
+
+    build_stocks_response(wh, uni, settings)
+    gc.collect()
+    assert old() is None
 
 
 def test_one_build_at_a_time_per_name(tmp_path):

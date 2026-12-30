@@ -16,7 +16,7 @@ requests: nothing here or in a caller may mutate them.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from types import MappingProxyType
 
@@ -130,7 +130,7 @@ def _by_ticker(frame: pd.DataFrame) -> Mapping[str, pd.DataFrame]:
     })
 
 
-@dataclass(frozen=True, eq=False)  # compared by identity: it keys the stock-view memo
+@dataclass(frozen=True, eq=False)
 class Snapshot:
     """Every table read once, with dates normalised; ``as_of`` is the latest session of this same snapshot.
 
@@ -149,6 +149,8 @@ class Snapshot:
     sentiment: Mapping[str, pd.DataFrame]
     predictions: Mapping[str, pd.DataFrame]
     fundamentals: Mapping[str, pd.DataFrame]
+    # Stands for this snapshot in a ``memo`` token. The snapshot itself would stay in memory with an old answer.
+    key: object = field(default_factory=object)
 
 
 def _up_to(frame: pd.DataFrame, latest: str | None) -> pd.DataFrame:
@@ -424,7 +426,7 @@ def stock_views(t: Snapshot, uni: Universe, s: Settings) -> tuple[StockView, ...
 
 def views_for(wh: Warehouse, t: Snapshot, uni: Universe, s: Settings) -> tuple[StockView, ...]:
     """``stock_views``, memoised per (snapshot, universe, spike ratio). Shared: never mutate a view or its row."""
-    token = (t, tuple(uni.stocks), s.delivery_spike_ratio)
+    token = (t.key, tuple(uni.stocks), s.delivery_spike_ratio)
     return wh.memo("stock_views", token, lambda: stock_views(t, uni, s))
 
 

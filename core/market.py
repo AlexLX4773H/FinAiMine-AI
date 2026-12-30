@@ -187,7 +187,7 @@ def build_market_overview(
 ) -> MarketOverview:
     """The overview, memoised like the stock views: with 500 stocks it takes seconds. Shared: never mutate it."""
     t = load_snapshot(wh)
-    token = (t, tuple(uni.stocks), s.delivery_spike_ratio)
+    token = (t.key, tuple(uni.stocks), s.delivery_spike_ratio)
     return wh.memo(("overview", predictions), token, lambda: _build_overview(wh, t, uni, s, predictions))
 
 
