@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 
 from core.calc import num, pct, round_or_none, round_price
+from core.markets import IN
 from core.universe import Universe
 from core.warehouse import COLUMNS, Warehouse, release_build_memory
 
@@ -196,6 +197,16 @@ def _show_date(iso_date: str) -> str:
 
 def _show_pct(ratio: float | None) -> float | None:
     return round_or_none(pct(ratio), SHOWN_DP)
+
+
+def _no_change(wh: Warehouse, entry: "_GuessEntry") -> bool:
+    """A US guess shown as 0.00%: the model sees no difference from the stock's usual move, so it is no guess up or
+    down, though the table files it as one. India's answers keep the filed direction, as its dashboard does."""
+    return wh.market != IN and _show_pct(entry.predicted_return) == 0
+
+
+def _shown_direction(wh: Warehouse, entry: "_GuessEntry") -> str:
+    return "NO CHANGE" if _no_change(wh, entry) else entry.direction
 
 
 def _past_test_text(right_pct: float | None, always_up_pct: float | None) -> str | None:
@@ -425,11 +436,11 @@ def _as_number(price: float | None, _day: str) -> object:
 
 
 def _forecast_item(
-    snap: ForecastSnapshot, entry: _GuessEntry, spec: HorizonSpec, write: WritePrice
+    wh: Warehouse, snap: ForecastSnapshot, entry: _GuessEntry, spec: HorizonSpec, write: WritePrice
 ) -> dict[str, Any]:
     item: dict[str, Any] = {
         "horizon": spec.id,
-        "direction": entry.direction,
+        "direction": _shown_direction(wh, entry),
         "predicted_return_pct": _show_pct(entry.predicted_return),
         "implied_close": write(round_price(entry.implied_close), entry.as_of_date),
         "as_of_date": _show_date(entry.as_of_date),
@@ -459,7 +470,7 @@ def forecasts_for(wh: Warehouse, ticker: str, write: WritePrice = _as_number) ->
     for spec in HORIZONS:
         entry = by_horizon.get(spec.id)
         if entry is not None:
-            out.append(_forecast_item(snap, entry, spec, write))
+            out.append(_forecast_item(wh, snap, entry, spec, write))
     return out
 
 
@@ -480,7 +491,7 @@ def stock_forecasts_with_record(
             continue
         as_ofs.append(entry.as_of_date)
         live = snap.stock_horizon_live.get((upper, spec.id), _EMPTY_LIVE)
-        item = _forecast_item(snap, entry, spec, write)
+        item = _forecast_item(wh, snap, entry, spec, write)
         item["live"] = live.as_dict()
         items.append(item)
     return max(as_ofs, default=None), items, missing, snap.has_guesses
@@ -497,14 +508,14 @@ def stock_history(
     live = snap.stock_horizon_live.get((upper, hid), _EMPTY_LIVE).as_dict()
     entries = snap.history_by_ticker_horizon.get((upper, hid), ())
     latest_entry = snap.latest_by_ticker.get(upper, {}).get(hid)
-    latest = _forecast_item(snap, latest_entry, spec, write) if latest_entry is not None else None
+    latest = _forecast_item(wh, snap, latest_entry, spec, write) if latest_entry is not None else None
     history: list[dict[str, Any]] = []
     for entry in entries:
         result = _result_label(entry)
         item: dict[str, Any] = {
             "as_of_date": _show_date(entry.as_of_date),
             "target_date": _show_date(_target_date_for(entry, spec.sessions)),
-            "direction": entry.direction,
+            "direction": _shown_direction(wh, entry),
             "predicted_return_pct": _show_pct(entry.predicted_return),
             "realized_return_pct": _show_pct(entry.realized_return) if entry.scored else None,
             "result": result,
@@ -533,6 +544,18 @@ def track_record(wh: Warehouse) -> list[dict[str, Any]]:
     return records
 
 
+def _guesses_for_horizon(wh: Warehouse, uni: Universe, horizon: str) -> list[tuple[str, str, _GuessEntry]]:
+    """Symbol, name and latest guess of every enabled stock that has one for ``horizon``."""
+    by_ticker = load_forecast_snapshot(wh).latest_by_horizon.get(horizon.upper(), {})
+    entries = ((stock, by_ticker.get(stock.ticker.upper())) for stock in sorted(uni.stocks, key=lambda s: s.symbol))
+    return [(s.symbol, s.name, e) for s, e in entries if e is not None and e.predicted_return is not None]
+
+
+def no_change_count(wh: Warehouse, uni: Universe, horizon: str) -> int:
+    """How many stocks are in neither count of ``strongest_for_horizon`` (always 0 for India)."""
+    return sum(_no_change(wh, entry) for _, _, entry in _guesses_for_horizon(wh, uni, horizon))
+
+
 def strongest_for_horizon(
     wh: Warehouse, uni: Universe, horizon: str, write: WritePrice = _as_number
 ) -> tuple[str | None, int | None, int | None, list[dict[str, Any]], list[dict[str, Any]], bool]:
@@ -543,14 +566,9 @@ def strongest_for_horizon(
     if not snap.has_guesses:
         return None, None, None, [], [], False
 
-    by_ticker = snap.latest_by_horizon.get(hid, {})
-    rows: list[tuple[str, str, _GuessEntry]] = []
-    for stock in sorted(uni.stocks, key=lambda s: s.symbol):
-        entry = by_ticker.get(stock.ticker.upper())
-        if entry is not None and entry.predicted_return is not None:
-            rows.append((stock.symbol, stock.name, entry))
-
+    rows = _guesses_for_horizon(wh, uni, hid)
     as_of = max((entry.as_of_date for _, _, entry in rows), default=None)
+    rows = [row for row in rows if not _no_change(wh, row[2])]
     ups = [(sym, name, entry) for sym, name, entry in rows if entry.direction == "UP"]
     downs = [(sym, name, entry) for sym, name, entry in rows if entry.direction == "DOWN"]
     ups.sort(key=lambda item: (-(item[2].predicted_return or 0.0), item[0]))
@@ -561,7 +579,7 @@ def strongest_for_horizon(
         return {
             "symbol": sym,
             "name": name,
-            "direction": entry.direction,
+            "direction": _shown_direction(wh, entry),
             "predicted_return_pct": _show_pct(entry.predicted_return),
             "implied_close": write(round_price(entry.implied_close), entry.as_of_date),
             "as_of_date": _show_date(entry.as_of_date),

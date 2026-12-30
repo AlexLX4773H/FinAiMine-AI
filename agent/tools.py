@@ -36,6 +36,7 @@ from core.forecasts import (
     HorizonId,
     PREDICTIONS_SOURCE,
     forecasts_for,
+    no_change_count,
     stock_forecasts_with_record,
     stock_history,
     strongest_for_horizon,
@@ -1178,6 +1179,8 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                     data.warehouse, data.universe, record["horizon"]
                 )
                 record.update({"up_count": ups, "down_count": downs})
+                if flat := no_change_count(data.warehouse, data.universe, record["horizon"]):
+                    record["no_change_count"] = flat
                 if day is not None:
                     as_ofs.append(day)
             payload = {
@@ -1204,6 +1207,9 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             "top_up": top_up,
             "top_down": top_down,
         }
+        if flat := no_change_count(data.warehouse, data.universe, horizon):
+            payload["summary"] += f" For {flat} it sees no difference from their usual move: neither up nor down."
+            payload["no_change_count"] = flat
         payload.update(next(r for r in records if r["horizon"] == horizon))
         if not has_guesses:
             del payload["summary"]

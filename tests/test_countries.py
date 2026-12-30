@@ -474,6 +474,34 @@ def test_guesses_from_the_other_country(india, american):
     assert "currency" not in call(american, "get_predictions")
 
 
+def test_a_us_guess_of_zero_is_neither_up_nor_down(world, american, india):
+    names = ["AAPL", "MSFT", "NVDA"]
+    returns = dict(zip(names, (0.00004, 0.012, -0.012)))
+    write(world, US, "gold_prediction_guesses", [
+        us_guess("2026-12-08") | {
+            "ticker": t, "guess_id": t, "predicted_return": r, "direction": "UP" if r >= 0 else "DOWN",
+        } for t, r in returns.items()
+    ], PREDICTION_GUESSES_SCHEMA)
+    three = Universe([UniverseStock(t, t, t) for t in names], [])
+    screen = replace(american, warehouse=Warehouse(world, market=US), universe=three)
+    top = call(screen, "get_predictions", horizon="1D")
+    assert (top["up_count"], top["down_count"], top["no_change_count"]) == (1, 1, 1)
+    assert "neither up nor down" in top["summary"]
+    assert [i["symbol"] for i in top["top_up"] + top["top_down"]] == ["MSFT", "NVDA"]
+    assert call(screen, "get_predictions")["track_record"][0]["no_change_count"] == 1
+    one = call(screen, "get_predictions", symbol="AAPL", horizon="1D")
+    assert one["latest"]["direction"] == one["history"][0]["direction"] == "NO CHANGE"
+    assert call(screen, "get_stock", symbol="AAPL")["forecasts"][0]["direction"] == "NO CHANGE"
+    assert "no_change_count" not in call(india, "get_predictions", horizon="1D")
+
+
+def test_an_indian_guess_of_zero_keeps_its_direction(world, india):
+    reliance = us_guess("2026-12-08") | {"ticker": "RELIANCE.NS", "predicted_return": 0.0}
+    write(world, IN, "gold_prediction_guesses", [reliance], PREDICTION_GUESSES_SCHEMA)
+    top = call(replace(india, warehouse=Warehouse(world)), "get_predictions", horizon="1D")
+    assert top["up_count"] == 1 and top["top_up"][0]["direction"] == "UP" and "no_change_count" not in top
+
+
 def test_the_us_screen_reads_its_own_watchlist(american, india):
     assert call(american, "get_my_watchlist")["items"] == []
     assert "country" not in call(american, "get_my_watchlist")
