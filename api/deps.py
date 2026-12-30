@@ -20,6 +20,7 @@ from core.warehouse import Warehouse
 
 logger = logging.getLogger(__name__)
 EXPECTED_USER_HEADER = "X-FinAiMine-Expected-User"
+# Sent by the dashboard beside the name and allowed through CORS. Data keeps the permanent id from this service.
 EXPECTED_ACCOUNT_HEADER = "X-FinAiMine-Expected-Account"
 
 
@@ -99,13 +100,9 @@ def origin_allowed(conn: HTTPConnection) -> bool:
 
 
 def require_expected_account(request: Request, user: User = Depends(current_user)) -> None:
-    """Refuse a request made for another account than the signed-in one (a stale tab): by name, and by permanent id."""
+    """Refuse a request made for another account than the signed-in one (a stale tab)."""
     name = request.headers.get(EXPECTED_USER_HEADER)
-    account = request.headers.get(EXPECTED_ACCOUNT_HEADER)
-    # Without an id from Data (or in dev mode) there is nothing to compare the second one with.
-    if (name is not None and name.strip().lower() != user.username.lower()) or (
-        account is not None and user.account_id is not None and account.strip() != user.account_id
-    ):
+    if name is not None and name.strip().lower() != user.username.lower():
         raise HTTPException(412, "Account changed in another tab.")
 
 

@@ -15,7 +15,6 @@ from core.auth import (
     WORKSPACE_SESSION_COOKIE,
     User,
     WorkspaceUnavailable,
-    account_id_from_whoami,
     predictions_from_whoami,
     us_access_from_whoami,
     valid_session_cookie,
@@ -170,7 +169,7 @@ def workspace_user(base: str, cookie: str | None) -> User:
         raise WorkspaceUnavailable("Workspace returned an unexpected identity")
     return User(
         username=username, role=role, predictions=predictions_from_whoami(body, role),
-        us_access=us_access_from_whoami(body), account_id=account_id_from_whoami(body),
+        us_access=us_access_from_whoami(body),
     )
 
 

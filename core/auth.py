@@ -45,18 +45,12 @@ def us_access_from_whoami(body: dict) -> bool:
     return body.get("us_access") is True
 
 
-def account_id_from_whoami(body: dict) -> str | None:
-    raw = body.get("account_id")
-    return raw if isinstance(raw, str) and raw else None
-
-
 @dataclass(frozen=True)
 class User:
     username: str
     role: Role
     predictions: bool
     us_access: bool = False
-    account_id: str | None = None  # permanent, unlike the name; None from a Data that doesn't report it
 
 
 class WorkspaceUnavailable(Exception):
@@ -135,7 +129,7 @@ class SessionChecker:
             raise WorkspaceUnavailable("workspace answered 200 with an unexpected body")
         return User(
             username=username, role=role, predictions=predictions_from_whoami(body, role),
-            us_access=us_access_from_whoami(body), account_id=account_id_from_whoami(body),
+            us_access=us_access_from_whoami(body),
         )
 
     def _store(self, key: str, user: User | None) -> None:
