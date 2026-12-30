@@ -169,7 +169,7 @@ def test_reliance_from_the_us_screen(american, india):
     assert stock["change"] == "$0.39 (₹36.25)"
     assert stock["week_52_high"] == "$32.04 (₹3,000.00)"
     assert stock["fundamentals"]["market_cap"] == "$211.45 billion (₹19,80,000 crore)"
-    assert (stock["country"], stock["other_screen"]) == ("India", "This stock is on the India screen.")
+    assert (stock["country"], stock["other_screen"]) == ("India", "This stock is on the India screen. Say so first.")
     assert (stock["fx_rate"], stock["fx_date"]) == (93.637, "2026-12-09")
     assert "currency" not in stock and "fx_note" not in stock
     home = call(india, "get_stock", symbol="RELIANCE")
@@ -209,7 +209,8 @@ def test_apple_from_the_indian_screen(india):
     assert stock["close"] == "₹18,900.00 ($210.00)"  # 90.0, India's copy of the rate of 8 December
     assert stock["change"] == "₹900.00 ($10.00)"
     assert stock["fundamentals"]["market_cap"] == "₹3,15,00,000 crore ($3.50 trillion)"
-    assert (stock["country"], stock["other_screen"]) == ("US", "This stock is on the US screen.")
+    assert (stock["country"], stock["other_screen"]) == ("US", "This stock is on the US screen. Say so first.")
+    assert list(stock)[:2] == ["country", "other_screen"]  # the model overlooks it after the figures
     assert stock["ret_1d_pct"] == 5.0
     assert stock["model"]["implied_close"] == "₹19,089.00 ($212.10)"
     assert stock["forecasts"][0]["implied_close"] == "₹19,089.00 ($212.10)"
@@ -245,7 +246,7 @@ def test_a_symbol_in_both_countries_is_the_screens_and_names_the_other(india, am
     assert (stock["name"], stock["country"]) == ("Texas Cattle Supply", "US")
     assert "India screen" in stock["same_symbol"]
     # The other one is reached with the country argument where a tool has it.
-    assert call(both, "get_predictions", symbol="TCS", country="us")["name"] == "Texas Cattle Supply"
+    assert call(both, "get_predictions", symbol="TCS", country="us")["name"] == "Texas Cattle Supply (US stock)"
 
 
 def test_an_unknown_symbol_is_tracked_in_neither(india, american):
@@ -294,7 +295,7 @@ def test_history_returns_are_the_same_on_both_screens(india, american):
 
 @pytest.mark.parametrize("name", ["S&P 500", "sp500", "^GSPC", "s&p500"])
 def test_index_levels_are_points_from_both_screens(india, american, name):
-    for ctx, other in ((american, None), (india, "This index is on the US screen.")):
+    for ctx, other in ((american, None), (india, "This index is on the US screen. Say so first.")):
         index = call(ctx, "get_price_history", symbol=name, period="1m")
         assert (index["symbol"], index["end_close"], index["high"]["close"]) == ("sp500", 6060.0, 6060.0)
         assert index["unit"] == "points" and index.get("other_screen") == other
@@ -320,7 +321,7 @@ def test_comparing_across_countries(india, american):
         assert result["as_of"] == "2026-12-08"  # what both have
     apple, reliance = call(india, "compare_stocks", symbols=["AAPL", "RELIANCE"])["stocks"]
     assert (apple["close"], reliance["close"]) == ("₹18,900.00 ($210.00)", 2936.25)
-    assert call(india, "compare_stocks", symbols=["AAPL", "RELIANCE"])["other_screen"] == "AAPL is on the US screen."
+    assert call(india, "compare_stocks", symbols=["AAPL", "RELIANCE"])["other_screen"] == "AAPL is on the US screen. Say so first."
     apple, reliance = call(american, "compare_stocks", symbols=["AAPL", "RELIANCE"])["stocks"]
     assert (apple["close"], reliance["close"]) == (210.0, "$31.36 (₹2,936.25)")
     assert apple["ret_1d_pct"] == 5.0
@@ -362,7 +363,7 @@ def test_screening_picks_the_country(india, american):
     assert [s["symbol"] for s in call(american, "screen_stocks")["stocks"]] == ["AAPL", "BRK-B"]
     from_india = call(india, "screen_stocks", country="us")
     assert [s["close"] for s in from_india["stocks"]] == ["₹18,900.00 ($210.00)", "₹35,640.00 ($396.00)"]
-    assert from_india["other_screen"] == "These stocks are on the US screen."
+    assert from_india["other_screen"] == "These stocks are on the US screen. Say so first."
     assert call(india, "screen_stocks", country="india") == call(india, "screen_stocks")
     assert call(american, "screen_stocks", country="India")["country"] == "India"
 
@@ -421,7 +422,7 @@ def test_news_keeps_each_countrys_clock(india, american):
     assert home["items"][0]["published_at"] == "2026-12-08T09:30:00-05:00"
     assert "published_at_ist" not in home["items"][0] and home["source"] == "us_silver_news"
     assert "currency" not in home
-    assert call(india, "get_news", country="us")["other_screen"] == "These stocks are on the US screen."
+    assert call(india, "get_news", country="us")["other_screen"] == "These stocks are on the US screen. Say so first."
     both = call(india, "get_news", symbols=["AAPL", "TCS", "NOPE"], days=7)
     assert both["country"] == "both" and both["total"] == 2 and both["not_tracked"] == ["NOPE"]
     assert [("published_at" in i, "published_at_ist" in i) for i in both["items"]] == [(False, True), (True, False)]

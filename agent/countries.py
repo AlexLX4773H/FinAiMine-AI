@@ -156,6 +156,10 @@ class Result:
     def is_foreign(self, data: MarketData) -> bool:
         return data.market != self._screen.market
 
+    def stock_name(self, data: MarketData, name: str) -> str:
+        """The company's name, saying which country it is from when it isn't the screen's: the model copies names."""
+        return f"{name} ({'Indian' if data.market == IN else 'US'} stock)" if self.is_foreign(data) else name
+
     # ---- amounts -----------------------------------------------------------------------
 
     def _rate(self, day: str | None) -> FxRate | None:
@@ -194,13 +198,14 @@ class Result:
         if not self._tagged or not found:
             return serialise(payload, trim)
         ids = {data.market.id for data in found}
-        country = BOTH if len(ids) > 1 else COUNTRY_NAMES[next(iter(ids))]
+        # First in the result: a small model overlooks what follows sixty figures.
+        lead: dict[str, Any] = {"country": BOTH if len(ids) > 1 else COUNTRY_NAMES[next(iter(ids))]}
         tags: dict[str, Any] = {}
         if money and self._screen.market == US and US.id in ids:
             tags["currency"] = US.currency
         foreign = next((data for data in found if self.is_foreign(data)), None)
         if foreign is not None and subject is not None:
-            tags["other_screen"] = f"{subject} on the {self.name(foreign)} screen."
+            lead["other_screen"] = f"{subject} on the {self.name(foreign)} screen. Say so first."
         used = [rate for rate in self._rates.values() if rate is not None]
         if used:
             latest = max(used, key=lambda rate: rate.date)
@@ -210,9 +215,9 @@ class Result:
         if self._same_symbol:
             tags["same_symbol"] = " ".join(self._same_symbol)
         payload.update(tags)
-        # The country is left out of the size, so that it never costs an Indian answer one of its rows.
+        # The lead is left out of the size, so that it never costs an Indian answer one of its rows.
         serialise(payload, trim)
-        return dumps({"country": country, **payload})
+        return dumps({**lead, **payload})
 
 
 def result_country(tool_output: str) -> str | None:

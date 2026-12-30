@@ -329,7 +329,7 @@ def _row_summary(
 ) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "symbol": row.symbol,
-        "name": row.name,
+        "name": result.stock_name(data, row.name),
         "date": row.date,
         "close": result.price(data, row.close, row.date),
         "change": result.price(data, row.change, row.date),
@@ -364,7 +364,7 @@ def _compact_mover(result: Result, data: MarketData, row: StockRow) -> dict[str,
         data,
         {
             "symbol": row.symbol,
-            "name": row.name,
+            "name": result.stock_name(data, row.name),
             "close": result.price(data, row.close, row.date),
             "change": result.price(data, row.change, row.date),
             "ret_1d_pct": row.ret_1d_pct,
@@ -630,7 +630,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             "as_of": detail.as_of,
             "symbol": detail.symbol,
             "ticker": detail.ticker,
-            "name": detail.name,
+            "name": result.stock_name(data, detail.name),
             "date": detail.quote.date,
             "close": price(detail.quote.close),
             "change": price(detail.quote.change),
@@ -903,7 +903,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                 return None
             return {
                 "symbol": item.symbol,
-                "name": item.name,
+                "name": result.stock_name(data, item.name),
                 "predicted_return_pct": item.predicted_return_pct,
                 "implied_close": result.price(data, item.implied_close, model.as_of_date),
                 "baseline_return_pct": model.baseline_return_pct,
@@ -1133,7 +1133,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                     "source": source,
                     "as_of": as_of,
                     "symbol": stock.symbol,
-                    "name": stock.name,
+                    "name": result.stock_name(data, stock.name),
                     "forecasts": items,
                 }
                 if missing and has_guesses:
@@ -1150,7 +1150,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                 "source": source,
                 "as_of": as_of,
                 "symbol": stock.symbol,
-                "name": stock.name,
+                "name": result.stock_name(data, stock.name),
                 "horizon": spec.id,
                 "latest": latest,
                 "live": live,

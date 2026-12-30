@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 import logging
+import re
 from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -39,6 +40,32 @@ RETRY_ANSWER_INSTRUCTION = (
 FALLBACK_ANSWER = (
     "I couldn't work that one out. Try asking again with the stock's name or symbol."
 )
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
+_PRICE_WORD = re.compile(r"\b(?:closed|trading|priced)\b", re.IGNORECASE)
+_STATED_PRICE = re.compile(
+    r"\b(?:closed\b|(?:is|was|are|were)\s+(?:currently\s+|now\s+)?(?:trading|priced)\b)[^\n]{0,40}?"
+    r"(?:[₹$]\s?|\bat\W{1,4})(\d[\d,]*(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_HYPOTHETICAL = re.compile(r"\b(?:if|suppose|imagine|say|example|e\.g)\b", re.IGNORECASE)
+
+
+def states_price(text: str, question: str) -> bool:
+    """True when ``text`` gives a stock's or index's price that isn't in ``question``.
+
+    Without a lookup in the same turn such a price is made up. An example ("if a stock is trading at ₹100") isn't one.
+    """
+    return any(
+        match is not None and match[1] not in question and not _HYPOTHETICAL.search(sentence)
+        for sentence in _SENTENCE_END.split(text)
+        for match in [_STATED_PRICE.search(sentence)]
+    )
+
+
+def may_become_price(text: str) -> bool:
+    """True while the last, unfinished sentence of ``text`` could still turn into a price."""
+    return bool(_PRICE_WORD.search(_SENTENCE_END.split(text)[-1]))
 
 
 class ThinkFilter:
@@ -139,6 +166,14 @@ def _has_tool_results_since_last_human(messages: Sequence[BaseMessage]) -> bool:
     return any(isinstance(msg, ToolMessage) for msg in _messages_since_last_human(messages))
 
 
+def _is_made_up_price(messages: Sequence[BaseMessage], reply: BaseMessage) -> bool:
+    """Return True for an answer that states a price although this turn looked nothing up."""
+    if not isinstance(reply, AIMessage) or reply.tool_calls or _has_tool_results_since_last_human(messages):
+        return False
+    question = next((str(msg.content) for msg in reversed(messages) if isinstance(msg, HumanMessage)), "")
+    return states_price(visible_text(reply.content if isinstance(reply.content, str) else ""), question)
+
+
 def _retry_instruction(messages: Sequence[BaseMessage], *, tools_bound: bool, malformed_call: bool) -> str:
     """Pick the transient corrective instruction matching the current turn state."""
     if tools_bound and not _has_tool_results_since_last_human(messages):
@@ -218,10 +253,11 @@ def build_graph(model: BaseChatModel, tools: list[BaseTool]) -> CompiledStateGra
                 malformed_call = True
                 _handle_retry_reason("malformed tool call", attempt)
                 continue
-            if not _is_unusable_reply(response):
+            made_up = tools_bound and _is_made_up_price(base_messages, response)
+            if not made_up and not _is_unusable_reply(response):
                 return {"messages": [response]}
             malformed_call = False
-            _handle_retry_reason("blank reply", attempt)
+            _handle_retry_reason("price without a lookup" if made_up else "blank reply", attempt)
         return {"messages": [AIMessage(content=FALLBACK_ANSWER)]}
 
     async def _call_model_async(state: MessagesState, config: RunnableConfig) -> dict[str, list[BaseMessage]]:
@@ -240,10 +276,11 @@ def build_graph(model: BaseChatModel, tools: list[BaseTool]) -> CompiledStateGra
                 malformed_call = True
                 _handle_retry_reason("malformed tool call", attempt)
                 continue
-            if not _is_unusable_reply(response):
+            made_up = tools_bound and _is_made_up_price(base_messages, response)
+            if not made_up and not _is_unusable_reply(response):
                 return {"messages": [response]}
             malformed_call = False
-            _handle_retry_reason("blank reply", attempt)
+            _handle_retry_reason("price without a lookup" if made_up else "blank reply", attempt)
         return {"messages": [AIMessage(content=FALLBACK_ANSWER)]}
 
     graph = StateGraph(MessagesState)

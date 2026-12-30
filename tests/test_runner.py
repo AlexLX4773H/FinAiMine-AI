@@ -1986,3 +1986,29 @@ def test_idle_timeout_fires_during_retry(tmp_path, settings, wh_root, config_roo
     assert events[-1].data["code"] == "timeout"
     assert len(fake.calls) == 2
     _assert_gate_clear(gate, sess.id)
+
+
+def test_a_made_up_price_is_never_shown_or_saved(tmp_path, settings, wh_root, config_root):
+    fake = ScriptedChatModel([
+        AIMessage(content="Reliance closed at ₹999.00 on 26 Dec 2026. It rose."),
+        AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="c1")]),
+        AIMessage(content="It closed at ₹2,936.25."),
+    ])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "And Reliance?"))
+    _assert_ends_with_single_done_or_error(events)
+    assert "999" not in "".join(ev.data["text"] for ev in events if ev.name == "token")
+    assert store.messages("alice", sess.id)[1].text == "It closed at ₹2,936.25."
+
+
+def test_text_that_only_looks_like_a_price_is_shown_whole(tmp_path, settings, wh_root, config_root):
+    text = "The market is closed on Sundays. If a stock is trading at ₹100, one share costs ₹100. Nothing is closed"
+    runner, store, gate = _make_runner(
+        tmp_path, settings, wh_root, config_root, lambda: ScriptedChatModel([AIMessage(content=text)])
+    )
+    sess = store.create_session("alice", None)
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "When is the market open?"))
+    tokens = [ev.data["text"] for ev in events if ev.name == "token"]
+    assert "".join(tokens) == text == store.messages("alice", sess.id)[1].text
+    assert len(tokens) > 3  # still streamed, sentence by sentence

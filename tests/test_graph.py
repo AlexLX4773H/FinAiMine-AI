@@ -19,6 +19,7 @@ from agent.graph import (
     RETRY_NEXT_TOOL_INSTRUCTION,
     RETRY_TOOL_INSTRUCTION,
     build_graph,
+    states_price,
     visible_text,
 )
 from agent.tools import ToolContext, make_tools
@@ -648,3 +649,38 @@ def test_retry_after_tool_cap_uses_unbound_model_and_answer_now_instruction(tool
     assert fake.calls[-1].tools == []
     assert fake.calls[-1].messages[-1].content == RETRY_ANSWER_INSTRUCTION
     assert result["messages"][-1].content == "Final summary."
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Apple (US stock) closed at $197.57 on 26 Dec 2026.", True),
+    ("Reliance is currently trading at **₹1,221.00**.", True),
+    ("The NIFTY 50 closed at 25,963.35 points.", True),
+    ("First a word. TCS closed down ₹12.40.", True),
+    ("The market is closed on 26 January.", False),
+    ("If a stock is trading at ₹100 and pays ₹5, the yield is 5%.", False),
+    ("Gains above ₹1.25 lakh are taxed at 12.5%.", False),
+    ("You bought it when it closed at ₹2,000.", False),  # the user's own figure
+    ("Apple is a US stock and is not available to this account.", False),
+])
+def test_a_stated_price_is_recognised(text, expected):
+    assert states_price(text, "I bought TCS when it closed at ₹2,000. Good idea?") is expected
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_a_price_without_a_lookup_is_asked_for_again(tool_ctx, use_async):
+    lookup = AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="c1")])
+    fake = ScriptedChatModel([
+        AIMessage(content="Reliance closed at ₹999.00."), lookup, AIMessage(content="Reliance closed at ₹2,936.25."),
+    ])
+    graph = build_graph(fake, make_tools(tool_ctx))
+    state = {"messages": [HumanMessage(content="And Reliance?")]}
+    out = asyncio.run(graph.ainvoke(state)) if use_async else graph.invoke(state)
+    assert out["messages"][-1].content == "Reliance closed at ₹2,936.25."
+    assert "₹999.00" not in " ".join(str(m.content) for m in out["messages"])
+    assert fake.calls[1].messages[-1].content == RETRY_TOOL_INSTRUCTION
+
+
+def test_a_price_made_up_every_time_ends_in_the_fallback(tool_ctx):
+    fake = ScriptedChatModel([AIMessage(content="Reliance closed at ₹999.00.")] * 3)
+    out = build_graph(fake, make_tools(tool_ctx)).invoke({"messages": [HumanMessage(content="And Reliance?")]})
+    assert out["messages"][-1].content == FALLBACK_ANSWER

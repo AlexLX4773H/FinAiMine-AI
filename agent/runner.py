@@ -17,7 +17,7 @@ import ollama
 
 from agent.countries import BOTH, COUNTRY_NAMES, result_country, result_uses_us
 from agent.gate import RunGate, Ticket
-from agent.graph import MAX_TOOL_ROUNDS, ThinkFilter, build_graph, visible_text
+from agent.graph import MAX_TOOL_ROUNDS, ThinkFilter, build_graph, may_become_price, states_price, visible_text
 from agent.llm import ModelStatus
 from agent.tools import ToolContext, make_tools, result_provenance, step_label
 from config.settings import Settings
@@ -78,7 +78,9 @@ ToolObserver = Callable[[str, dict, str], None]
 @dataclass
 class _TurnState:
     market: MarketId = "IN"
+    question: str = ""
     tokens: list[str] = field(default_factory=list)
+    held: str = ""  # text not shown yet: it may turn out to be a price nobody looked up
     steps: list[dict[str, Any]] = field(default_factory=list)
     sources: list[dict[str, Any]] = field(default_factory=list)
     seen_sources: set[tuple[str, str | None]] = field(default_factory=set)
@@ -252,7 +254,7 @@ class TurnRunner:
         accepted_at = self._clock()
         accepted_emitted = False
         saved_assistant = False
-        state = _TurnState(market=req.market)
+        state = _TurnState(market=req.market, question=req.text)
 
         try:
             user_msg = self._store.add_message(
@@ -598,6 +600,26 @@ class TurnRunner:
         )
         state.rounds_after_human += 1
 
+    def _show_or_hold(self, text: str, state: _TurnState) -> list[ChatEvent]:
+        """Stream ``text``, but keep back a sentence that may state a price before anything was looked up."""
+        state.held += text
+        if state.rounds_after_human == 0:
+            written = "".join(state.tokens[state.round_token_start :]) + state.held
+            if may_become_price(written) or states_price(written, state.question):
+                return []
+        return self._release_held(state)
+
+    def _release_held(self, state: _TurnState) -> list[ChatEvent]:
+        text, state.held = state.held, ""
+        return self._emit_token_text(text, state)
+
+    def _drop_made_up_price(self, state: _TurnState) -> None:
+        """Forget this round's text if it states a price nobody looked up; the graph asks the model again."""
+        written = "".join(state.tokens[state.round_token_start :]) + state.held
+        if state.rounds_after_human == 0 and states_price(written, state.question):
+            state.held = ""
+            del state.tokens[state.round_token_start :]
+
     def _emit_token_text(self, text: str, state: _TurnState) -> list[ChatEvent]:
         if not text:
             return []
@@ -616,9 +638,10 @@ class TurnRunner:
         return events
 
     def _flush_tokens(self, state: _TurnState) -> list[ChatEvent]:
-        if self._settings.ollama_think:
-            return []
-        return self._emit_token_text(state.think_filter.flush(), state)
+        if not self._settings.ollama_think:
+            state.held += state.think_filter.flush()
+        self._drop_made_up_price(state)
+        return self._release_held(state)
 
     def _handle_message_chunk(
         self, data: tuple[Any, dict[str, Any]], state: _TurnState
@@ -652,8 +675,9 @@ class TurnRunner:
             else:
                 piece, orphan_close = state.think_filter.feed(content)
                 if orphan_close:
+                    state.held = ""
                     del state.tokens[state.round_token_start :]
-            events.extend(self._emit_token_text(piece, state))
+            events.extend(self._show_or_hold(piece, state))
 
         if getattr(msg, "tool_call_chunks", None):
             active = True
