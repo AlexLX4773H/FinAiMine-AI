@@ -5,6 +5,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from core.chat_store import MessageRecord, SessionRecord
+from core.markets import MARKETS
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -24,6 +25,7 @@ def session_wire(record: SessionRecord) -> dict[str, Any]:
         "created_at": format_ist(record.created_at),
         "updated_at": format_ist(record.updated_at),
         "message_count": record.message_count,
+        "market": MARKETS[record.market].query,
     }
 
 
@@ -39,4 +41,5 @@ def message_wire(record: MessageRecord) -> dict[str, Any]:
         "context": record.context,
         "created_at": format_ist(record.created_at),
         "elapsed_ms": record.elapsed_ms,
+        "cross_country": record.cross_country,
     }

@@ -41,11 +41,16 @@ def predictions_from_whoami(body: dict, role: str) -> bool:
     return raw if isinstance(raw, bool) else role != "viewer"
 
 
+def us_access_from_whoami(body: dict) -> bool:
+    return body.get("us_access") is True
+
+
 @dataclass(frozen=True)
 class User:
     username: str
     role: Role
     predictions: bool
+    us_access: bool = False
 
 
 class WorkspaceUnavailable(Exception):
@@ -122,7 +127,10 @@ class SessionChecker:
         username, role = body.get("user"), body.get("role")
         if not isinstance(username, str) or not username or not isinstance(role, str) or role not in ROLES:
             raise WorkspaceUnavailable("workspace answered 200 with an unexpected body")
-        return User(username=username, role=role, predictions=predictions_from_whoami(body, role))
+        return User(
+            username=username, role=role, predictions=predictions_from_whoami(body, role),
+            us_access=us_access_from_whoami(body),
+        )
 
     def _store(self, key: str, user: User | None) -> None:
         """Cache an answer under ``key``: drop expired entries, then the oldest beyond the cap."""

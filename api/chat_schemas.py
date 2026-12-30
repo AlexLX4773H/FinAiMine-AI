@@ -53,6 +53,7 @@ ChatContextIn = Annotated[StockContext | WatchlistContext | FundsContext, Field(
 
 
 class CreateSessionIn(_Strict):
+    market: Literal["in", "us"] = "in"
     context: ChatContextIn | None = None
 
 
@@ -75,6 +76,7 @@ class ChatSessionOut(_Strict):
     created_at: str
     updated_at: str
     message_count: int
+    market: Literal["in", "us"]
 
 
 class ChatStepOut(_Strict):
@@ -101,6 +103,7 @@ class ChatMessageOut(_Strict):
     context: ChatContextIn | None
     created_at: str
     elapsed_ms: int | None
+    cross_country: bool
 
 
 class ChatSessionsOut(_Strict):

@@ -8,7 +8,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import asdict, dataclass
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -25,6 +25,7 @@ from api.chat_schemas import (
     ChatSessionsOut,
     ChatStatusOut,
     CreateSessionIn,
+    FundsContext,
     RenameSessionIn,
     SendMessageIn,
     StockContext,
@@ -44,12 +45,14 @@ from core.auth import UI_SESSION_COOKIE, User
 from core.chat_store import BadCursor, ChatStore, SessionRecord
 from core.chat_visibility import without_predictions
 from core.chat_wire import message_wire, session_wire
+from core.markets import MarketId
 from core.universe import Universe
 
 logger = logging.getLogger(__name__)
 
 CLOSE_TIMEOUT_S = 5.0  # closing a finished or parked stream takes microseconds; this only bounds a stuck one
 NO_SUCH_CHAT = "No such chat."
+US_ACCESS_DENIED = "US stocks are not available to this account."
 CHAT_BUSY = "This chat is already answering."
 ASSISTANT_BUSY = "The assistant is busy. Try again in a minute."
 BAD_CURSOR = "Bad cursor."
@@ -66,19 +69,33 @@ Store = Annotated[ChatStore, Depends(get_chat_store)]
 UniverseDep = Annotated[Universe, Depends(get_universe)]
 
 
-def _checked_context(context: ChatContextIn | None, universe: Universe) -> dict | None:
-    """The context as a dict for storage, or 422 when it names a stock the platform doesn't track."""
+def _requested_market(market: Literal["in", "us"], user: User) -> MarketId:
+    if market == "in":
+        return "IN"
+    if not user.us_access:
+        raise HTTPException(403, US_ACCESS_DENIED)
+    return "US"
+
+
+def _checked_context(
+    context: ChatContextIn | None, market: MarketId, universe: Universe | None
+) -> dict | None:
+    """Validate the context against the chat's market and its stock universe."""
     if context is None:
         return None
-    if isinstance(context, StockContext) and context.symbol not in {stock.symbol for stock in universe.stocks}:
+    if isinstance(context, FundsContext) and market == "US":
+        raise HTTPException(422, "Funds context is unavailable in US chats.")
+    if isinstance(context, StockContext) and (
+        universe is None or not any(stock.symbol == context.symbol for stock in universe.stocks)
+    ):
         raise HTTPException(422, f"FinAiMine doesn't track {context.symbol}.")
     return context.model_dump()
 
 
-def _own_session(store: ChatStore, username: str, session_id: str) -> SessionRecord:
-    """The caller's session. Someone else's is indistinguishable from a missing one."""
-    record = store.get_session(username, session_id)
-    if record is None:
+def _own_session(store: ChatStore, user: User, session_id: str) -> SessionRecord:
+    """Return a session only if the caller owns it and can access its market."""
+    record = store.get_session(user.username, session_id)
+    if record is None or (record.market == "US" and not user.us_access):
         raise HTTPException(404, NO_SUCH_CHAT)
     return record
 
@@ -101,9 +118,11 @@ def list_sessions(
     store: Store,
     limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
     cursor: Annotated[str | None, Query(max_length=512)] = None,
+    market: Literal["in", "us"] = "in",
 ) -> dict:
+    market_id = _requested_market(market, user)
     try:
-        records, next_cursor = store.list_sessions(user.username, limit, cursor)
+        records, next_cursor = store.list_sessions(user.username, limit, cursor, market=market_id)
     except BadCursor:
         raise HTTPException(422, BAD_CURSOR) from None
     return {"sessions": [session_wire(record) for record in records], "next_cursor": next_cursor}
@@ -111,8 +130,9 @@ def list_sessions(
 
 @router.post("/sessions", status_code=201, response_model=ChatSessionOut, dependencies=json_write)
 def create_session(body: CreateSessionIn, user: CurrentUser, store: Store, universe: UniverseDep) -> dict:
-    context = _checked_context(body.context, universe)
-    return session_wire(store.create_session(user.username, context))
+    market = _requested_market(body.market, user)
+    context = _checked_context(body.context, market, universe if market == "IN" else None)
+    return session_wire(store.create_session(user.username, context, market=market))
 
 
 @router.get(
@@ -122,7 +142,7 @@ def create_session(body: CreateSessionIn, user: CurrentUser, store: Store, unive
     responses={404: {"description": NO_SUCH_CHAT}},
 )
 def get_session(session_id: str, user: CurrentUser, store: Store) -> dict:
-    record = _own_session(store, user.username, session_id)
+    record = _own_session(store, user, session_id)
     messages = store.messages(user.username, session_id)
     if not user.predictions:
         messages = without_predictions(messages)
@@ -136,6 +156,7 @@ def get_session(session_id: str, user: CurrentUser, store: Store) -> dict:
     responses={404: {"description": NO_SUCH_CHAT}},
 )
 def rename_session(session_id: str, body: RenameSessionIn, user: CurrentUser, store: Store) -> dict:
+    _own_session(store, user, session_id)
     record = store.rename_session(user.username, session_id, body.title)
     if record is None:
         raise HTTPException(404, NO_SUCH_CHAT)
@@ -150,6 +171,7 @@ def rename_session(session_id: str, body: RenameSessionIn, user: CurrentUser, st
     responses={404: {"description": NO_SUCH_CHAT}},
 )
 def delete_session(session_id: str, user: CurrentUser, store: Store) -> Response:
+    _own_session(store, user, session_id)
     if not store.delete_session(user.username, session_id):
         raise HTTPException(404, NO_SUCH_CHAT)
     return Response(status_code=204)
@@ -213,12 +235,11 @@ async def begin_turn(
     """Every pre-stream check, in order, so a refusal is a plain JSON error and no stream byte was sent.
 
     Sign-in, the JSON/Origin rule and the body are checked before this runs (route dependencies and
-    FastAPI's own body validation). Then: the stock context (422), ownership (404), the chat's
-    claim (409) and a place in the run queue (429, giving the claim back).
+    FastAPI's own body validation). Then come ownership and market access (404), context (422),
+    the chat's claim (409), and a place in the run queue (429, giving the claim back).
     """
-    context = _checked_context(body.context, universe)
-    if await run_in_threadpool(store.get_session, user.username, session_id) is None:
-        raise HTTPException(404, NO_SUCH_CHAT)
+    record = await run_in_threadpool(_own_session, store, user, session_id)
+    context = _checked_context(body.context, record.market, universe if record.market == "IN" else None)
     if not gate.claim_session(session_id):
         raise HTTPException(409, CHAT_BUSY)
     ticket = gate.try_join()
@@ -236,6 +257,8 @@ async def begin_turn(
             role=user.role,
             predictions=user.predictions,
             session_cookie=request.cookies.get(UI_SESSION_COOKIE),
+            market=record.market,
+            us_access=user.us_access,
         ),
     )
     try:

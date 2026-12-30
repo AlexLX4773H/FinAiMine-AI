@@ -15,6 +15,7 @@ from core.auth import (
     User,
     WorkspaceUnavailable,
     predictions_from_whoami,
+    us_access_from_whoami,
     valid_session_cookie,
 )
 
@@ -87,7 +88,10 @@ def workspace_user(base: str, cookie: str | None) -> User:
     username, role = body.get("user"), body.get("role")
     if not isinstance(username, str) or not username or not isinstance(role, str) or role not in ROLES:
         raise WorkspaceUnavailable("Workspace returned an unexpected identity")
-    return User(username=username, role=role, predictions=predictions_from_whoami(body, role))
+    return User(
+        username=username, role=role, predictions=predictions_from_whoami(body, role),
+        us_access=us_access_from_whoami(body),
+    )
 
 
 def _words(text: str) -> list[str]:

@@ -19,7 +19,7 @@ def test_session_wire_shape_and_ist_offset():
 
     wire = session_wire(record)
 
-    assert set(wire) == {"id", "title", "context", "created_at", "updated_at", "message_count"}
+    assert set(wire) == {"id", "title", "context", "created_at", "updated_at", "message_count", "market"}
     assert wire["id"] == "sess123"
     assert wire["title"] == "RELIANCE vs Nifty"
     assert wire["context"] == {"kind": "stock", "symbol": "RELIANCE"}
@@ -69,6 +69,7 @@ def test_message_wire_shape_and_ist_offset():
         "context",
         "created_at",
         "elapsed_ms",
+        "cross_country",
     }
     assert wire["id"] == "msg_2"
     assert wire["role"] == "assistant"

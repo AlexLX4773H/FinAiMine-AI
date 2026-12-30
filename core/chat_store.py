@@ -15,8 +15,11 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any, Literal
 from uuid import uuid4
+
+from core.markets import MarketId
 
 ChatContext = dict
 
@@ -34,12 +37,9 @@ _SCHEMA_STATEMENTS = (
         title        TEXT NOT NULL,
         context_json TEXT,
         created_at   TEXT NOT NULL,
-        updated_at   TEXT NOT NULL
+        updated_at   TEXT NOT NULL,
+        market       TEXT NOT NULL DEFAULT 'IN'
     )
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_chat_sessions_user_updated
-        ON chat_sessions (username, updated_at DESC, id DESC)
     """,
     """
     CREATE TABLE IF NOT EXISTS chat_messages (
@@ -55,6 +55,8 @@ _SCHEMA_STATEMENTS = (
         created_at   TEXT NOT NULL,
         elapsed_ms   INTEGER,
         predictions  INTEGER,
+        cross_country INTEGER NOT NULL DEFAULT 0,
+        uses_us      INTEGER NOT NULL DEFAULT 0,
         UNIQUE (session_id, seq)
     )
     """,
@@ -67,7 +69,8 @@ SELECT s.id,
        s.context_json,
        s.created_at,
        s.updated_at,
-       (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count
+       (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count,
+       s.market
 FROM chat_sessions s
 """
 
@@ -83,6 +86,7 @@ class SessionRecord:
     created_at: datetime
     updated_at: datetime
     message_count: int
+    market: MarketId = "IN"
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,8 @@ class MessageRecord:
     created_at: datetime
     elapsed_ms: int | None
     predictions: bool | None = None  # whether the account could see predictions; None before it was recorded
+    cross_country: bool = False
+    uses_us: bool = False
 
 
 class BadCursor(ValueError):
@@ -164,6 +170,7 @@ def _row_to_session(row: tuple[Any, ...]) -> SessionRecord:
         created_at=_parse_ts(row[4]),
         updated_at=_parse_ts(row[5]),
         message_count=row[6],
+        market=row[7],
     )
 
 
@@ -181,6 +188,8 @@ def _row_to_message(row: tuple[Any, ...]) -> MessageRecord:
         created_at=_parse_ts(row[9]),
         elapsed_ms=row[10],
         predictions=None if row[11] is None else bool(row[11]),
+        cross_country=bool(row[12]),
+        uses_us=bool(row[13]),
     )
 
 
@@ -192,17 +201,42 @@ class ChatStore:
         self._clock = clock or _utc_now
         if str(self._path) != ":memory:":
             self._path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as conn:
-            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-            if str(mode).lower() != "wal":
-                conn.execute("PRAGMA journal_mode=WAL")
+        self._enable_wal()
         with self._write() as conn:
             for statement in _SCHEMA_STATEMENTS:
                 conn.execute(statement)
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(chat_messages)")}
-            if "predictions" not in columns:  # a database made before the column existed
-                conn.execute("ALTER TABLE chat_messages ADD COLUMN predictions INTEGER")
-            conn.execute("PRAGMA user_version = 1")
+            for table, additions in (
+                ("chat_sessions", {"market": "TEXT NOT NULL DEFAULT 'IN'"}),
+                ("chat_messages", {
+                    "predictions": "INTEGER",
+                    "cross_country": "INTEGER NOT NULL DEFAULT 0",
+                    "uses_us": "INTEGER NOT NULL DEFAULT 0",
+                }),
+            ):
+                columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for column, definition in additions.items():
+                    if column not in columns:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chat_sessions_user_market_updated "
+                "ON chat_sessions (username, market, updated_at DESC, id DESC)"
+            )
+            conn.execute("DROP INDEX IF EXISTS idx_chat_sessions_user_updated")
+            conn.execute("PRAGMA user_version = 2")
+
+    def _enable_wal(self) -> None:
+        # SQLite can skip the busy handler when concurrent startup attempts switch journal mode.
+        deadline = monotonic() + _BUSY_TIMEOUT_SECONDS
+        with closing(self._connect()) as conn:
+            while True:
+                try:
+                    if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                        conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    return
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or monotonic() >= deadline:
+                        raise
+                    sleep(0.01)
 
     def _connect(self) -> sqlite3.Connection:
         # isolation_level=None lets _write() manage BEGIN IMMEDIATE / COMMIT explicitly.
@@ -222,7 +256,9 @@ class ChatStore:
                 raise
             conn.execute("COMMIT")
 
-    def create_session(self, username: str, context: ChatContext | None) -> SessionRecord:
+    def create_session(
+        self, username: str, context: ChatContext | None, *, market: MarketId = "IN"
+    ) -> SessionRecord:
         """Create a new chat session owned by ``username`` with the default title."""
         session_id = uuid4().hex
         now_dt = _to_utc(self._clock())
@@ -230,9 +266,9 @@ class ChatStore:
         context_json = _dump_json(context) if context is not None else None
         with self._write() as conn:
             conn.execute(
-                "INSERT INTO chat_sessions (id, username, title, context_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (session_id, username, DEFAULT_TITLE, context_json, now_str, now_str),
+                "INSERT INTO chat_sessions (id, username, title, context_json, created_at, updated_at, market) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session_id, username, DEFAULT_TITLE, context_json, now_str, now_str, market),
             )
         return SessionRecord(
             id=session_id,
@@ -242,10 +278,11 @@ class ChatStore:
             created_at=now_dt,
             updated_at=now_dt,
             message_count=0,
+            market=market,
         )
 
     def list_sessions(
-        self, username: str, limit: int, cursor: str | None
+        self, username: str, limit: int, cursor: str | None, *, market: MarketId = "IN"
     ) -> tuple[list[SessionRecord], str | None]:
         """List ``username``'s sessions newest-first using opaque keyset pagination."""
         if limit < 1:
@@ -255,16 +292,17 @@ class ChatStore:
         with closing(self._connect()) as conn:
             if decoded is None:
                 rows = conn.execute(
-                    f"{_SESSION_SELECT} WHERE s.username = ? ORDER BY s.updated_at DESC, s.id DESC LIMIT ?",
-                    (username, limit + 1),
+                    f"{_SESSION_SELECT} WHERE s.username = ? AND s.market = ? "
+                    "ORDER BY s.updated_at DESC, s.id DESC LIMIT ?",
+                    (username, market, limit + 1),
                 ).fetchall()
             else:
                 cursor_updated_at, cursor_id = decoded
                 rows = conn.execute(
                     f"{_SESSION_SELECT} "
-                    "WHERE s.username = ? AND (s.updated_at < ? OR (s.updated_at = ? AND s.id < ?)) "
+                    "WHERE s.username = ? AND s.market = ? AND (s.updated_at, s.id) < (?, ?) "
                     "ORDER BY s.updated_at DESC, s.id DESC LIMIT ?",
-                    (username, cursor_updated_at, cursor_updated_at, cursor_id, limit + 1),
+                    (username, market, cursor_updated_at, cursor_id, limit + 1),
                 ).fetchall()
 
         has_more = len(rows) > limit
@@ -311,6 +349,8 @@ class ChatStore:
         elapsed_ms: int | None = None,
         message_id: str | None = None,
         predictions: bool | None = None,
+        cross_country: bool = False,
+        uses_us: bool = False,
     ) -> MessageRecord:
         """Append a message to ``username``'s session and bump ``updated_at``."""
         if role not in _VALID_ROLES:
@@ -341,8 +381,8 @@ class ChatStore:
             conn.execute(
                 "INSERT INTO chat_messages "
                 "(id, session_id, seq, role, text, status, steps_json, sources_json, context_json, created_at, "
-                "elapsed_ms, predictions) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "elapsed_ms, predictions, cross_country, uses_us) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     msg_id,
                     session_id,
@@ -356,6 +396,8 @@ class ChatStore:
                     now_str,
                     elapsed_ms,
                     None if predictions is None else int(predictions),
+                    int(cross_country),
+                    int(uses_us),
                 ),
             )
             conn.execute(
@@ -376,6 +418,8 @@ class ChatStore:
             created_at=now_dt,
             elapsed_ms=elapsed_ms,
             predictions=predictions,
+            cross_country=cross_country,
+            uses_us=uses_us,
         )
 
     def messages(self, username: str, session_id: str) -> list[MessageRecord]:
@@ -383,7 +427,8 @@ class ChatStore:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT m.id, m.session_id, m.seq, m.role, m.text, m.status, "
-                "m.steps_json, m.sources_json, m.context_json, m.created_at, m.elapsed_ms, m.predictions "
+                "m.steps_json, m.sources_json, m.context_json, m.created_at, m.elapsed_ms, m.predictions, "
+                "m.cross_country, m.uses_us "
                 "FROM chat_messages m "
                 "JOIN chat_sessions s ON s.id = m.session_id "
                 "WHERE m.session_id = ? AND s.username = ? "

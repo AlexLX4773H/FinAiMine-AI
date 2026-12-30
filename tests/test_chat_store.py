@@ -1,6 +1,7 @@
 import base64
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
@@ -55,7 +56,7 @@ def test_schema_version_and_wal(tmp_path):
         indexes = [r[1] for r in conn.execute("PRAGMA index_list('chat_sessions')").fetchall()]
 
     assert journal_mode.lower() == "wal"
-    assert user_version == 1
+    assert user_version == 2
     assert any("chat_sessions" in name or "user" in name for name in indexes)
 
 
@@ -348,3 +349,86 @@ def test_times_are_utc_aware(tmp_path):
     ist_sess = ist_store.create_session("alice", None)
     assert ist_sess.created_at == datetime(2026, 12, 21, 14, 30, 0, tzinfo=timezone.utc)
     assert ist_sess.created_at.tzinfo == timezone.utc
+
+
+def test_version_one_migrates_without_changing_old_content(tmp_path):
+    path = tmp_path / "legacy.db"
+    timestamp = "2026-12-21T10:00:00.000000+00:00"
+    session = ("legacy", "alice", "Old chat", '{"kind":"watchlist"}', timestamp, timestamp)
+    message = ("answer", "legacy", 1, "assistant", "Old answer", "complete",
+               "[]", '[{"table":"prices","as_of":null}]', None, timestamp, 42, 1)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript("""
+            CREATE TABLE chat_sessions (
+                id TEXT PRIMARY KEY, username TEXT NOT NULL, title TEXT NOT NULL,
+                context_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE INDEX idx_chat_sessions_user_updated
+                ON chat_sessions (username, updated_at DESC, id DESC);
+            CREATE TABLE chat_messages (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL,
+                steps_json TEXT NOT NULL, sources_json TEXT NOT NULL, context_json TEXT,
+                created_at TEXT NOT NULL, elapsed_ms INTEGER, predictions INTEGER, UNIQUE (session_id, seq)
+            );
+            PRAGMA user_version = 1;
+        """)
+        conn.execute("INSERT INTO chat_sessions VALUES (?, ?, ?, ?, ?, ?)", session)
+        conn.execute("INSERT INTO chat_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", message)
+
+    start = threading.Barrier(2)
+
+    def open_at_once():
+        start.wait(timeout=5)
+        return ChatStore(path)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(open_at_once)
+        second = pool.submit(open_at_once)
+        assert first.result().get_session("alice", "legacy").market == "IN"
+        assert second.result().get_session("alice", "legacy").market == "IN"
+
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("PRAGMA user_version = 1")
+        conn.execute(
+            "INSERT INTO chat_sessions (id, username, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("later", "alice", "Written by old app", timestamp, timestamp),
+        )
+
+    store = ChatStore(path)
+    assert {record.id: record.market for record in store.list_sessions("alice", 10, None)[0]} == {
+        "legacy": "IN", "later": "IN",
+    }
+    assert store.list_sessions("alice", 10, None, market="US") == ([], None)
+    assert store.messages("alice", "legacy")[0].cross_country is False
+    assert store.messages("alice", "legacy")[0].uses_us is False
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
+        assert conn.execute("SELECT * FROM chat_sessions WHERE id = 'legacy'").fetchone() == (*session, "IN")
+        assert conn.execute("SELECT * FROM chat_messages").fetchone() == (*message, 0, 0)
+
+
+def test_market_paging_filters_before_limit_and_uses_index(tmp_path):
+    path = tmp_path / "chat.db"
+    clock, advance = _make_clock()
+    store = ChatStore(path, clock=clock)
+    expected = {"IN": [], "US": []}
+    for market in ("IN", "US") * 5:
+        expected[market].insert(0, store.create_session("alice", None, market=market).id)
+        advance(1)
+    for market, ids in expected.items():
+        page, cursor = store.list_sessions("alice", 2, None, market=market)
+        assert [record.id for record in page] == ids[:2]
+        page, cursor = store.list_sessions("alice", 2, cursor, market=market)
+        assert [record.id for record in page] == ids[2:4]
+        page, cursor = store.list_sessions("alice", 2, cursor, market=market)
+        assert [record.id for record in page] == ids[4:]
+        assert cursor is None
+
+    with closing(sqlite3.connect(path)) as conn:
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM chat_sessions WHERE username = ? AND market = ? "
+            "ORDER BY updated_at DESC, id DESC LIMIT ?", ("alice", "US", 2),
+        ).fetchall()
+    assert any("username=? AND market=?" in row[3] for row in plan)
+    assert all("TEMP B-TREE" not in row[3] for row in plan)

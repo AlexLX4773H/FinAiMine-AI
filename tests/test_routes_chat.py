@@ -876,3 +876,109 @@ def test_viewer_chat_turn_over_http_hides_predictions_and_wiki(tmp_path, wh_root
         '"model"',
     ):
         assert term not in tool_msg_text
+
+
+@pytest.mark.parametrize("name", ["alice", "viewer"])
+def test_us_chat_access_denied_before_context_or_writes(tmp_path, wh_root, config_root, models, name, monkeypatch):
+    app = build_app(tmp_path, wh_root, config_root, models, auth="session")
+    client = TestClient(app, headers=as_user(name))
+    store = app.state.chat_store
+    record = store.create_session(name, None, market="US")
+    url = f"/api/chat/sessions/{record.id}"
+
+    def unexpected_gate_call(*args):
+        pytest.fail("Refused requests must not attempt to claim a session or join the queue")
+
+    monkeypatch.setattr(app.state.run_gate, "claim_session", unexpected_gate_call)
+    monkeypatch.setattr(app.state.run_gate, "try_join", unexpected_gate_call)
+    denied = {"detail": "US stocks are not available to this account."}
+    for response in (
+        client.get("/api/chat/sessions", params={"market": "us"}),
+        client.post("/api/chat/sessions", json={"market": "us", "context": {"kind": "funds"}}),
+    ):
+        assert (response.status_code, response.json()) == (403, denied)
+    for response in (
+        client.get(url),
+        client.patch(url, json={"title": "Changed"}),
+        client.request("DELETE", url, json={}),
+        send(client, record.id, context={"kind": "stock", "symbol": "AAPL"}),
+        send(client, "missing", context={"kind": "stock", "symbol": "AAPL"}),
+    ):
+        assert (response.status_code, response.json()) == (404, NO_CHAT)
+    assert store.get_session(name, record.id) == record
+    assert store.messages(name, record.id) == []
+
+
+def test_invalid_market_is_422(chat):
+    assert chat.get("/api/chat/sessions", params={"market": "gb"}).status_code == 422
+    assert chat.post("/api/chat/sessions", json={"market": "gb"}).status_code == 422
+
+
+@pytest.mark.parametrize("context, detail", [
+    ({"kind": "funds"}, None),
+    ({"kind": "stock", "symbol": "AAPL"}, "FinAiMine doesn't track AAPL."),
+    ({"kind": "stock", "symbol": "RELIANCE"}, "FinAiMine doesn't track RELIANCE."),
+])
+def test_us_context_validation_precedes_the_claim(chat, app, context, detail):
+    sid = new_session(chat, market="us")["id"]
+    gate = app.state.run_gate
+    assert gate.claim_session(sid)
+    try:
+        for response in (
+            chat.post("/api/chat/sessions", json={"market": "us", "context": context}),
+            send(chat, sid, context=context),
+        ):
+            assert response.status_code == 422
+            if detail is not None:
+                assert response.json() == {"detail": detail}
+        assert not gate.claim_session(sid)
+    finally:
+        gate.release_session(sid)
+    assert app.state.chat_store.messages("dev", sid) == []
+
+
+def test_stored_market_reaches_runner_and_internal_flag_stays_private(chat, app, monkeypatch):
+    india = new_session(chat)
+    us = new_session(chat, market="us")
+    assert india["market"] == "in"
+    assert us["market"] == "us" and us["created_at"].endswith("+05:30")
+    assert chat.get("/api/chat/sessions").json()["sessions"] == [india]
+    assert chat.get("/api/chat/sessions", params={"market": "us"}).json()["sessions"] == [us]
+
+    requests = []
+    original_run = TurnRunner.run
+
+    def capture(self, request, ticket):
+        requests.append(request)
+        return original_run(self, request, ticket)
+
+    monkeypatch.setattr(TurnRunner, "run", capture)
+    assert send(chat, us["id"], market="in").status_code == 422
+    response = send(chat, us["id"])
+    assert response.status_code == 200
+    assert len(requests) == 1
+    assert requests[0].market == "US" and requests[0].us_access is True
+    assert TurnRequest("dev", us["id"], "Hi", None, "admin", True).us_access is False
+    events = parse_sse(response.text)
+    assert dict(events)["done"]["message"]["cross_country"] is False
+    assert "uses_us" not in response.text
+
+    execute_admitted = TurnRunner._execute_admitted
+
+    async def mark_comparison(self, request, message_id, state):
+        state.cross_country = True
+        state.uses_us = True
+        async for event in execute_admitted(self, request, message_id, state):
+            yield event
+
+    monkeypatch.setattr(TurnRunner, "_execute_admitted", mark_comparison)
+    comparison = send(chat, us["id"])
+    assert comparison.status_code == 200
+    done = dict(parse_sse(comparison.text))["done"]["message"]
+    assert done["cross_country"] is True
+    assert "uses_us" not in comparison.text
+    saved = app.state.chat_store.messages("dev", us["id"])[-1]
+    assert saved.cross_country is True and saved.uses_us is True
+    detail = chat.get(f"/api/chat/sessions/{us['id']}")
+    assert detail.json()["messages"][-1] == done
+    assert "uses_us" not in detail.text

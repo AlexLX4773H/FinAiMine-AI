@@ -24,6 +24,7 @@ from core.auth import Role
 from core.chat_store import ChatStore, MessageRecord
 from core.chat_visibility import message_has_source, message_used_tool, prediction_answer_ids
 from core.chat_wire import message_wire
+from core.markets import MarketId
 from core.stock_rows import normalise_symbol
 from core.wiki import WIKI_SOURCE
 from prompts import system_prompt
@@ -66,6 +67,8 @@ class TurnRequest:
     role: Role
     predictions: bool
     session_cookie: str | None = field(default=None, repr=False)
+    market: MarketId = "IN"
+    us_access: bool = False
 
 
 ToolObserver = Callable[[str, dict, str], None]
@@ -82,6 +85,8 @@ class _TurnState:
     round_token_start: int = 0
     writing_emitted: bool = False
     think_filter: ThinkFilter = field(default_factory=ThinkFilter)
+    cross_country: bool = False
+    uses_us: bool = False
     last_msg_id: str | None = None
     producer: asyncio.Task[None] | None = None
 
@@ -268,6 +273,8 @@ class TurnRunner:
                 status="complete",
                 steps=state.steps,
                 sources=state.sources,
+                cross_country=state.cross_country,
+                uses_us=state.uses_us,
                 accepted_at=accepted_at,
             )
             saved_assistant = True
@@ -286,6 +293,8 @@ class TurnRunner:
                         status="stopped",
                         steps=_finalize_unfinished_steps(state.steps),
                         sources=state.sources,
+                        cross_country=state.cross_country,
+                        uses_us=state.uses_us,
                         accepted_at=accepted_at,
                     )
                 except Exception:
@@ -306,6 +315,8 @@ class TurnRunner:
                         status="failed",
                         steps=_finalize_unfinished_steps(state.steps),
                         sources=state.sources,
+                        cross_country=state.cross_country,
+                        uses_us=state.uses_us,
                         accepted_at=accepted_at,
                     )
                     partial_wire = message_wire(failed_msg)
@@ -739,6 +750,8 @@ class TurnRunner:
         steps: list[dict[str, Any]],
         sources: list[dict[str, Any]],
         accepted_at: float,
+        cross_country: bool,
+        uses_us: bool,
     ) -> MessageRecord:
         elapsed_ms = max(0, round((self._clock() - accepted_at) * 1000))
         return self._store.add_message(
@@ -752,4 +765,6 @@ class TurnRunner:
             elapsed_ms=elapsed_ms,
             message_id=assistant_id,
             predictions=req.predictions,
+            cross_country=cross_country,
+            uses_us=uses_us,
         )
