@@ -15,6 +15,7 @@ from core.auth import (
     WORKSPACE_SESSION_COOKIE,
     User,
     WorkspaceUnavailable,
+    account_id_from_whoami,
     predictions_from_whoami,
     us_access_from_whoami,
     valid_session_cookie,
@@ -82,8 +83,35 @@ def question_markets(text: str) -> frozenset[MarketId]:
 
 
 def _entry_market(entry: dict) -> EntryMarket:
+    """The country of an entry, or of a link to one. An unmarked one is Indian unless its name begins with ``us_``."""
     raw = entry.get("market")
-    return raw if raw in ("in", "us", "both") else "in"
+    if raw in ("in", "us", "both"):
+        return raw
+    names = (str(entry.get("id") or "").rpartition(":")[2], str(entry.get("title") or ""))
+    return "us" if any(name.casefold().startswith("us_") for name in names) else "in"
+
+
+def _without_us(entry: dict, market_by_id: dict[str, EntryMarket], shared_titles: set[str]) -> dict:
+    """The entry without the names of US entries: its links, and the same names and tables in its text.
+
+    A title in ``shared_titles`` also belongs to an entry the account may see, so it stays in the text.
+    """
+    links = entry.get("links") if isinstance(entry.get("links"), dict) else {}
+    kept: dict[str, list[dict]] = {}
+    dropped: set[str] = set()
+    for label in links:
+        kept[label] = []
+        for link in _links(entry, label):
+            if market_by_id.get(str(link.get("id")), _entry_market(link)) == "us":
+                dropped.add(_text(link, "title", 180))
+            else:
+                kept[label].append(link)
+    names = [re.escape(title) for title in sorted(dropped - shared_titles - {""}, key=len, reverse=True)]
+    hidden = re.compile("|".join([*names, r"\bus_(?:bronze|silver|gold)\b[\w./]*"]), re.IGNORECASE)
+    clean = {
+        field: hidden.sub("", entry[field]) for field in ("summary", "details", "text") if isinstance(entry.get(field), str)
+    }
+    return entry | clean | ({"links": kept} if links else {})
 
 
 def _same_side(origin: EntryMarket, dest: EntryMarket) -> bool:
@@ -142,7 +170,7 @@ def workspace_user(base: str, cookie: str | None) -> User:
         raise WorkspaceUnavailable("Workspace returned an unexpected identity")
     return User(
         username=username, role=role, predictions=predictions_from_whoami(body, role),
-        us_access=us_access_from_whoami(body),
+        us_access=us_access_from_whoami(body), account_id=account_id_from_whoami(body),
     )
 
 
@@ -152,6 +180,12 @@ def _words(text: str) -> list[str]:
         for token in re.findall(r"[^\W_]+", text.casefold())
         if len(token) > 1 and token not in _STOP_WORDS
     ]
+
+
+def _query_words(query: str) -> list[str]:
+    """The words to look for. "Tell us about ..." is no question about the US."""
+    words = _words(query)
+    return words if US.id in question_markets(query) else [word for word in words if word != "us"]
 
 
 def _terms(text: str) -> set[str]:
@@ -213,7 +247,7 @@ def _lineage(
     """Follow primary producers and inputs from the active tables named by a lineage question."""
     if not _LINEAGE_INTENT.search(query):
         return []
-    words = [word for word in _words(query) if word not in _LINEAGE_WORDS]
+    words = [word for word in _query_words(query) if word not in _LINEAGE_WORDS]
     if not words:
         return []
     terms = set(words)
@@ -317,7 +351,7 @@ def _search_pool(pool: list[dict], query: str, market_by_id: dict[str, EntryMark
         lineage = _lineage(pool, query, market_by_id=market_by_id)
         if lineage:
             return lineage
-        query_terms = _terms(query)
+        query_terms = set(_query_words(query))
         if not query_terms:
             return []
         return [entry for _, entry in _keyword_candidates(pool, query_terms)[:MAX_SOURCES]]
@@ -329,7 +363,7 @@ def _search_pool(pool: list[dict], query: str, market_by_id: dict[str, EntryMark
     if in_lineage or us_lineage:
         return _fair_share(in_lineage, us_lineage, MAX_LINEAGE_SOURCES)
 
-    query_terms = _terms(query)
+    query_terms = set(_query_words(query))
     if not query_terms:
         return []
     in_hits = _keyword_candidates(in_pool, query_terms)
@@ -352,7 +386,11 @@ def _excerpts(
     query = query[:QUESTION_LIMIT]
     raw_entries = [entry for entry in entries if isinstance(entry, dict)]
     market_by_id = {entry["id"]: _entry_market(entry) for entry in raw_entries if isinstance(entry.get("id"), str)}
-    allowed = raw_entries if us_access else [entry for entry in raw_entries if _entry_market(entry) != "us"]
+    allowed = raw_entries
+    if not us_access:
+        visible = [entry for entry in raw_entries if _entry_market(entry) != "us"]
+        titles = {_text(entry, "title", 180) for entry in visible}
+        allowed = [_without_us(entry, market_by_id, titles) for entry in visible]
     asked = question_markets(query)
     if len(asked) == 1:
         wanted = "us" if US.id in asked else "in"

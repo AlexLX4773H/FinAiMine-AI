@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
 from agent.countries import MarketData, result_country, result_uses_us
+from agent.gate import Ticket
 from agent.runner import _TurnState
 from agent.tools import make_tools
 from api.routes_workspace_assistant import COUNTRY_RULE, NO_MATCH, NO_US_ACCESS, SYSTEM_PROMPT
@@ -544,3 +545,49 @@ def test_runner_sets_uses_us_but_not_cross_country_for_us_wiki(monkeypatch):
     }))
     assert state.uses_us is True
     assert state.cross_country is False
+
+
+@pytest.mark.parametrize("query", ["tell us about pensions", "show us the pensions"])
+def test_the_word_us_in_a_request_finds_no_us_entries(query):
+    assert wiki._excerpts(_mixed_entries(), query, us_access=True) == []
+    assert wiki._excerpts(_mixed_entries(), query.replace(" us", ""), us_access=True) == []
+
+
+def test_us_names_never_reach_an_account_without_access():
+    """Not from entries whose country is missing, and not from links to them or text that names them."""
+    job = {"id": "job:us_ingest_prices", "kind": "job", "title": "Ingest US prices", "summary": "yfinance prices.",
+           "text": "yfinance prices into us_bronze/prices"}  # fmt: skip
+    unlisted = {"id": "table:us_silver_prices", "title": "American bars"}
+    source = {
+        "id": "source:yahoo", "kind": "source", "title": "Yahoo Finance", "summary": "yfinance prices.", "market": "both",
+        "links": {"Ingestion jobs": [{"id": job["id"], "title": job["title"]}, {"id": "job:ingest_prices", "title": "Ingest prices"}],
+                  "Downstream tables": [unlisted, {"id": "table:bronze_prices", "title": "bronze.prices"}]},
+        "text": "yfinance prices. Used by Ingest US prices, Ingest prices, American bars, bronze.prices and us_bronze.prices.",
+    }  # fmt: skip
+    table = {"id": "table:bronze_prices", "kind": "table", "title": "bronze.prices", "summary": "Indian prices."}
+    entries = [job, source, table, {"id": "job:ingest_prices", "kind": "job", "title": "Ingest prices", "summary": "NSE."}]
+    for query in ("yfinance prices", "Which jobs use the yahoo source for prices?"):
+        reader = wiki._excerpts(entries, query, us_access=False)
+        shown = json.dumps([item.model_dump() for item in reader])
+        assert reader and "bronze.prices" in shown
+        for name in ("Ingest US prices", "American bars", "us_bronze"):
+            assert name not in shown, (query, name)
+    writer = json.dumps([item.model_dump() for item in wiki._excerpts(entries, "yfinance prices", us_access=True)])
+    assert "Ingest US prices" in writer and "us_bronze" in writer
+
+
+def test_a_queued_workspace_question_is_checked_again(tmp_path, wh_root, config_root, models, monkeypatch):
+    entries = _mixed_entries()
+
+    async def wait(self):
+        fake_wiki(monkeypatch, entries, role="writer", us_access=False)
+        yield 1
+
+    fake_wiki(monkeypatch, entries, role="writer", us_access=True)
+    monkeypatch.setattr(Ticket, "wait", wait)
+    model = models.push(ScriptedChatModel([AIMessage(content="secret")]))
+    client = TestClient(build_app(tmp_path, wh_root, config_root, models))
+    client.cookies["finaimine_session"] = "workspace-token"
+    response = client.post(ASK, headers=WORKSPACE, json={"question": "How is us_bronze.prices filled?"})
+    assert response.json() == {"answer": "US stocks are not available to this account.", "sources": []}
+    assert model.calls == []

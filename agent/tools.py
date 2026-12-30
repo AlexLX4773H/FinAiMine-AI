@@ -55,6 +55,7 @@ from core.stock_rows import (
     build_stocks_response,
     load_snapshot,
     normalise_symbol,
+    prev_close_date,
 )
 from core.universe import Universe, UniverseStock
 from core.warehouse import Warehouse
@@ -566,6 +567,8 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             ]
             found = result.find(item.id, result.name(data).lower())
             if found is not None:
+                for where, _ in away if others else ():
+                    result.mention(where)
                 return _stock_text(result, *found, also_found=others[:MAX_ALSO_FOUND])
 
         sources: list[str] = []
@@ -621,6 +624,8 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             return _not_tracked(stock.symbol)
         row = next((r for r in stocks_of(data).stocks if r.symbol == detail.symbol), None)
         quote_day = detail.quote.date or detail.as_of
+        # The close before is an amount of its own day, and is converted with that day's rate.
+        prev_day = prev_close_date(data.warehouse, stock.ticker, ctx.settings) if result.is_foreign(data) else None
 
         def price(amount: float | None) -> float | str | None:
             return result.price(data, amount, quote_day)
@@ -640,7 +645,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             "ret_1y_pct": row.ret_1y_pct if row is not None else None,
             "excess_1d_pts": detail.quote.excess_1d_pts,
             "excess_1m_pts": row.excess_1m_pts if row is not None else None,
-            "prev_close": price(detail.quote.prev_close),
+            "prev_close": result.price(data, detail.quote.prev_close, prev_day),
             "open": price(detail.quote.open),
             "high": price(detail.quote.high),
             "low": price(detail.quote.low),

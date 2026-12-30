@@ -124,6 +124,7 @@ class Result:
         self._tagged = other is not None or screen.market == US
         self._rates: dict[str | None, FxRate | None] = {}
         self._same_symbol: list[str] = []
+        self._mentioned: set[MarketId] = set()
 
     # ---- where to look -----------------------------------------------------------------
 
@@ -144,10 +145,15 @@ class Result:
         if not hits:
             return None
         for data, stock in hits[1:]:
+            self.mention(data)
             note = f"{stock.symbol} is also on the {self.name(data)} screen: {stock.name}."
             if note not in self._same_symbol:
                 self._same_symbol.append(note)
         return hits[0]
+
+    def mention(self, data: MarketData) -> None:
+        """Remember that the result names a stock of this country besides the ones it is about."""
+        self._mentioned.add(data.market.id)
 
     @staticmethod
     def name(data: MarketData) -> str:
@@ -210,10 +216,20 @@ class Result:
         if used:
             latest = max(used, key=lambda rate: rate.date)
             tags.update({"fx_rate": latest.rate, "fx_date": latest.date.isoformat()})
-        if len(used) < len(self._rates):
+        if len(set(used)) > 1:
+            tags["fx_rates"] = [
+                {"amounts_of": day, "fx_rate": rate.rate, "fx_date": rate.date.isoformat()}
+                for day, rate in sorted((day, rate) for day, rate in self._rates.items() if day and rate)
+            ]
+        missing = sorted(day or "an unknown day" for day, rate in self._rates.items() if rate is None)
+        if missing and used:
+            tags["fx_note"] = f"No exchange rate is stored for {', '.join(missing)}: those amounts are in their own currency."
+        elif missing:
             tags["fx_note"] = NO_RATE_NOTE
         if self._same_symbol:
             tags["same_symbol"] = " ".join(self._same_symbol)
+        if US.id in self._mentioned - ids:
+            tags["uses_us"] = True
         payload.update(tags)
         # The lead is left out of the size, so that it never costs an Indian answer one of its rows.
         serialise(payload, trim)
@@ -231,7 +247,7 @@ def result_country(tool_output: str) -> str | None:
 
 
 def result_uses_us(tool_output: str) -> bool:
-    """True when a tool's JSON output marks itself ``uses_us`` (wiki results omit ``country``)."""
+    """True when a tool's JSON output marks itself ``uses_us``: a wiki result, or one that only names a US stock."""
     try:
         parsed = json.loads(tool_output)
     except (TypeError, ValueError):

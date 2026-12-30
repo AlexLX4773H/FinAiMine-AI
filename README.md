@@ -47,7 +47,7 @@ Each chat belongs to the country screen where it was started:
 - **India screen:** answers for Indian stocks (Nifty 50), mutual funds, and the Nifty 50 index in rupees (₹, lakh/crore).
 - **US screen:** answers for US stocks (S&P 500) and the S&P 500 index in US dollars ($, million/billion/trillion). Mutual funds and delivery figures are India-only.
 - **US access:** only Writer, Contributor and Admin accounts, as reported by FinAiMine-Data's `us_access` flag (if the flag is missing or not `true`, there is no US access) can open US chats or get US data and US wiki entries. Predictions follow each account's `predictions` flag in both countries.
-- **Cross-country questions and disclaimer:** accounts with US access can ask about the other country from either screen. Amounts are converted into the screen's currency (with the original in brackets), and the interface shows: *"Comparing stocks between countries is experimental and can give mixed results."* Documentation-only wiki answers do not trigger that disclaimer. If an account loses `us_access`, earlier answers that used US data (including US wiki entries) are hidden and left out of the model's history.
+- **Cross-country questions and disclaimer:** accounts with US access can ask about the other country from either screen. Amounts are converted into the screen's currency at the rate of their own day (with the original in brackets), and the interface shows: *"Comparing stocks between countries is experimental and can give mixed results."* Documentation-only wiki answers do not trigger that disclaimer. If an account loses `us_access`, earlier answers that used US data (including US wiki entries) are hidden and left out of the model's history.
 - **Exchange rates:** USD/INR rates come from the screen country's `fx_rates` table (`silver/fx_rates` for India, `us_silver/fx_rates` for the US). A rate is used only when it is from the same day or up to seven days older; otherwise amounts stay in their original currency and the answer says it couldn't convert.
 - **Wiki answers:** the dashboard Assistant prefers the current screen's country when a question names neither; the Data Assistant considers both countries for accounts with US access and labels excerpts by country when US entries are included.
 
@@ -65,7 +65,8 @@ flowchart LR
 - **The warehouse is mounted read-only.** The assistant can't change your market data.
 - **Data checks every sign-in**, so there are no separate accounts here. Roles (`viewer` < `reader` < `writer` < `contributor` < `admin`) and the `predictions` flag from `/ui/whoami` are enforced by this service on both HTTP routes and assistant tools. Every `viewer` (including self-registered accounts) keeps the dashboard assistant; `viewer` accounts cannot access the Wiki or workspace assistant. When predictions are turned off for an account, its older answers that used them are hidden too, and come back if predictions are turned on again.
 - **Chats are private to each user** and are saved in a Docker volume.
-- **Questions queue up.** One answer runs at a time by default, so a small GPU isn't overloaded.
+- **Questions queue up.** One answer runs at a time by default, so a small GPU isn't overloaded. The account's access is checked again when a waiting question starts.
+- **Prices are checked.** An answer that states a price which no lookup for that question returned is refused, and the model is asked again. If part of it was already on the screen, a `rewrite` event replaces it.
 
 The service starts without Data or Ollama. Chat needs both.
 

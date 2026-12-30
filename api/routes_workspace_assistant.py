@@ -97,8 +97,14 @@ async def ask(
         raise HTTPException(429, "The assistant is busy. Try again in a minute.")
     try:
         async with asyncio.timeout(min(85.0, settings.chat_run_timeout_s)):
+            queued = False
             async for _ in ticket.wait():
-                pass
+                queued = True
+            if queued:
+                # The account may have changed while the question waited.
+                user = await run_in_threadpool(require_workspace, request)
+                if not user.us_access and any(excerpt.market == "us" for excerpt in excerpts):
+                    return {"answer": NO_US_ACCESS, "sources": []}
             model = request.app.state.workspace_model_factory()
             label_country = needs_country_label(excerpts)
             passages = [
@@ -114,6 +120,8 @@ async def ask(
         answer = answer.split("</think>")[-1].strip()[:6000]
         if not answer:
             raise ValueError("No answer")
+    except HTTPException:
+        raise
     except TimeoutError:
         raise HTTPException(503, "The answer took too long. Try again.") from None
     except Exception as exc:

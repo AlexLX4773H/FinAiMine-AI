@@ -2,7 +2,6 @@
 
 from collections.abc import Sequence
 import logging
-import re
 from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -13,6 +12,8 @@ from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 import ollama
+
+from agent.prices import figures_of, states_unknown_price
 
 logger = logging.getLogger(__name__)
 
@@ -37,36 +38,13 @@ RETRY_ANSWER_INSTRUCTION = (
     "Your previous reply was blank. Answer the user's question plainly now using only what you "
     "already have, without calling a tool."
 )
+RETRY_PRICE_INSTRUCTION = (
+    "Your previous reply gave a price that none of the lookups above returned. Answer again using only their "
+    "figures, or look the stock up now. If a lookup found nothing, say so and give no price."
+)
 FALLBACK_ANSWER = (
     "I couldn't work that one out. Try asking again with the stock's name or symbol."
 )
-
-_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
-_PRICE_WORD = re.compile(r"\b(?:closed|trading|priced)\b", re.IGNORECASE)
-_STATED_PRICE = re.compile(
-    r"\b(?:closed\b|(?:is|was|are|were)\s+(?:currently\s+|now\s+)?(?:trading|priced)\b)[^\n]{0,40}?"
-    r"(?:[₹$]\s?|\bat\W{1,4})(\d[\d,]*(?:\.\d+)?)",
-    re.IGNORECASE,
-)
-_HYPOTHETICAL = re.compile(r"\b(?:if|suppose|imagine|say|example|e\.g)\b", re.IGNORECASE)
-
-
-def states_price(text: str, question: str) -> bool:
-    """True when ``text`` gives a stock's or index's price that isn't in ``question``.
-
-    Without a lookup in the same turn such a price is made up. An example ("if a stock is trading at ₹100") isn't one.
-    """
-    return any(
-        match is not None and match[1] not in question and not _HYPOTHETICAL.search(sentence)
-        for sentence in _SENTENCE_END.split(text)
-        for match in [_STATED_PRICE.search(sentence)]
-    )
-
-
-def may_become_price(text: str) -> bool:
-    """True while the last, unfinished sentence of ``text`` could still turn into a price."""
-    return bool(_PRICE_WORD.search(_SENTENCE_END.split(text)[-1]))
-
 
 class ThinkFilter:
     """Stateful filter stripping ``<think>...</think>`` spans, including tags split across chunks."""
@@ -167,20 +145,28 @@ def _has_tool_results_since_last_human(messages: Sequence[BaseMessage]) -> bool:
 
 
 def _is_made_up_price(messages: Sequence[BaseMessage], reply: BaseMessage) -> bool:
-    """Return True for an answer that states a price although this turn looked nothing up."""
-    if not isinstance(reply, AIMessage) or reply.tool_calls or _has_tool_results_since_last_human(messages):
+    """Return True for an answer that states a price which no lookup of this turn returned."""
+    if not isinstance(reply, AIMessage) or reply.tool_calls:
         return False
     question = next((str(msg.content) for msg in reversed(messages) if isinstance(msg, HumanMessage)), "")
-    return states_price(visible_text(reply.content if isinstance(reply.content, str) else ""), question)
+    known: set[float] = set()
+    for msg in _messages_since_last_human(messages):
+        if isinstance(msg, ToolMessage) and msg.status != "error":
+            known |= figures_of(msg.name, str(msg.content))
+    return states_unknown_price(visible_text(reply.content if isinstance(reply.content, str) else ""), question, known)
 
 
-def _retry_instruction(messages: Sequence[BaseMessage], *, tools_bound: bool, malformed_call: bool) -> str:
+def _retry_instruction(
+    messages: Sequence[BaseMessage], *, tools_bound: bool, malformed_call: bool, made_up: bool
+) -> str:
     """Pick the transient corrective instruction matching the current turn state."""
     if tools_bound and not _has_tool_results_since_last_human(messages):
         return RETRY_TOOL_INSTRUCTION
     if tools_bound and malformed_call:
         # It wanted more data: told to answer now, it would make the missing figures up.
         return RETRY_NEXT_TOOL_INSTRUCTION
+    if made_up:
+        return RETRY_PRICE_INSTRUCTION
     return RETRY_ANSWER_INSTRUCTION
 
 
@@ -205,12 +191,15 @@ def _attempt_messages(
     attempt: int,
     tools_bound: bool,
     malformed_call: bool,
+    made_up: bool,
 ) -> list[BaseMessage]:
     """Return the prompt list for ``attempt`` without mutating ``base_messages``."""
     if attempt == 0:
         return base_messages
     # Keep only one corrective instruction on retries so failed attempts never stack up.
-    instruction = _retry_instruction(base_messages, tools_bound=tools_bound, malformed_call=malformed_call)
+    instruction = _retry_instruction(
+        base_messages, tools_bound=tools_bound, malformed_call=malformed_call, made_up=made_up
+    )
     return [*base_messages, HumanMessage(content=instruction)]
 
 
@@ -240,47 +229,55 @@ def build_graph(model: BaseChatModel, tools: list[BaseTool]) -> CompiledStateGra
     def _call_model_sync(state: MessagesState, config: RunnableConfig) -> dict[str, list[BaseMessage]]:
         runnable, tools_bound = _select_model(state)
         base_messages = list(state["messages"])
-        malformed_call = False
+        malformed_call = made_up = False
         for attempt in range(MAX_RETRIES + 1):
             call_messages = _attempt_messages(
-                base_messages, attempt=attempt, tools_bound=tools_bound, malformed_call=malformed_call
+                base_messages,
+                attempt=attempt,
+                tools_bound=tools_bound,
+                malformed_call=malformed_call,
+                made_up=made_up,
             )
             try:
                 response = runnable.invoke(call_messages, config=config)
             except ollama.ResponseError as exc:
                 if not _is_malformed_tool_call_error(exc):
                     raise
-                malformed_call = True
+                malformed_call, made_up = True, False
                 _handle_retry_reason("malformed tool call", attempt)
                 continue
-            made_up = tools_bound and _is_made_up_price(base_messages, response)
+            made_up = bool(tools) and _is_made_up_price(base_messages, response)
             if not made_up and not _is_unusable_reply(response):
                 return {"messages": [response]}
             malformed_call = False
-            _handle_retry_reason("price without a lookup" if made_up else "blank reply", attempt)
+            _handle_retry_reason("price no lookup returned" if made_up else "blank reply", attempt)
         return {"messages": [AIMessage(content=FALLBACK_ANSWER)]}
 
     async def _call_model_async(state: MessagesState, config: RunnableConfig) -> dict[str, list[BaseMessage]]:
         runnable, tools_bound = _select_model(state)
         base_messages = list(state["messages"])
-        malformed_call = False
+        malformed_call = made_up = False
         for attempt in range(MAX_RETRIES + 1):
             call_messages = _attempt_messages(
-                base_messages, attempt=attempt, tools_bound=tools_bound, malformed_call=malformed_call
+                base_messages,
+                attempt=attempt,
+                tools_bound=tools_bound,
+                malformed_call=malformed_call,
+                made_up=made_up,
             )
             try:
                 response = await runnable.ainvoke(call_messages, config=config)
             except ollama.ResponseError as exc:
                 if not _is_malformed_tool_call_error(exc):
                     raise
-                malformed_call = True
+                malformed_call, made_up = True, False
                 _handle_retry_reason("malformed tool call", attempt)
                 continue
-            made_up = tools_bound and _is_made_up_price(base_messages, response)
+            made_up = bool(tools) and _is_made_up_price(base_messages, response)
             if not made_up and not _is_unusable_reply(response):
                 return {"messages": [response]}
             malformed_call = False
-            _handle_retry_reason("price without a lookup" if made_up else "blank reply", attempt)
+            _handle_retry_reason("price no lookup returned" if made_up else "blank reply", attempt)
         return {"messages": [AIMessage(content=FALLBACK_ANSWER)]}
 
     graph = StateGraph(MessagesState)

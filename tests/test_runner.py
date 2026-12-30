@@ -2012,3 +2012,81 @@ def test_text_that_only_looks_like_a_price_is_shown_whole(tmp_path, settings, wh
     tokens = [ev.data["text"] for ev in events if ev.name == "token"]
     assert "".join(tokens) == text == store.messages("alice", sess.id)[1].text
     assert len(tokens) > 3  # still streamed, sentence by sentence
+
+
+def _shown(events: list[ChatEvent]) -> str:
+    """What the reader has on the screen once every event but the last has arrived."""
+    text = ""
+    for event in events:
+        if event.name == "token":
+            text += event.data["text"]
+        elif event.name == "rewrite":
+            text = event.data["text"]
+    return text
+
+
+def _lookup(symbol: str) -> AIMessage:
+    return AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": symbol}, id=f"c-{symbol}")])
+
+
+@pytest.mark.parametrize("context", [None, {"kind": "stock", "symbol": "TCS"}])
+def test_a_failed_or_unrelated_lookup_does_not_let_a_price_through(tmp_path, settings, wh_root, config_root, context):
+    script = [] if context else [_lookup("AAPL")]
+    made_up = [AIMessage(content="Here you go. Apple closed at $197.57."), AIMessage(content="AAPL: $197.57")]
+    fake = ScriptedChatModel([*script, *made_up, AIMessage(content="Apple isn't available.")])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "And Apple?", context))
+    assert "197" not in "".join(str(ev.data) for ev in events if ev.name in ("token", "rewrite"))
+    assert _shown(events) == store.messages("alice", sess.id)[1].text == "Apple isn't available."
+
+
+@pytest.mark.parametrize("answers", [
+    ["TCS closed at ₹999.", "TCS closed at ₹3,800."],
+    ["A word first. TCS closed at ₹999.", "TCS: ₹999.00", "TCS closed at ₹3,800."],
+    ["TCS closed at ₹999."] * 3,
+])
+def test_a_refused_answer_leaves_nothing_on_the_screen(tmp_path, settings, wh_root, config_root, answers):
+    fake = ScriptedChatModel([_lookup("TCS"), *(AIMessage(content=text) for text in answers)])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "TCS?"))
+    assert "999" not in "".join(str(ev.data) for ev in events if ev.name in ("token", "rewrite"))
+    expected = answers[-1] if "999" not in answers[-1] else FALLBACK_ANSWER
+    assert _shown(events) == store.messages("alice", sess.id)[1].text == expected
+
+
+@pytest.mark.parametrize(("text", "after", "kept"), [
+    ("Trading days exclude holidays and more", 3, "Trading days exclude "),
+    ("A price is what you pay. TCS closed at ₹999.00 today", 10, "A price is what you pay. TCS "),  # "TCS" was already shown
+])
+def test_a_turn_that_ends_early_keeps_the_text_it_held_back(
+    tmp_path, settings, wh_root, config_root, text, after, kept
+):
+    fake = ScriptedChatModel([
+        ScriptedStep(message=AIMessage(content=text), error=TimeoutError(), error_after_chunks=after)
+    ])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "Trading days?"))
+    assert events[-1].data["partial"]["text"] == store.messages("alice", sess.id)[1].text == kept
+
+
+def test_a_market_time_is_no_price(tmp_path, settings, wh_root, config_root):
+    text = "The market closed at 3:30 p.m. on Monday."
+    fake = ScriptedChatModel([AIMessage(content=text)])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "When did the market close?"))
+    assert _shown(events) == text and len(fake.calls) == 1
+
+
+def test_reasoning_never_shows_a_made_up_price(tmp_path, settings, wh_root, config_root):
+    thought = "The user asks about Apple. Apple closed at $197.57. I can't look it up"
+    fake = ScriptedChatModel([AIMessage(content="Not available.", additional_kwargs={"reasoning_content": thought})])
+    think = replace(settings, ollama_think=True)
+    runner, store, gate = _make_runner(tmp_path, think, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "And Apple?"))
+    shown = "".join(ev.data["text"] for ev in events if ev.name == "reasoning")
+    assert shown == "The user asks about Apple. I can't look it up"

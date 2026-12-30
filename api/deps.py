@@ -20,6 +20,7 @@ from core.warehouse import Warehouse
 
 logger = logging.getLogger(__name__)
 EXPECTED_USER_HEADER = "X-FinAiMine-Expected-User"
+EXPECTED_ACCOUNT_HEADER = "X-FinAiMine-Expected-Account"
 
 
 def get_settings(request: HTTPConnection) -> Settings:
@@ -97,6 +98,17 @@ def origin_allowed(conn: HTTPConnection) -> bool:
     return origin is None or origin == own_origin(conn) or origin in get_settings(conn).ui_origins
 
 
+def require_expected_account(request: Request, user: User = Depends(current_user)) -> None:
+    """Refuse a request made for another account than the signed-in one (a stale tab): by name, and by permanent id."""
+    name = request.headers.get(EXPECTED_USER_HEADER)
+    account = request.headers.get(EXPECTED_ACCOUNT_HEADER)
+    # Without an id from Data (or in dev mode) there is nothing to compare the second one with.
+    if (name is not None and name.strip().lower() != user.username.lower()) or (
+        account is not None and user.account_id is not None and account.strip() != user.account_id
+    ):
+        raise HTTPException(412, "Account changed in another tab.")
+
+
 def require_json_write(request: Request, user: User = Depends(current_user)) -> None:
     """Refuse cross-site writes and stale-tab account mismatches before the endpoint touches the body.
 
@@ -109,11 +121,7 @@ def require_json_write(request: Request, user: User = Depends(current_user)) -> 
         raise HTTPException(415, "Send JSON.")
     if not origin_allowed(request):
         raise HTTPException(403, "Origin not allowed.")
-    expected_raw = request.headers.get(EXPECTED_USER_HEADER)
-    if expected_raw is not None:
-        expected = expected_raw.strip().lower()
-        if not expected or expected != user.username.lower():
-            raise HTTPException(412, "Account changed in another tab.")
+    require_expected_account(request, user)
 
 
 def today_ist() -> date:

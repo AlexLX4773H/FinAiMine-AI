@@ -17,11 +17,12 @@ import ollama
 
 from agent.countries import BOTH, COUNTRY_NAMES, result_country, result_uses_us
 from agent.gate import RunGate, Ticket
-from agent.graph import MAX_TOOL_ROUNDS, ThinkFilter, build_graph, may_become_price, states_price, visible_text
+from agent.graph import MAX_TOOL_ROUNDS, ThinkFilter, build_graph, visible_text
 from agent.llm import ModelStatus
+from agent.prices import SENTENCE_END, figures_of, may_become_price, states_unknown_price
 from agent.tools import ToolContext, make_tools, result_provenance, step_label
 from config.settings import Settings
-from core.auth import Role
+from core.auth import Role, User, WorkspaceUnavailable
 from core.chat_store import ChatStore, MessageRecord
 from core.chat_visibility import message_has_source, message_used_tool, prediction_answer_ids
 from core.chat_wire import message_wire
@@ -47,13 +48,19 @@ MODEL_UNAVAILABLE_MESSAGE = (
 )
 TIMEOUT_MESSAGE = "The answer took too long and was stopped."
 INTERNAL_MESSAGE = "Something went wrong. Try again."
+ACCESS_CHANGED_MESSAGE = "Your sign-in or access changed while this question waited. Reload the page and ask again."
+SIGN_IN_UNCHECKED_MESSAGE = "Can't check your sign-in right now."
+
+
+class AccessChanged(Exception):
+    """The account signed out, or lost access to this chat's country, while its question was queued."""
 
 
 @dataclass(frozen=True)
 class ChatEvent:
     """Typed stream event emitted by ``TurnRunner.run``."""
 
-    name: Literal["accepted", "status", "step", "reasoning", "token", "title", "done", "error"]
+    name: Literal["accepted", "status", "step", "reasoning", "token", "rewrite", "title", "done", "error"]
     data: dict
 
 
@@ -80,7 +87,9 @@ class _TurnState:
     market: MarketId = "IN"
     question: str = ""
     tokens: list[str] = field(default_factory=list)
-    held: str = ""  # text not shown yet: it may turn out to be a price nobody looked up
+    held: str = ""  # text not shown yet: it may turn out to be a price no lookup returned
+    reasoning: str = ""  # the unfinished sentence of the model's reasoning
+    known: set[float] = field(default_factory=set)  # the figures this turn's lookups returned
     steps: list[dict[str, Any]] = field(default_factory=list)
     sources: list[dict[str, Any]] = field(default_factory=list)
     seen_sources: set[tuple[str, str | None]] = field(default_factory=set)
@@ -221,6 +230,10 @@ def _error_for(exc: Exception) -> tuple[str, str]:
         return "model_unavailable", MODEL_UNAVAILABLE_MESSAGE
     if isinstance(exc, TimeoutError):
         return "timeout", TIMEOUT_MESSAGE
+    if isinstance(exc, AccessChanged):
+        return "internal", ACCESS_CHANGED_MESSAGE
+    if isinstance(exc, WorkspaceUnavailable):
+        return "internal", SIGN_IN_UNCHECKED_MESSAGE
     return "internal", INTERNAL_MESSAGE
 
 
@@ -238,6 +251,7 @@ class TurnRunner:
         status_probe: Callable[[], Awaitable[ModelStatus]],
         clock: Callable[[], float] = time.monotonic,
         tool_observer: ToolObserver | None = None,
+        account: Callable[[str | None], User | None] | None = None,
     ) -> None:
         self._store = store
         self._gate = gate
@@ -247,6 +261,7 @@ class TurnRunner:
         self._status_probe = status_probe
         self._clock = clock
         self._tool_observer = tool_observer
+        self._account = account  # the signed-in user of a session cookie, or None; not given in dev mode
 
     async def run(self, req: TurnRequest, ticket: Ticket) -> AsyncIterator[ChatEvent]:
         """Execute one turn, yielding wire-ready ``ChatEvent``s and releasing claim/ticket on exit."""
@@ -281,6 +296,7 @@ class TurnRunner:
             async for ahead in ticket.wait():
                 yield ChatEvent("status", {"phase": "queued", "ahead": ahead})
 
+            req = await self._with_current_access(req)
             async for event in self._execute_admitted(req, user_msg.id, state):
                 yield event
 
@@ -304,6 +320,7 @@ class TurnRunner:
                 state.producer.cancel()
             if accepted_emitted and not saved_assistant:
                 try:
+                    self._keep_checked_text(state)
                     self._save_assistant(
                         req,
                         assistant_id=assistant_id,
@@ -321,11 +338,12 @@ class TurnRunner:
 
         except Exception as exc:
             code, err_message = _error_for(exc)
-            if code == "internal":
+            if err_message == INTERNAL_MESSAGE:
                 logger.exception("Turn failed for session %s", req.session_id)
             partial_wire: dict[str, Any] | None = None
             if accepted_emitted and not saved_assistant:
                 try:
+                    self._keep_checked_text(state)
                     failed_msg = self._save_assistant(
                         req,
                         assistant_id=assistant_id,
@@ -346,6 +364,15 @@ class TurnRunner:
         finally:
             ticket.release()
             self._gate.release_session(req.session_id)
+
+    async def _with_current_access(self, req: TurnRequest) -> TurnRequest:
+        """The turn with what the account may see now: it can have changed while the turn waited in the queue."""
+        if self._account is None:
+            return req
+        user = await asyncio.to_thread(self._account, req.session_cookie)
+        if user is None or user.username != req.username or (req.market == US.id and not user.us_access):
+            raise AccessChanged
+        return replace(req, role=user.role, predictions=user.predictions, us_access=user.us_access)
 
     def _overall_left_s(self, admitted_at: float) -> float:
         return self._settings.chat_run_timeout_s - (self._clock() - admitted_at)
@@ -571,6 +598,7 @@ class TurnRunner:
             self._tool_observer("get_stock", dict(prefetch_args), raw_output)
 
         state.note_country(raw_output)
+        state.known |= figures_of("get_stock", raw_output)
         source, as_of = result_provenance(raw_output)
         done_step = _step_dict(
             step_id=prefetch_id,
@@ -601,24 +629,50 @@ class TurnRunner:
         state.rounds_after_human += 1
 
     def _show_or_hold(self, text: str, state: _TurnState) -> list[ChatEvent]:
-        """Stream ``text``, but keep back a sentence that may state a price before anything was looked up."""
+        """Stream ``text``, but keep back what may be a price until it is checked against this turn's lookups."""
         state.held += text
-        if state.rounds_after_human == 0:
-            written = "".join(state.tokens[state.round_token_start :]) + state.held
-            if may_become_price(written) or states_price(written, state.question):
-                return []
-        return self._release_held(state)
+        written = self._round_text(state)
+        if states_unknown_price(written, state.question, state.known):
+            return []
+        if not may_become_price(written):
+            return self._release_held(state)
+        ends = [match.end() for match in SENTENCE_END.finditer(state.held)]
+        if not ends:
+            return []
+        finished, state.held = state.held[: ends[-1]], state.held[ends[-1] :]
+        return self._emit_token_text(finished, state)
+
+    @staticmethod
+    def _round_text(state: _TurnState) -> str:
+        return "".join(state.tokens[state.round_token_start :]) + state.held
+
+    def _keep_checked_text(self, state: _TurnState) -> None:
+        """A turn that ends early keeps the held text up to the first price no lookup returned."""
+        cuts = [match.end() for match in SENTENCE_END.finditer(state.held)]
+        while states_unknown_price(self._round_text(state), state.question, state.known):
+            if not state.held:
+                return
+            state.held = state.held[: max((cut for cut in cuts if cut < len(state.held)), default=0)]
+        self._release_held(state)
 
     def _release_held(self, state: _TurnState) -> list[ChatEvent]:
         text, state.held = state.held, ""
         return self._emit_token_text(text, state)
 
-    def _drop_made_up_price(self, state: _TurnState) -> None:
-        """Forget this round's text if it states a price nobody looked up; the graph asks the model again."""
-        written = "".join(state.tokens[state.round_token_start :]) + state.held
-        if state.rounds_after_human == 0 and states_price(written, state.question):
-            state.held = ""
-            del state.tokens[state.round_token_start :]
+    def _drop_made_up_price(self, state: _TurnState) -> list[ChatEvent]:
+        """Forget this round's text if it states a price no lookup returned; the graph asks the model again."""
+        if states_unknown_price(self._round_text(state), state.question, state.known):
+            return self._take_back_round(state)
+        return []
+
+    @staticmethod
+    def _take_back_round(state: _TurnState) -> list[ChatEvent]:
+        """Forget this round's text. What the reader already saw of it is replaced by what is left."""
+        state.held = ""
+        if len(state.tokens) == state.round_token_start:
+            return []
+        del state.tokens[state.round_token_start :]
+        return [ChatEvent("rewrite", {"text": "".join(state.tokens)})]
 
     def _emit_token_text(self, text: str, state: _TurnState) -> list[ChatEvent]:
         if not text:
@@ -638,10 +692,24 @@ class TurnRunner:
         return events
 
     def _flush_tokens(self, state: _TurnState) -> list[ChatEvent]:
-        if not self._settings.ollama_think:
+        events: list[ChatEvent] = []
+        if self._settings.ollama_think:
+            events.extend(self._checked_reasoning("", state, finished=True))
+        else:
             state.held += state.think_filter.flush()
-        self._drop_made_up_price(state)
-        return self._release_held(state)
+        events.extend(self._drop_made_up_price(state))
+        return events + self._release_held(state)
+
+    def _checked_reasoning(self, text: str, state: _TurnState, *, finished: bool = False) -> list[ChatEvent]:
+        """Stream the finished sentences of the model's reasoning, without those that make up a price."""
+        state.reasoning += text
+        ends = [0, *(match.end() for match in SENTENCE_END.finditer(state.reasoning))]
+        if finished:
+            ends.append(len(state.reasoning))
+        sentences = [state.reasoning[start:end] for start, end in zip(ends, ends[1:])]
+        state.reasoning = state.reasoning[ends[-1] :]
+        shown = "".join(s for s in sentences if not states_unknown_price(s, state.question, state.known))
+        return [ChatEvent("reasoning", {"text": shown})] if shown else []
 
     def _handle_message_chunk(
         self, data: tuple[Any, dict[str, Any]], state: _TurnState
@@ -665,18 +733,18 @@ class TurnRunner:
         if isinstance(reasoning, str) and reasoning:
             active = True
             if self._settings.ollama_think:
-                events.append(ChatEvent("reasoning", {"text": reasoning}))
+                events.extend(self._checked_reasoning(reasoning, state))
 
         content = msg.content if isinstance(msg.content, str) else ""
         if content:
             active = True
             if self._settings.ollama_think:
+                events.extend(self._checked_reasoning("", state, finished=True))
                 piece = content
             else:
                 piece, orphan_close = state.think_filter.feed(content)
                 if orphan_close:
-                    state.held = ""
-                    del state.tokens[state.round_token_start :]
+                    events.extend(self._take_back_round(state))
             events.extend(self._show_or_hold(piece, state))
 
         if getattr(msg, "tool_call_chunks", None):
@@ -765,6 +833,7 @@ class TurnRunner:
             else:
                 step_state = "done"
                 state.note_country(raw_out)
+                state.known |= figures_of(tc_name, raw_out)
                 source, as_of = result_provenance(raw_out)
                 _record_sources(state.sources, state.seen_sources, source, as_of)
 

@@ -22,9 +22,9 @@ from agent.gate import RunGate
 from agent.llm import make_chat_model, model_status, warm_up
 from agent.runner import ToolObserver, TurnRunner
 from agent.tools import ToolContext
-from api.deps import today_in
+from api.deps import EXPECTED_ACCOUNT_HEADER, EXPECTED_USER_HEADER, today_in
 from config.settings import Settings, load_settings
-from core.auth import Role, SessionChecker
+from core.auth import Role, SESSION_SCOPE_HEADER, SessionChecker
 from core.chat_store import ChatStore
 from core.markets import IN, MARKETS, US, MarketId
 from core.prepare import keep_prepared
@@ -193,6 +193,7 @@ def create_app(
         tool_context=tool_context,
         status_probe=lambda: model_status(settings, shared_ollama()),
         tool_observer=tool_observer,
+        account=None if settings.auth_mode == "dev" else lambda cookie: app.state.session_checker.check(cookie),
     )
 
     app.add_middleware(
@@ -200,7 +201,7 @@ def create_app(
         allow_origins=list(settings.ui_origins),
         allow_credentials=True,
         allow_methods=["GET", "PUT", "POST", "PATCH", "DELETE"],
-        allow_headers=["Content-Type", "X-FinAiMine-Session-Scope", "X-FinAiMine-Expected-User"],
+        allow_headers=["Content-Type", SESSION_SCOPE_HEADER, EXPECTED_USER_HEADER, EXPECTED_ACCOUNT_HEADER],
     )
     app.add_middleware(PrivateNoStore)
 

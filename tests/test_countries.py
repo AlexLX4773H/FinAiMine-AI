@@ -13,8 +13,9 @@ import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
 
-from agent.countries import NO_RATE_NOTE, MarketData, result_country
-from agent.runner import TurnRequest
+from agent.countries import NO_RATE_NOTE, MarketData, result_country, result_uses_us
+from agent.gate import Ticket
+from agent.runner import ACCESS_CHANGED_MESSAGE, TurnRequest
 from agent.tools import MAX_TOOL_OUTPUT_CHARS, ToolContext, make_tools, step_label
 from config.settings import load_settings
 from core.auth import SESSION_SCOPE_HEADER, User
@@ -249,6 +250,18 @@ def test_a_symbol_in_both_countries_is_the_screens_and_names_the_other(india, am
     assert call(both, "get_predictions", symbol="TCS", country="us")["name"] == "Texas Cattle Supply (US stock)"
 
 
+def test_naming_a_us_stock_beside_an_indian_one_is_marked(india, american):
+    """An answer that only names a US stock is hidden too once the account loses access."""
+    both = with_stock(india, "other", "TCS", "Texas Cattle Supply")
+    assert result_uses_us(raw(both, "get_stock", symbol="TCS"))
+    beside = with_stock(india, "other", "RELX", "Reliance Steel")
+    found = raw(beside, "find_securities", query="Reliance")
+    assert (json.loads(found)["symbol"], result_country(found)) == ("RELIANCE", "India")
+    assert "RELX (Reliance Steel)" in json.loads(found)["also_found"][0] and result_uses_us(found)
+    for plain in (raw(india, "get_stock", symbol="TCS"), raw(american, "get_stock", symbol="TCS")):
+        assert not result_uses_us(plain)
+
+
 def test_an_unknown_symbol_is_tracked_in_neither(india, american):
     for ctx in (india, american):
         assert call(ctx, "get_stock", symbol="ZZZZ") == {
@@ -259,9 +272,9 @@ def test_an_unknown_symbol_is_tracked_in_neither(india, american):
 # ---- rates ------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("rates", [{}, {"2026-11-30": 90.0}, {"2026-12-09": 90.0}])
+@pytest.mark.parametrize("rates", [{}, {"2026-11-29": 90.0}, {"2026-12-09": 90.0}])
 def test_without_a_usable_rate_the_original_stands_alone_and_says_so(india, world, rates):
-    """None stored, one that is eight days older, and one that is later than the price."""
+    """None stored, one that is too old for both sessions, and one that is later than the price."""
     write_rates(world, IN, rates)
     fresh = replace(india, warehouse=Warehouse(world))
     stock = call(fresh, "get_stock", symbol="AAPL")
@@ -283,6 +296,23 @@ def test_history_across_countries_converts_each_close_with_its_own_day(india):
     assert "points are in dollars" in history["note"] and "own currency" in history["note"]
     assert (history["index"], history["index_return_pct"]) == ("S&P 500", None)
     assert "nifty_return_pct" not in history
+    assert (history["fx_rate"], history["fx_date"]) == (90.0, "2026-12-08")
+    assert history["fx_rates"] == [
+        {"amounts_of": "2026-12-07", "fx_rate": 89.0, "fx_date": "2026-12-07"},
+        {"amounts_of": "2026-12-08", "fx_rate": 90.0, "fx_date": "2026-12-08"},
+    ]
+
+
+def test_the_previous_close_uses_the_rate_of_its_own_day(india, world):
+    """200 dollars on the 7th are 17,800 rupees, as the price history says, not 18,000."""
+    stock = call(india, "get_stock", symbol="AAPL")
+    assert (stock["prev_close"], stock["close"]) == ("₹17,800.00 ($200.00)", "₹18,900.00 ($210.00)")
+    assert [rate["fx_rate"] for rate in stock["fx_rates"]] == [89.0, 90.0]
+
+    write_rates(world, IN, {"2026-12-08": 90.0})
+    stock = call(replace(india, warehouse=Warehouse(world)), "get_stock", symbol="AAPL")
+    assert (stock["prev_close"], stock["close"]) == ("$200.00", "₹18,900.00 ($210.00)")
+    assert "2026-12-07" in stock["fx_note"] and stock["fx_date"] == "2026-12-08" and "fx_rates" not in stock
 
 
 def test_history_returns_are_the_same_on_both_screens(india, american):
@@ -730,3 +760,39 @@ def test_the_live_check_asks_as_the_right_account(tmp_path, world, config_root):
         assert hard(reader, "It closed at $210.00.") != []
     finally:
         log.close()
+
+
+# ---- access that changes while a question waits ------------------------------------------------------
+
+
+def test_a_queued_question_gets_the_access_the_account_has_when_it_starts(desk, monkeypatch):
+    async def wait(self):
+        desk.lower()
+        yield 1
+
+    monkeypatch.setattr(Ticket, "wait", wait)
+    sid = desk.chat()
+    desk.ask(sid, "Apple?", "Not available.", APPLE)
+    saved = desk.store.messages("wen", sid)[-1]
+    assert (saved.uses_us, saved.sources) == (False, [])
+    assert NO_US_RULE in desk.model_saw()
+    assert "doesn't track AAPL" in str(desk.models[-1].calls[1].messages[-1].content)
+
+
+@pytest.mark.parametrize(("market", "change"), [("us", "lowered"), ("in", "signed out"), ("in", "someone else")])
+def test_a_queued_question_ends_when_the_account_may_no_longer_ask_it(desk, monkeypatch, market, change):
+    async def wait(self):
+        if change == "lowered":
+            desk.lower()
+        elif change == "signed out":
+            desk.accounts.user = None
+        else:
+            desk.accounts.user = User(username="bob", role="writer", predictions=True, us_access=True)
+        yield 1
+
+    sid = desk.chat(market)
+    monkeypatch.setattr(Ticket, "wait", wait)
+    desk.models.append(ScriptedChatModel([AIMessage(content="secret")]))
+    body = desk.client.post(f"/api/chat/sessions/{sid}/messages", json={"text": "Apple?"}).text
+    assert ACCESS_CHANGED_MESSAGE in body and "secret" not in body and desk.models[-1].calls == []
+    assert not desk.app.state.run_gate.busy and desk.app.state.run_gate.claim_session(sid)

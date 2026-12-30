@@ -17,9 +17,9 @@ from agent.graph import (
     MAX_TOOL_ROUNDS,
     RETRY_ANSWER_INSTRUCTION,
     RETRY_NEXT_TOOL_INSTRUCTION,
+    RETRY_PRICE_INSTRUCTION,
     RETRY_TOOL_INSTRUCTION,
     build_graph,
-    states_price,
     visible_text,
 )
 from agent.tools import ToolContext, make_tools
@@ -651,21 +651,6 @@ def test_retry_after_tool_cap_uses_unbound_model_and_answer_now_instruction(tool
     assert result["messages"][-1].content == "Final summary."
 
 
-@pytest.mark.parametrize("text, expected", [
-    ("Apple (US stock) closed at $197.57 on 26 Dec 2026.", True),
-    ("Reliance is currently trading at **₹1,221.00**.", True),
-    ("The NIFTY 50 closed at 25,963.35 points.", True),
-    ("First a word. TCS closed down ₹12.40.", True),
-    ("The market is closed on 26 January.", False),
-    ("If a stock is trading at ₹100 and pays ₹5, the yield is 5%.", False),
-    ("Gains above ₹1.25 lakh are taxed at 12.5%.", False),
-    ("You bought it when it closed at ₹2,000.", False),  # the user's own figure
-    ("Apple is a US stock and is not available to this account.", False),
-])
-def test_a_stated_price_is_recognised(text, expected):
-    assert states_price(text, "I bought TCS when it closed at ₹2,000. Good idea?") is expected
-
-
 @pytest.mark.parametrize("use_async", [False, True])
 def test_a_price_without_a_lookup_is_asked_for_again(tool_ctx, use_async):
     lookup = AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="c1")])
@@ -683,4 +668,26 @@ def test_a_price_without_a_lookup_is_asked_for_again(tool_ctx, use_async):
 def test_a_price_made_up_every_time_ends_in_the_fallback(tool_ctx):
     fake = ScriptedChatModel([AIMessage(content="Reliance closed at ₹999.00.")] * 3)
     out = build_graph(fake, make_tools(tool_ctx)).invoke({"messages": [HumanMessage(content="And Reliance?")]})
+    assert out["messages"][-1].content == FALLBACK_ANSWER
+
+
+@pytest.mark.parametrize(("symbol", "found"), [("AAPL", False), ("TCS", True)])
+def test_a_price_no_lookup_returned_is_asked_for_again(tool_ctx, symbol, found):
+    """A failed lookup and another stock's figures don't vouch for a price."""
+    lookup = AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": symbol}, id="c1")])
+    refusal = "Apple isn't available to this account."
+    fake = ScriptedChatModel([lookup, AIMessage(content="Apple closed at $197.57."), AIMessage(content=refusal)])
+    out = build_graph(fake, make_tools(tool_ctx)).invoke({"messages": [HumanMessage(content="And Apple?")]})
+    assert ("error" not in json.loads(out["messages"][2].content)) is found
+    assert out["messages"][-1].content == refusal
+    assert fake.calls[2].messages[-1].content == RETRY_PRICE_INSTRUCTION
+
+
+def test_a_price_is_still_checked_when_no_more_lookups_are_allowed(tool_ctx):
+    lookups = [
+        AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": "ZZZZ"}, id=f"c{i}")])
+        for i in range(MAX_TOOL_ROUNDS)
+    ]
+    fake = ScriptedChatModel([*lookups, *[AIMessage(content="Apple closed at $197.57.")] * (MAX_RETRIES + 1)])
+    out = build_graph(fake, make_tools(tool_ctx)).invoke({"messages": [HumanMessage(content="And Apple?")]})
     assert out["messages"][-1].content == FALLBACK_ANSWER

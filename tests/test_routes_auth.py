@@ -274,3 +274,29 @@ def test_proxied_chat_and_state_writes_check_preserved_browser_origin(wh_root, c
 
         denied = write(lan_client, method, path, body, {**base_headers, "Origin": FOREIGN_ORIGIN})
         assert denied.status_code == 403 and denied.json() == {"detail": "Origin not allowed."}
+
+
+def test_the_browser_may_send_every_header_the_dashboard_uses(session_client):
+    """The dashboard is on another origin: a header missing from this list blocks its chats and saved settings."""
+    asked = "content-type,x-finaimine-session-scope,x-finaimine-expected-user,x-finaimine-expected-account"
+    response = session_client.options("/api/me/state/prefs", headers={
+        "Origin": UI_ORIGIN, "Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": asked,
+    })
+    assert response.status_code == 200
+    assert set(asked.split(",")) <= {name.strip().lower() for name in response.headers["access-control-allow-headers"].split(",")}
+
+
+@pytest.mark.parametrize(("reported", "sent", "status"), [("one", "one", 200), ("one", "two", 412), (None, "two", 200)])
+def test_a_recreated_account_of_the_same_name_is_refused(wh_root, config_root, tmp_path, reported, sent, status):
+    body = {"user": "alex", "role": "reader"} | ({"account_id": reported} if reported else {})
+    client = build_client(wh_root, config_root, tmp_path, lambda _: httpx.Response(200, json=body))
+    client.cookies.set("finaimine_ui_session", "good")
+    headers = {"Origin": UI_ORIGIN, "X-FinAiMine-Expected-User": "alex", "X-FinAiMine-Expected-Account": sent}
+    assert client.get("/api/me/state/prefs", headers=headers).status_code == status
+    saved = client.put("/api/me/state/prefs", headers=headers, json={"value": ["A"], "version": 0})
+    assert saved.status_code == status
+
+
+def test_saved_state_is_not_read_for_another_user(session_client):
+    response = session_client.get("/api/me/state/prefs", headers={**GOOD, "X-FinAiMine-Expected-User": "bob"})
+    assert response.status_code == 412

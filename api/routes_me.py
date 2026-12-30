@@ -7,7 +7,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
-from api.deps import current_user, get_state_store, require_json_write
+from api.deps import current_user, get_state_store, require_expected_account, require_json_write
 from api.schemas import Me, StateOut, StatePutIn, StatePutOut
 from core.auth import User
 from core.state_store import (
@@ -43,6 +43,7 @@ def get_state(
     key: str,
     user: User = Depends(current_user),
     store: StateStore = Depends(get_state_store),
+    _: None = Depends(require_expected_account),
 ) -> Response:
     _check_key(key)
     value_json, version = store.get_json(user.username, key)

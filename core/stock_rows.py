@@ -262,6 +262,12 @@ def _latest(t: Snapshot, ticker: str, s: Settings) -> _Latest:
     )
 
 
+def prev_close_date(wh: Warehouse, ticker: str, s: Settings) -> str | None:
+    """The session of ``Quote.prev_close``: the last one before the latest on which the stock has a close."""
+    day = _latest(load_snapshot(wh), ticker, s).closes.iloc[:-1].last_valid_index()
+    return None if day is None else day.isoformat()
+
+
 def _session_date(t: Snapshot, latest: _Latest) -> str | None:
     """The session a close belongs to: the latest session, and only if the stock has a close on it."""
     return t.as_of if latest.close is not None else None
