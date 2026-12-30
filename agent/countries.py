@@ -21,7 +21,6 @@ from core.warehouse import Warehouse
 MAX_TOOL_OUTPUT_CHARS = 6000
 BOTH = "both"
 COUNTRY_NAMES: dict[MarketId, str] = {"IN": "India", "US": "US"}
-CURRENCY_WORDS: dict[MarketId, str] = {"IN": "rupees", "US": "dollars"}
 NO_RATE_NOTE = "No exchange rate is stored for this day, so amounts are in their own currency."
 
 _INDEX_ALIASES: dict[str, MarketId] = {
@@ -215,10 +214,10 @@ class Result:
         used = [rate for rate in self._rates.values() if rate is not None]
         if used:
             latest = max(used, key=lambda rate: rate.date)
-            tags.update({"fx_rate": latest.rate, "fx_date": latest.date.isoformat()})
+            tags.update({"fx_rate": round(latest.rate, 2), "fx_date": latest.date.isoformat()})
         if len(set(used)) > 1:
             tags["fx_rates"] = [
-                {"amounts_of": day, "fx_rate": rate.rate, "fx_date": rate.date.isoformat()}
+                {"amounts_of": day, "fx_rate": round(rate.rate, 2), "fx_date": rate.date.isoformat()}
                 for day, rate in sorted((day, rate) for day, rate in self._rates.items() if day and rate)
             ]
         missing = sorted(day or "an unknown day" for day, rate in self._rates.items() if rate is None)

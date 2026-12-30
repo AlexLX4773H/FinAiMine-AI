@@ -16,7 +16,6 @@ from pydantic import BeforeValidator
 
 from agent.countries import (
     COUNTRY_NAMES,
-    CURRENCY_WORDS,
     MAX_TOOL_OUTPUT_CHARS,
     MarketData,
     Result,
@@ -452,6 +451,18 @@ def _sample_points(bars: Sequence[Any], limit: int = MAX_HISTORY_POINTS) -> list
     return [{"date": bars[i].date, "close": bars[i].close} for i in indices]
 
 
+def _change_points(bars: Sequence[Any]) -> list[dict[str, Any]]:
+    """The sampled points as the % change since the first close: a path without an amount in either currency."""
+    first = next((bar.close for bar in bars if bar.close), None)
+    return [
+        {
+            "date": point["date"],
+            "change_pct": None if first is None or point["close"] is None else round_or_none((point["close"] / first - 1.0) * 100.0, 2),
+        }
+        for point in _sample_points(bars)
+    ]
+
+
 def _resolve_watchlist_items(raw: Any, ctx: ToolContext) -> tuple[list[dict[str, Any]], bool]:
     """Parse ``raw`` watchlist state into ``{kind, id, name}`` items and whether funds were resolved."""
     if not isinstance(raw, dict):
@@ -752,6 +763,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             high = None
             low = None
 
+        converted = index is None and result.is_foreign(data)
         against = (
             {"nifty_return_pct": index_return_pct}
             if data.market == IN
@@ -772,15 +784,15 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             "max_drawdown_pct": _max_drawdown_pct(window),
             **against,
             "excess_pts": excess_pts,
-            "points": _sample_points(window),
+            "points": _change_points(window) if converted else _sample_points(window),
         }
         if index is not None and (american or result.is_foreign(data)):
             payload["unit"] = "points"
         notes: list[str] = []
         if window and not has_full:
             notes.append(f"History starts {from_date}, which does not cover the full {period} window.")
-        if index is None and result.is_foreign(data):
-            notes.append(f"The points are in {CURRENCY_WORDS[data.market.id]}, and returns are in the stock's own currency.")
+        if converted:
+            notes.append("The points are the % change since the start. They and the returns are in the stock's own currency.")
         if notes:
             payload["note"] = " ".join(notes)
         return result.text(

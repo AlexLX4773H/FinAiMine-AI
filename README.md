@@ -66,7 +66,7 @@ flowchart LR
 - **Data checks every sign-in**, so there are no separate accounts here. Roles (`viewer` < `reader` < `writer` < `contributor` < `admin`) and the `predictions` flag from `/ui/whoami` are enforced by this service on both HTTP routes and assistant tools. Every `viewer` (including self-registered accounts) keeps the dashboard assistant; `viewer` accounts cannot access the Wiki or workspace assistant. When predictions are turned off for an account, its older answers that used them are hidden too, and come back if predictions are turned on again.
 - **Chats are private to each user** and are saved in a Docker volume.
 - **Questions queue up.** One answer runs at a time by default, so a small GPU isn't overloaded. The account's access is checked again when a waiting question starts.
-- **Prices are checked.** An answer that states a price which no lookup for that question returned is refused, and the model is asked again. If part of it was already on the screen, a `rewrite` event replaces it.
+- **Prices are checked.** An answer that states a price, a converted amount or an exchange rate which no lookup for that question returned is refused, and the model is asked again. If part of it was already on the screen, a `rewrite` event replaces it.
 
 The service starts without Data or Ollama. Chat needs both.
 

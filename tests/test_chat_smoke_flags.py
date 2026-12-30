@@ -651,9 +651,6 @@ def test_plain_numbers_beside_the_other_countrys_text_are_in_the_screens_currenc
     calls = [_call("compare_stocks", both)]
     assert wrong_units("TCS ₹3,200.00, AAPL ₹18,900.00 ($210.00)", tool_values(calls)) == []
     assert len(wrong_units("TCS $3,200.00", tool_values(calls))) == 1
-    # A history from the other country keeps its sampled points in the original currency.
-    history = {"country": "US", "end_close": "₹18,900.00 ($210.00)", "points": [{"date": "2026-12-01", "close": 195.5}]}
-    assert wrong_units("it was $195.50", tool_values([_call("get_price_history", history)])) == []
 
 
 def test_an_index_level_is_never_money():

@@ -47,8 +47,30 @@ _WORKED_OUT = re.compile(
     r"|market\s+cap\w*|revenue|income|eps|change|target)\b",
     re.IGNORECASE,
 )
+# What one share is worth, and the rate it was converted with. The model once multiplied by a rate of its own.
+_WORTH = re.compile(
+    r"\b(?:worth|valued\s+at|costs?|equals?|equivalent\s+to|(?:converts?|comes?)\s+to"
+    r"|in\s+(?:Indian\s+|US\s+)?(?:rupees|dollars|INR|USD))\b"
+    rf"[^\n\d₹$]{{0,25}}{_CURRENCY}\s?{_FIGURE}"
+    rf"|{_CURRENCY}\s?{_FIGURE}\W{{0,3}}\s(?:per|a|each)\s+share\b",
+    re.IGNORECASE,
+)
+_NOT_ONE_SHARE = re.compile(
+    rf"{_WORKED_OUT.pattern}|\b(?:\d[\d,.]*\s+(?:shares?|units?|stocks?)|holdings?|portfolio|position|stake|would|could|earn\w*)\b",
+    re.IGNORECASE,
+)
+_RATE = re.compile(
+    rf"\b(?:exchange|conversion)\s+rate\b(?:[^\n]{{0,40}}?{_CURRENCY}\s?{_FIGURE}"
+    rf"|[^\n\d]{{0,30}}?(?:\b(?:is|was|at|(?<!as\s)of)|:)\W{{1,4}}{_FIGURE}{_NOT_A_PRICE})"
+    rf"|(?:\$\s?1(?:\.0+)?|\b1\s?(?:USD|(?:US\s+)?dollar))\s*(?:=|≈|is|equals|to)\s*(?:about\s+)?{_CURRENCY}\s?{_FIGURE}",
+    re.IGNORECASE,
+)
 _IMAGINED = re.compile(r"\b(?:suppose|imagine|assum(?:e|ing)|for\s+example|e\.g\.|let['’]?s\s+say|say,|if\b)", re.IGNORECASE)
-_MAY_BECOME = re.compile(rf"\b(?:closed|closing|(?:last|previous)\s+close|settled|trad(?:ed|ing)|quoted|priced?)\b|{_CURRENCY}|^\s*\|.*\d", re.IGNORECASE)
+_MAY_BECOME = re.compile(
+    r"\b(?:closed|closing|(?:last|previous)\s+close|settled|trad(?:ed|ing)|quoted|priced?|worth|valued|equivalent"
+    rf"|(?:exchange|conversion)\s+rate)\b|{_CURRENCY}|^\s*\|.*\d",
+    re.IGNORECASE,
+)
 
 
 def _numbers(text: str) -> set[float]:
@@ -99,18 +121,28 @@ def _is_known(figure: str, known: set[float]) -> bool:
 
 
 def _is_imagined(sentence: str, start: int, figure: str) -> bool:
-    """True for a round figure in an example ("if a stock is trading at ₹100"), not in "it closed at $197.57, if ..."."""
-    if float(figure.replace(",", "")) % 1:
+    """True for a round figure in an example ("if a stock is trading at ₹100"), not in "it closed at $197.57, if ...".
+
+    After the comma of an "if", only a figure from before it still belongs to the example.
+    """
+    value = float(figure.replace(",", ""))
+    if value % 1:
         return False
-    before = [match for match in _IMAGINED.finditer(sentence) if match.start() <= start]
-    return any(match[0].lower() != "if" or "," not in sentence[match.end() : start] for match in before)
+    for match in _IMAGINED.finditer(sentence):
+        if match.start() > start:
+            break
+        condition, comma, _ = sentence[match.end() : start].partition(", ")
+        if match[0].lower() != "if" or not comma or value in _numbers(condition):
+            return True
+    return False
 
 
 def _stated(sentence: str, looked_up: bool) -> Iterable[tuple[int, str]]:
     """Where ``sentence`` gives a price, and the price as it is written."""
-    for pattern in (_TRADED, _PRICE_IS):
+    for pattern in (_TRADED, _PRICE_IS, _WORTH, _RATE):
         for match in pattern.finditer(sentence):
-            yield match.start(), next(group for group in match.groups() if group)
+            if pattern is not _WORTH or not _NOT_ONE_SHARE.search(sentence, 0, match.end()):
+                yield match.start(), next(group for group in match.groups() if group)
     if (match := _LABELLED.search(sentence)) and not _WORKED_OUT.search(match[1]):
         yield match.start(), match[2]
     if not looked_up:

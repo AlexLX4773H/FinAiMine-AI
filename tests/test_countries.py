@@ -171,7 +171,7 @@ def test_reliance_from_the_us_screen(american, india):
     assert stock["week_52_high"] == "$32.04 (₹3,000.00)"
     assert stock["fundamentals"]["market_cap"] == "$211.45 billion (₹19,80,000 crore)"
     assert (stock["country"], stock["other_screen"]) == ("India", "This stock is on the India screen. Say so first.")
-    assert (stock["fx_rate"], stock["fx_date"]) == (93.637, "2026-12-09")
+    assert (stock["fx_rate"], stock["fx_date"]) == (93.64, "2026-12-09")  # shown rounded, used in full
     assert "currency" not in stock and "fx_note" not in stock
     home = call(india, "get_stock", symbol="RELIANCE")
     for key in ("ret_1d_pct", "ret_1m_pct", "ret_1y_pct", "excess_1d_pts", "rsi_14", "volume", "pos_52w", "delivery_pct"):
@@ -292,8 +292,9 @@ def test_history_across_countries_converts_each_close_with_its_own_day(india):
     assert history["end_close"] == "₹18,900.00 ($210.00)"  # 90.0 on the 8th
     assert history["high"] == {"close": "₹18,900.00 ($210.00)", "date": "2026-12-08"}
     assert history["low"] == {"close": "₹17,800.00 ($200.00)", "date": "2026-12-07"}
-    assert [p["close"] for p in history["points"]] == [200.0, 210.0]
-    assert "points are in dollars" in history["note"] and "own currency" in history["note"]
+    # Bare dollars beside converted rupees made the model convert one by a rate of its own.
+    assert [(p["change_pct"], "close" in p) for p in history["points"]] == [(0.0, False), (5.0, False)]
+    assert "change since" in history["note"] and "own currency" in history["note"]
     assert (history["index"], history["index_return_pct"]) == ("S&P 500", None)
     assert "nifty_return_pct" not in history
     assert (history["fx_rate"], history["fx_date"]) == (90.0, "2026-12-08")
@@ -318,8 +319,12 @@ def test_the_previous_close_uses_the_rate_of_its_own_day(india, world):
 def test_history_returns_are_the_same_on_both_screens(india, american):
     here = call(india, "get_price_history", symbol="RELIANCE", period="1y")
     there = call(american, "get_price_history", symbol="RELIANCE", period="1y")
-    for key in ("return_pct", "nifty_return_pct", "excess_pts", "max_drawdown_pct", "points"):
+    for key in ("return_pct", "nifty_return_pct", "excess_pts", "max_drawdown_pct"):
         assert there[key] == here[key]
+    start = here["points"][0]["close"]
+    assert [point["change_pct"] for point in there["points"]] == [
+        None if point["close"] is None else round((point["close"] / start - 1) * 100, 2) for point in here["points"]
+    ]
     assert there["end_close"] == "$31.36 (₹2,936.25)"
 
 

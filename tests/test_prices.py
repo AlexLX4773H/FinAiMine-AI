@@ -26,9 +26,18 @@ QUESTION = "I bought TCS in 2026 when it closed at ₹2,000. Good idea? I have �
     "Apple closed at Rs. 3,800.",
     "Apple closed at $197.57, if that helps.",
     "If you are asking about Apple, it closed at $197.",
+    "If you bought it at ₹2,000, it is worth ₹34,340 now.",
     "For example, Apple closed at $197.57.",
     "TCS closed at 202.",  # the question has 2026
     "TCS closed at ₹200.",  # and 2,000
+    "AAPL is worth ₹34,340 in rupees as of 2026-12-29 (the end-of-day price).",
+    "That is equivalent to ₹34,340.",
+    "AAPL is about ₹34,340 per share.",
+    "One share costs **₹34,340**.",
+    "In rupees, that is ₹34,340.",
+    "The exchange rate is ₹100 per dollar.",
+    "At an exchange rate of 100, it is cheaper.",
+    "$1 = ₹100",
 ])  # fmt: skip
 def test_a_price_nobody_looked_up_is_recognised(text):
     assert states_unknown_price(text, QUESTION, set()) is True
@@ -44,8 +53,16 @@ def test_a_price_nobody_looked_up_is_recognised(text):
     "If a stock is trading at ₹100 and pays ₹5, the yield is 5%.",
     "For example, a share priced at ₹100 is trading at ₹120 a year later.",
     "Suppose a stock, call it X, closed at ₹100.",
+    "If a stock is trading at ₹100, one share costs ₹100.",
     "Gains above ₹1.25 lakh are taxed at 12.5%.",
     "Total invested: ₹60,000",
+    "10 shares are worth ₹3,21,079.",  # worked out from a price that was looked up
+    "Your holding is worth ₹3,21,079.",
+    "₹10,000 invested then would be worth ₹12,632 now.",
+    "Earnings of ₹62.10 per share rose.",
+    "A dividend of ₹5 per share is paid in July.",
+    "A stock can be worth buying at any price.",
+    "The exchange rate moved 2% in 2026.",
     "A P/E ratio compares the price with the earnings: ₹20 for each ₹1 earned.",
     "You bought it when it closed at ₹2,000.",  # the user's own figures, however they are written
     "You bought it when it closed at ₹2000.00.",
@@ -85,7 +102,7 @@ def test_which_results_vouch_for_a_price():
 
 
 def test_text_is_kept_back_only_while_it_may_become_a_price():
-    for text in ("Apple closed", "Apple: $", "The price", "Done. It is trading", "| TCS | 3,8"):
+    for text in ("Apple closed", "Apple is worth", "The exchange rate", "Apple: $", "The price", "Done. It is trading", "| TCS | 3,8"):
         assert may_become_price(text) is True, text
     for text in ("Apple", "It closed higher. Then", "| Symbol | Name |"):
         assert may_become_price(text) is False, text
