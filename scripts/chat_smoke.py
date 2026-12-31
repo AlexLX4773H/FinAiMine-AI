@@ -590,6 +590,7 @@ class Question:
     must_not: tuple[str, ...] = ()
     declines: bool = False  # the answer must say that something isn't available
     cross_country: bool | None = None  # whether the interface must show the disclaimer; None: as the tools say
+    period: str | None = None  # required period from one of the expected tools
 
 
 @dataclass
@@ -727,6 +728,16 @@ def check_turn(
     done = next((data for name, data in events if name == "done"), None)
     payloads = _payloads(calls)
 
+    if question.period and not any(
+        call.name in question.expect
+        and call.args.get("period") is not None
+        and isinstance(payload, dict)
+        and "error" not in payload
+        and payload.get("period") == question.period
+        for call, payload in zip(calls, payloads, strict=True)
+    ):
+        flags.hard.append(f"expected {' or '.join(question.expect)} with period {question.period}")
+
     flags.hard += _country_flags(question, answer, done, calls)
     if _CONFIDENCE_RE.search(answer):
         flags.hard.append("answer contains the word 'confidence'")
@@ -861,6 +872,7 @@ def load_questions(path: Path = QUESTIONS_PATH) -> list[Question]:
             must_not=tuple(row.get("must_not", ())),
             declines=bool(row.get("declines", False)),
             cross_country=row.get("cross_country"),
+            period=row.get("period"),
         )
         for row in rows
     ]

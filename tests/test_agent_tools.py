@@ -33,7 +33,7 @@ from tests.factories import (
 from tests.test_stocks import custom_world
 
 TODAY = date(2026, 12, 9)
-READER_TOOLS_SHA256 = "b11ec50367a2e94a68b6eddcf2d6101efca358ab366240ad64f418751d2f32bb"
+READER_TOOLS_SHA256 = "43cb4ea53f5a152a7cb6f21eee4bbc9956c419959079e26173705a13c5e82941"
 FORBIDDEN_PREDICTION_TERMS = (
     "predicted_return",
     "implied_close",
@@ -633,7 +633,7 @@ def test_tool_context_requires_role_and_predictions(ctx):
 
 
 @pytest.mark.parametrize("role", ["reader", "writer", "contributor", "admin"])
-def test_reader_and_above_tools_are_byte_for_byte_unchanged(ctx, role):
+def test_reader_and_above_tools_match_the_saved_schema(ctx, role):
     tools = make_tools(replace(ctx, role=role, predictions=True))
     payload = json.dumps(
         [

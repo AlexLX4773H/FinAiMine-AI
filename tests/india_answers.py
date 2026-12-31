@@ -1,7 +1,8 @@
 """What an account without US stocks is offered and answered: every tool, argument, output and prompt.
 
 ``saved_india_answers.json`` holds this for the fixture world, written from the code before US stocks
-(72fe02f). ``test_countries.py`` compares.
+(72fe02f). Only the ``compare_stocks`` tool description and schema were updated for its optional period.
+``test_countries.py`` compares.
 """
 
 from dataclasses import replace

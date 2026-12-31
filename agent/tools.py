@@ -48,6 +48,7 @@ from core.news import query_news
 from core.search import search
 from core.state_store import StateStore
 from core.stock_rows import (
+    HISTORY_SOURCE,
     STOCK_SOURCE,
     build_detail,
     build_nifty_history,
@@ -118,13 +119,18 @@ _GET_STOCK_DESC_NO_PREDICTIONS = (
     "Get quote, returns, technicals, delivery, 7-day sentiment, and fundamentals "
     "for an NSE stock symbol (e.g. RELIANCE). Prices are in rupees; null means FinAiMine has no value."
 )
+_COMPARE_PERIOD_DESC = (
+    "Always pass period when a time span is named (3 months is 3m). "
+    "Without period, returns cover only 1 day, 1 week, 1 month and 1 year. "
+    "Prices are in rupees; null means FinAiMine has no value."
+)
 _COMPARE_STOCKS_DESC = (
     "Compare 2 to 6 NSE stock symbols side-by-side on returns, technicals, delivery, sentiment, "
-    "model estimate, and P/E. Prices are in rupees; null means FinAiMine has no value."
+    "model estimate, and P/E. " + _COMPARE_PERIOD_DESC
 )
 _COMPARE_STOCKS_DESC_NO_PREDICTIONS = (
     "Compare 2 to 6 NSE stock symbols side-by-side on returns, technicals, delivery, sentiment, "
-    "and P/E. Prices are in rupees; null means FinAiMine has no value."
+    "and P/E. " + _COMPARE_PERIOD_DESC
 )
 _MARKET_OVERVIEW_DESC = (
     "Get the latest NIFTY 50 level, market breadth, top gainers, losers, delivery spikes, most covered "
@@ -257,11 +263,14 @@ def step_label(tool_name: str, args: dict, screen: Market = IN) -> str:
 
     if tool_name == "compare_stocks":
         raw_syms = safe_args.get("symbols")
+        label = "Comparing stocks"
         if isinstance(raw_syms, list):
-            syms = [label for s in raw_syms if (label := _clean_symbol_label(s))]
+            syms = [sym for s in raw_syms if (sym := _clean_symbol_label(s))]
             if syms:
-                return f"Comparing {', '.join(syms)}"
-        return "Comparing stocks"
+                label = f"Comparing {', '.join(syms)}"
+        period = _normalise_period(safe_args.get("period"))
+        period_text = _PERIOD_LABELS.get(period) if isinstance(period, str) else None
+        return f"{label}, {period_text}" if period_text else label
 
     if tool_name == "screen_stocks":
         return f"Screening the {market.index_name}"
@@ -326,26 +335,33 @@ def _without_delivery(data: MarketData, fields: dict[str, Any]) -> dict[str, Any
 
 
 def _row_summary(
-    result: Result, data: MarketData, row: StockRow, model: ModelOut | None, as_of: str | None, *, include_predictions: bool
+    result: Result, data: MarketData, row: StockRow, model: ModelOut | None, as_of: str | None, *,
+    include_predictions: bool, period_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "symbol": row.symbol,
         "name": result.stock_name(data, row.name),
         "date": row.date,
         "close": result.price(data, row.close, row.date),
-        "change": result.price(data, row.change, row.date),
-        "ret_1d_pct": row.ret_1d_pct,
-        "ret_1w_pct": row.ret_1w_pct,
-        "ret_1m_pct": row.ret_1m_pct,
-        "ret_1y_pct": row.ret_1y_pct,
-        "excess_1d_pts": row.excess_1d_pts,
-        "excess_1m_pts": row.excess_1m_pts,
+    }
+    if period_fields is None:
+        period_fields = {
+            "change": result.price(data, row.change, row.date),
+            "ret_1d_pct": row.ret_1d_pct,
+            "ret_1w_pct": row.ret_1w_pct,
+            "ret_1m_pct": row.ret_1m_pct,
+            "ret_1y_pct": row.ret_1y_pct,
+            "excess_1d_pts": row.excess_1d_pts,
+            "excess_1m_pts": row.excess_1m_pts,
+        }
+    summary.update({
+        **period_fields,
         "rsi_14": row.rsi_14,
         "delivery_pct": row.delivery_pct,
         "delivery_avg_20_pct": row.delivery_avg_20_pct,
         "delivery_spike": row.delivery_spike,
         "sentiment_7d": row.sentiment_7d.model_dump(),
-    }
+    })
     if include_predictions:
         summary["model"] = _brief_model(result, data, model)
     summary.update(
@@ -424,6 +440,34 @@ def _window_bars_and_return(
     if has_full_window and start_close is not None and start_close > 0 and end_close is not None:
         raw_return = (end_close / start_close - 1.0) * 100.0
     return window, has_full_window, from_date, to_date, start_close, end_close, raw_return
+
+
+def _period_history(
+    data: MarketData, bars: Sequence[Any], as_of: str | None, period: Period, index_bars: Sequence[Any] | None,
+) -> tuple[list[Any], float | None, float | None, dict[str, Any], str | None]:
+    anchor_day = as_of or (bars[-1].date if bars else None)
+    anchor = date.fromisoformat(anchor_day) if anchor_day is not None else data.today
+    cutoff = _cutoff_for(anchor, period)
+    window, has_full, from_date, to_date, start_close, end_close, raw_ret = _window_bars_and_return(bars, as_of, cutoff)
+    raw_index_ret = raw_ret
+    if index_bars is not None:
+        *_, raw_index_ret = _window_bars_and_return(index_bars, as_of, cutoff)
+    index_return = round_or_none(raw_index_ret, 2)
+    against = (
+        {"nifty_return_pct": index_return}
+        if data.market == IN
+        else {"index": data.market.index_name, "index_return_pct": index_return}
+    )
+    fields = {
+        "from": from_date,
+        "to": to_date,
+        "return_pct": round_or_none(raw_ret, 2),
+        **against,
+        "excess_pts": round_or_none(raw_ret - raw_index_ret, 2)
+        if raw_ret is not None and raw_index_ret is not None else None,
+    }
+    note = f"History starts {from_date}, which does not cover the full {period} window." if window and not has_full else None
+    return window, start_close, end_close, fields, note
 
 
 def _max_drawdown_pct(bars: Sequence[Any]) -> float | None:
@@ -534,6 +578,13 @@ def _upper_text(value: object) -> object:
 
 def _lower_text(value: object) -> object:
     return value.strip().lower() or None if isinstance(value, str) else value
+
+
+def _normalise_period(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    text = " ".join(value.lower().split())
+    return next((period for period, label in _PERIOD_LABELS.items() if label == text), text)
 
 
 Country = Annotated[Literal["india", "us"] | None, BeforeValidator(_lower_text)]
@@ -728,27 +779,9 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             bars = stock_hist.bars
             index_hist = build_nifty_history(data.warehouse, None, None)
 
-        anchor = date.fromisoformat(as_of) if as_of is not None else (
-            date.fromisoformat(bars[-1].date) if bars else data.today
+        window, start_close, end_close, period_fields, history_note = _period_history(
+            data, bars, as_of, period, index_hist.bars if index is None else None,
         )
-        cutoff = _cutoff_for(anchor, period)
-
-        window, has_full, from_date, to_date, start_close, end_close, raw_ret = _window_bars_and_return(
-            bars, as_of, cutoff
-        )
-        return_pct = round_or_none(raw_ret, 2)
-
-        if index is not None:
-            index_return_pct = return_pct
-            excess_pts = 0.0 if return_pct is not None else None
-        else:
-            _, _, _, _, _, _, raw_index_ret = _window_bars_and_return(index_hist.bars, as_of, cutoff)
-            index_return_pct = round_or_none(raw_index_ret, 2)
-            excess_pts = (
-                round_or_none(raw_ret - raw_index_ret, 2)
-                if raw_ret is not None and raw_index_ret is not None
-                else None
-            )
 
         def close_on(close: float | None, day: str | None) -> float | str | None:
             return close if index is not None else result.price(data, close, day)
@@ -764,33 +797,27 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             low = None
 
         converted = index is None and result.is_foreign(data)
-        against = (
-            {"nifty_return_pct": index_return_pct}
-            if data.market == IN
-            else {"index": data.market.index_name, "index_return_pct": index_return_pct}
-        )
         payload: dict[str, Any] = {
             "source": source_names(data.market, source),
             "as_of": as_of,
             "symbol": canonical_symbol,
             "period": period,
-            "from": from_date,
-            "to": to_date,
-            "start_close": close_on(start_close, from_date),
-            "end_close": close_on(end_close, to_date),
-            "return_pct": return_pct,
+            "from": period_fields["from"],
+            "to": period_fields["to"],
+            "start_close": close_on(start_close, period_fields["from"]),
+            "end_close": close_on(end_close, period_fields["to"]),
+            "return_pct": period_fields["return_pct"],
             "high": high,
             "low": low,
             "max_drawdown_pct": _max_drawdown_pct(window),
-            **against,
-            "excess_pts": excess_pts,
+            **period_fields,
             "points": _change_points(window) if converted else _sample_points(window),
         }
         if index is not None and (american or result.is_foreign(data)):
             payload["unit"] = "points"
         notes: list[str] = []
-        if window and not has_full:
-            notes.append(f"History starts {from_date}, which does not cover the full {period} window.")
+        if history_note:
+            notes.append(history_note)
         if converted:
             notes.append("The points are the % change since the start. They and the returns are in the stock's own currency.")
         if notes:
@@ -803,7 +830,9 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             money=index is None,
         )
 
-    def _compare_stocks(symbols: list[str]) -> str:
+    def _compare_stocks(
+        symbols: list[str], period: Annotated[Period | None, BeforeValidator(_normalise_period)] = None,
+    ) -> str:
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in symbols:
@@ -831,12 +860,26 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                 located[(hit[0].market.id, hit[1].symbol)] = hit[0]
         responses = {data.market.id: stocks_of(data) for data in located.values()}
         found: list[dict[str, Any]] = []
+        indexes = {data.market.id: build_nifty_history(data.warehouse, None, None)
+                   for data in result.countries if period is not None and data.market.id in responses}
         for (market, sym), data in located.items():
             response = responses[market]
             row = next(r for r in response.stocks if r.symbol == sym)
             model = model_of(data, sym)
+            period_fields = None
+            if period is not None:
+                history = build_stock_history(data.warehouse, data.universe, ctx.settings, sym, None, None)
+                bars = history.bars if history is not None else []
+                _, _, _, period_fields, note = _period_history(
+                    data, bars, history.as_of if history is not None else response.as_of, period, indexes[market].bars,
+                )
+                if note:
+                    period_fields["note"] = f"{sym}: {note}"
+                elif not bars:
+                    period_fields["note"] = f"No price history for {sym}."
             found.append(
-                _row_summary(result, data, row, model, response.as_of, include_predictions=ctx.predictions)
+                _row_summary(result, data, row, model, response.as_of,
+                             include_predictions=ctx.predictions, period_fields=period_fields)
             )
 
         if not found:
@@ -848,6 +891,10 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             "as_of": _shared_day([response.as_of for response in responses.values()]),
             "stocks": found,
         }
+        if period is not None:
+            history_sources = [source_names(data.market, HISTORY_SOURCE) for data in used]
+            payload["source"] = ",".join(dict.fromkeys([*payload["source"].split(","), *history_sources]))
+            payload["period"] = period
         if not_tracked:
             payload["not_tracked"] = not_tracked
         if truncated:

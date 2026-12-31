@@ -311,6 +311,25 @@ def test_a_clean_turn_has_no_flags():
     assert flags.hard == [] and flags.soft == []
 
 
+@pytest.mark.parametrize("question_id", [6, 26])
+@pytest.mark.parametrize(
+    "tool, args, payload, passes",
+    [
+        ("compare_stocks", {}, {"stocks": [{"ret_1m_pct": 2.0}]}, False),
+        ("compare_stocks", {"period": "1m"}, {"period": "1m"}, False),
+        ("compare_stocks", {"period": "3M"}, {"period": "3m"}, True),
+        ("get_price_history", {}, {"period": "6m"}, False),
+        ("get_price_history", {"period": "3m"}, {"period": "3m"}, True),
+        ("get_price_history", {"period": "3m"}, {"error": "No data"}, False),
+    ],
+)
+def test_golden_comparison_requires_the_named_period(question_id, tool, args, payload, passes):
+    question = next(q for q in load_questions() if q.id == question_id)
+    calls = [ToolCall(tool, args, json.dumps(payload))]
+    flags = check_turn(question, _turn("The result as of 19 Dec.", tools=(tool,)), calls)
+    assert any("period 3m" in flag for flag in flags.hard) is not passes
+
+
 @pytest.mark.parametrize(
     ("text", "needle"),
     [

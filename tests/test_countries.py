@@ -12,6 +12,7 @@ from langchain_core.messages.tool import tool_call
 import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from agent.countries import NO_RATE_NOTE, MarketData, result_country, result_uses_us
 from agent.gate import Ticket
@@ -145,6 +146,8 @@ def test_a_reader_gets_no_us_data_and_no_us_table_is_opened(world, settings, mon
     monkeypatch.setattr("core.warehouse.Warehouse._path", _only_india(Warehouse._path))
     assert call(reader, "get_stock", symbol="AAPL")["error"] == "FinAiMine doesn't track AAPL."
     compared = call(reader, "compare_stocks", symbols=["AAPL", "TCS"])
+    assert [s["symbol"] for s in compared["stocks"]] == ["TCS"] and compared["not_tracked"] == ["AAPL"]
+    compared = call(reader, "compare_stocks", symbols=["AAPL", "TCS"], period="3m")
     assert [s["symbol"] for s in compared["stocks"]] == ["TCS"] and compared["not_tracked"] == ["AAPL"]
     for tool in make_tools(reader):
         assert "country" not in tool.args
@@ -363,6 +366,51 @@ def test_comparing_across_countries(india, american):
     same = call(india, "compare_stocks", symbols=["TCS", "RELIANCE"])
     assert same["country"] == "India" and "note" not in same
     assert len(call(american, "compare_stocks", symbols=["BRK.B", "BRK-B", "AAPL"])["stocks"]) == 2
+
+
+@pytest.mark.parametrize("symbols", [["RELIANCE", "TCS"], ["AAPL", "BRK-B"], ["RELIANCE", "AAPL"]])
+def test_comparison_period_matches_price_history(world, india, american, symbols):
+    rows = [
+        {"ticker": ticker, "date": "2026-09-08", "close": close}
+        for ticker, close in [("^GSPC", 5000.0), ("AAPL", 160.0), ("BRK-B", 300.0)]
+    ]
+    write(world, US, "gold_stock_features", rows, US_FEATURES, mode="append", by_ticker=True)
+    for ctx in (india, american):
+        comparison = call(ctx, "compare_stocks", symbols=symbols, period="3M")
+        assert comparison["period"] == "3m"
+        usual = call(ctx, "compare_stocks", symbols=symbols)
+        for row, original in zip(comparison["stocks"], usual["stocks"], strict=True):
+            history = call(ctx, "get_price_history", symbol=row["symbol"], period="3m")
+            assert history["return_pct"] is not None and history["excess_pts"] is not None
+            metrics = {"from", "to", "return_pct", "excess_pts"}
+            metrics |= {"nifty_return_pct"} if "nifty_return_pct" in history else {"index", "index_return_pct"}
+            assert {key: row[key] for key in metrics} == {key: history[key] for key in metrics}
+            replaced = {"change", "ret_1d_pct", "ret_1w_pct", "ret_1m_pct", "ret_1y_pct", "excess_1d_pts", "excess_1m_pts"}
+            assert {key: value for key, value in row.items() if key not in metrics} == {
+                key: value for key, value in original.items() if key not in replaced
+            }
+            assert history["source"] in comparison["source"].split(",")
+        for key in ("country", "other_screen", "note", "fx_rate", "fx_date"):
+            assert comparison.get(key) == usual.get(key)
+
+
+def test_comparison_period_reports_short_history(india):
+    result = call(india, "compare_stocks", symbols=["AAPL", "RELIANCE"], period="3 months")
+    assert result["period"] == "3m"
+    apple, reliance = result["stocks"]
+    assert apple["return_pct"] is None and apple["from"] == "2026-12-07"
+    assert "AAPL" in apple["note"] and "2026-12-07" in apple["note"]
+    assert reliance["return_pct"] is not None
+
+
+@pytest.mark.parametrize("period", ["2m", "", "  "])
+def test_comparison_rejects_unknown_period(india, period):
+    with pytest.raises(ValidationError, match="period"):
+        call(india, "compare_stocks", symbols=["AAPL", "RELIANCE"], period=period)
+
+
+def test_comparison_period_label():
+    assert step_label("compare_stocks", {"symbols": ["tcs", "infy"], "period": "3M"}) == "Comparing TCS, INFY, 3 months"
 
 
 def test_six_stocks_of_both_countries_and_a_full_stock_fit(american, india, world):
