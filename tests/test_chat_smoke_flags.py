@@ -338,6 +338,7 @@ def test_golden_comparison_requires_the_named_period(question_id, pair):
     assert not passes(_comparison(pair), _history("HDFCBANK"))  # the right period for another stock
     assert not passes(_comparison(pair), _comparison(pair, "3m"))  # the answer could use either
     assert not passes(_comparison(pair, "3m"), _history(pair[0], "1m"), _history(pair[1], "1m"))
+    assert not passes(_comparison(pair, "3m"), _comparison(["HDFCBANK", "SBIN"]))
 
 
 @pytest.mark.parametrize(

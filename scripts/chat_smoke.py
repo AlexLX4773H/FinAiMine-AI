@@ -718,7 +718,7 @@ def _period_flags(question: Question, calls: Sequence[ToolCall], payloads: Seque
         rows = payload.get("stocks", []) if call.name == "compare_stocks" else [payload]
         if payload.get("period") == question.period and call.args.get("period") is not None:
             covered |= {row.get("symbol") for row in rows}
-        elif any(row.get("symbol") in question.compares for row in rows):
+        elif call.name == "compare_stocks" or payload.get("symbol") in question.compares:
             mixed = True
     missing = [symbol for symbol in question.compares if symbol not in covered]
     flags = [f"no figures with period {question.period} for {', '.join(missing)}"] if missing else []
