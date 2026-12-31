@@ -13,10 +13,12 @@ import agent.tools as tools_mod
 from agent.tools import (
     MAX_TOOL_OUTPUT_CHARS,
     ToolContext,
+    _shown_estimate,
     make_tools,
     result_provenance,
     step_label,
 )
+from api.schemas import ModelOut
 from config.settings import load_settings
 from core.calc import rupees_text
 from core.funds import build_fund_detail, build_funds_response
@@ -750,3 +752,17 @@ def test_reader_with_predictions_disabled_keeps_wiki_tool_but_hides_predictions(
     for term in FORBIDDEN_PREDICTION_TERMS:
         assert term not in stock_raw
     _assert_no_model_key(json.loads(stock_raw), "get_stock")
+
+
+def test_a_tiny_estimate_is_given_as_a_percent_with_two_decimals():
+    """TCS, 31 Dec 2026: 0.0296 percent was read as a fraction and told as 2.96%."""
+    model = ModelOut(
+        as_of_date="2026-12-30", predicted_return_pct=0.0296, implied_close=2433.12, baseline_return_pct=0.0004,
+        beats_baseline=False, test_direction_accuracy_pct=51.2345, baseline_direction_accuracy_pct=None,
+        test_mae_return_pct=1.2345, baseline_mae_return_pct=1.0, model_version="v1", horizon="1-session", train_end_date=None,
+    )  # fmt: skip
+    shown = _shown_estimate(model)
+    assert (shown.predicted_return_pct, shown.baseline_return_pct) == (0.03, 0.0)
+    assert (shown.test_direction_accuracy_pct, shown.baseline_direction_accuracy_pct) == (51.23, None)
+    assert (shown.implied_close, model.predicted_return_pct) == (2433.12, 0.0296)
+    assert _shown_estimate(None) is None

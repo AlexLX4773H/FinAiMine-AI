@@ -34,6 +34,7 @@ from core.forecasts import (
     HORIZON_BY_ID,
     HorizonId,
     PREDICTIONS_SOURCE,
+    SHOWN_DP,
     forecasts_for,
     no_change_count,
     stock_forecasts_with_record,
@@ -313,6 +314,14 @@ def step_label(tool_name: str, args: dict, screen: Market = IN) -> str:
         return "Reading your watchlist"
 
     return f"Running {tool_name}"
+
+
+def _shown_estimate(model: ModelOut | None) -> ModelOut | None:
+    """The estimate with its percents as get_predictions gives them: the model took 0.0296 for a fraction and said 2.96%."""
+    if model is None:
+        return None
+    percents = (name for name in ModelOut.model_fields if name.endswith("_pct"))
+    return model.model_copy(update={name: round_or_none(getattr(model, name), SHOWN_DP) for name in percents})
 
 
 def _brief_model(result: Result, data: MarketData, model: ModelOut | None) -> dict[str, Any] | None:
@@ -608,7 +617,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         if not ctx.predictions:
             return None
         detail = build_detail(data.warehouse, data.universe, ctx.settings, symbol)
-        return detail.model if detail is not None else None
+        return _shown_estimate(detail.model) if detail is not None else None
 
     def _find_securities(query: str) -> str:
         result = begin()
@@ -733,7 +742,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             "sentiment_7d": row.sentiment_7d.model_dump() if row is not None else None,
         }
         if ctx.predictions:
-            model = detail.model
+            model = _shown_estimate(detail.model)
             payload["model"] = None
             if model is not None:
                 payload["model"] = model.model_dump() | {
@@ -972,7 +981,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             return {
                 "symbol": item.symbol,
                 "name": result.stock_name(data, item.name),
-                "predicted_return_pct": item.predicted_return_pct,
+                "predicted_return_pct": model.predicted_return_pct,
                 "implied_close": result.price(data, item.implied_close, model.as_of_date),
                 "baseline_return_pct": model.baseline_return_pct,
                 "beats_baseline": model.beats_baseline,
