@@ -709,7 +709,7 @@ def _country_flags(question: Question, answer: str, done: dict | None, calls: Se
 
 
 def _period_flags(question: Question, calls: Sequence[ToolCall], payloads: Sequence[Any]) -> list[str]:
-    """Every compared stock needs figures of the period, and none may come from a comparison without one."""
+    """Every compared stock needs figures of the period, and there may be none of another period to mix them up with."""
     covered: set[str] = set()
     mixed = False
     for call, payload in zip(calls, payloads, strict=True):
@@ -718,12 +718,12 @@ def _period_flags(question: Question, calls: Sequence[ToolCall], payloads: Seque
         rows = payload.get("stocks", []) if call.name == "compare_stocks" else [payload]
         if payload.get("period") == question.period and call.args.get("period") is not None:
             covered |= {row.get("symbol") for row in rows}
-        elif call.name == "compare_stocks":
+        elif any(row.get("symbol") in question.compares for row in rows):
             mixed = True
     missing = [symbol for symbol in question.compares if symbol not in covered]
     flags = [f"no figures with period {question.period} for {', '.join(missing)}"] if missing else []
     if mixed:
-        flags.append(f"a comparison without period {question.period} was used too")
+        flags.append(f"figures for another time than period {question.period} were looked up too")
     return flags
 
 
