@@ -120,7 +120,7 @@ _GET_STOCK_DESC_NO_PREDICTIONS = (
     "for an NSE stock symbol (e.g. RELIANCE). Prices are in rupees; null means FinAiMine has no value."
 )
 _COMPARE_PERIOD_DESC = (
-    "Always pass period when a time span is named (3 months is 3m). "
+    "Always pass period when a time span is named (3 months is 3m, this year is ytd). "
     "Without period, returns cover only 1 day, 1 week, 1 month and 1 year. "
     "Prices are in rupees; null means FinAiMine has no value."
 )
@@ -889,12 +889,15 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         payload: dict[str, Any] = {
             "source": ",".join(source_names(data.market, responses[data.market.id].source) for data in used),
             "as_of": _shared_day([response.as_of for response in responses.values()]),
-            "stocks": found,
         }
         if period is not None:
             history_sources = [source_names(data.market, HISTORY_SOURCE) for data in used]
             payload["source"] = ",".join(dict.fromkeys([*payload["source"].split(","), *history_sources]))
             payload["period"] = period
+            for row in found:
+                if row.get("model"):  # the guess is for the next session, not for the period asked about
+                    row["model"] = {"horizon": "1D", **row["model"]}
+        payload["stocks"] = found
         if not_tracked:
             payload["not_tracked"] = not_tracked
         if truncated:

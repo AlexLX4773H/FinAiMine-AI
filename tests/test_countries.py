@@ -377,7 +377,7 @@ def test_comparison_period_matches_price_history(world, india, american, symbols
     write(world, US, "gold_stock_features", rows, US_FEATURES, mode="append", by_ticker=True)
     for ctx in (india, american):
         comparison = call(ctx, "compare_stocks", symbols=symbols, period="3M")
-        assert comparison["period"] == "3m"
+        assert comparison["period"] == "3m" and list(comparison).index("period") < list(comparison).index("stocks")
         usual = call(ctx, "compare_stocks", symbols=symbols)
         for row, original in zip(comparison["stocks"], usual["stocks"], strict=True):
             history = call(ctx, "get_price_history", symbol=row["symbol"], period="3m")
@@ -386,6 +386,8 @@ def test_comparison_period_matches_price_history(world, india, american, symbols
             metrics |= {"nifty_return_pct"} if "nifty_return_pct" in history else {"index", "index_return_pct"}
             assert {key: row[key] for key in metrics} == {key: history[key] for key in metrics}
             replaced = {"change", "ret_1d_pct", "ret_1w_pct", "ret_1m_pct", "ret_1y_pct", "excess_1d_pts", "excess_1m_pts"}
+            if row["model"]:
+                assert row["model"].pop("horizon") == "1D" and "horizon" not in original["model"]
             assert {key: value for key, value in row.items() if key not in metrics} == {
                 key: value for key, value in original.items() if key not in replaced
             }

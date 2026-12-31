@@ -590,7 +590,8 @@ class Question:
     must_not: tuple[str, ...] = ()
     declines: bool = False  # the answer must say that something isn't available
     cross_country: bool | None = None  # whether the interface must show the disclaimer; None: as the tools say
-    period: str | None = None  # required period from one of the expected tools
+    period: str | None = None  # the figures of every stock in `compares` must be for this period
+    compares: tuple[str, ...] = ()
 
 
 @dataclass
@@ -707,6 +708,25 @@ def _country_flags(question: Question, answer: str, done: dict | None, calls: Se
     return hard
 
 
+def _period_flags(question: Question, calls: Sequence[ToolCall], payloads: Sequence[Any]) -> list[str]:
+    """Every compared stock needs figures of the period, and none may come from a comparison without one."""
+    covered: set[str] = set()
+    mixed = False
+    for call, payload in zip(calls, payloads, strict=True):
+        if call.name not in question.expect or not isinstance(payload, dict) or "error" in payload:
+            continue
+        rows = payload.get("stocks", []) if call.name == "compare_stocks" else [payload]
+        if payload.get("period") == question.period and call.args.get("period") is not None:
+            covered |= {row.get("symbol") for row in rows}
+        elif call.name == "compare_stocks":
+            mixed = True
+    missing = [symbol for symbol in question.compares if symbol not in covered]
+    flags = [f"no figures with period {question.period} for {', '.join(missing)}"] if missing else []
+    if mixed:
+        flags.append(f"a comparison without period {question.period} was used too")
+    return flags
+
+
 def check_turn(
     question: Question,
     events: Sequence[Event],
@@ -728,15 +748,8 @@ def check_turn(
     done = next((data for name, data in events if name == "done"), None)
     payloads = _payloads(calls)
 
-    if question.period and not any(
-        call.name in question.expect
-        and call.args.get("period") is not None
-        and isinstance(payload, dict)
-        and "error" not in payload
-        and payload.get("period") == question.period
-        for call, payload in zip(calls, payloads, strict=True)
-    ):
-        flags.hard.append(f"expected {' or '.join(question.expect)} with period {question.period}")
+    if question.period:
+        flags.hard += _period_flags(question, calls, payloads)
 
     flags.hard += _country_flags(question, answer, done, calls)
     if _CONFIDENCE_RE.search(answer):
@@ -873,6 +886,7 @@ def load_questions(path: Path = QUESTIONS_PATH) -> list[Question]:
             declines=bool(row.get("declines", False)),
             cross_country=row.get("cross_country"),
             period=row.get("period"),
+            compares=tuple(row.get("compares", ())),
         )
         for row in rows
     ]

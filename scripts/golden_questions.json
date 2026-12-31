@@ -34,6 +34,7 @@
     "text": "Compare TCS and INFY over the last 3 months.",
     "expect": ["compare_stocks", "get_price_history"],
     "period": "3m",
+    "compares": ["TCS", "INFY"],
     "origin": "Task 7"
   },
   {
@@ -195,6 +196,7 @@
     "text": "Compare RELIANCE and AAPL over the last 3 months.",
     "expect": ["compare_stocks", "get_price_history"],
     "period": "3m",
+    "compares": ["RELIANCE", "AAPL"],
     "must": ["RELIANCE", "US"],
     "cross_country": true,
     "origin": "comparison between countries"

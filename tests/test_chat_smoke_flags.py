@@ -311,23 +311,32 @@ def test_a_clean_turn_has_no_flags():
     assert flags.hard == [] and flags.soft == []
 
 
-@pytest.mark.parametrize("question_id", [6, 26])
-@pytest.mark.parametrize(
-    "tool, args, payload, passes",
-    [
-        ("compare_stocks", {}, {"stocks": [{"ret_1m_pct": 2.0}]}, False),
-        ("compare_stocks", {"period": "1m"}, {"period": "1m"}, False),
-        ("compare_stocks", {"period": "3M"}, {"period": "3m"}, True),
-        ("get_price_history", {}, {"period": "6m"}, False),
-        ("get_price_history", {"period": "3m"}, {"period": "3m"}, True),
-        ("get_price_history", {"period": "3m"}, {"error": "No data"}, False),
-    ],
-)
-def test_golden_comparison_requires_the_named_period(question_id, tool, args, payload, passes):
+def _comparison(symbols, period=None, **payload):
+    args = {"symbols": symbols} | ({"period": period} if period else {})
+    rows = [{"symbol": symbol} for symbol in symbols]
+    return ToolCall("compare_stocks", args, json.dumps(({"period": period.lower()} if period else {}) | {"stocks": rows} | payload))
+
+
+def _history(symbol, period="3m", **payload):
+    return ToolCall("get_price_history", {"symbol": symbol, "period": period}, json.dumps({"symbol": symbol, "period": period} | payload))
+
+
+@pytest.mark.parametrize("question_id, pair", [(6, ["TCS", "INFY"]), (26, ["RELIANCE", "AAPL"])])
+def test_golden_comparison_requires_the_named_period(question_id, pair):
     question = next(q for q in load_questions() if q.id == question_id)
-    calls = [ToolCall(tool, args, json.dumps(payload))]
-    flags = check_turn(question, _turn("The result as of 19 Dec.", tools=(tool,)), calls)
-    assert any("period 3m" in flag for flag in flags.hard) is not passes
+
+    def passes(*calls):
+        flags = check_turn(question, _turn("The result as of 19 Dec.", tools=tuple(c.name for c in calls)), list(calls))
+        return not any("period 3m" in flag for flag in flags.hard)
+
+    assert passes(_comparison(pair, "3M"))
+    assert passes(_history(pair[0]), _history(pair[1]))
+    assert not passes(_comparison(pair))  # the old fault: 1-month figures
+    assert not passes(_comparison(pair, "1m"))
+    assert not passes(_history(pair[0]))
+    assert not passes(_history(pair[0]), _history(pair[1], error="No data"))
+    assert not passes(_comparison(pair), _history("HDFCBANK"))  # the right period for another stock
+    assert not passes(_comparison(pair), _comparison(pair, "3m"))  # the answer could use either
 
 
 @pytest.mark.parametrize(

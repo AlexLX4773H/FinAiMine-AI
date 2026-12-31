@@ -33,7 +33,7 @@ from tests.factories import (
 from tests.test_stocks import custom_world
 
 TODAY = date(2026, 12, 9)
-READER_TOOLS_SHA256 = "43cb4ea53f5a152a7cb6f21eee4bbc9956c419959079e26173705a13c5e82941"
+READER_TOOLS_SHA256 = "55b0c56deb61c01901ebd3d0997f77e034a1bb67d6be91ddeef8cd82b0f33f04"
 FORBIDDEN_PREDICTION_TERMS = (
     "predicted_return",
     "implied_close",
