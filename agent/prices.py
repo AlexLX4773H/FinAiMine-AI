@@ -1,11 +1,16 @@
-"""Finds prices in an answer that no lookup of the same turn returned: the small local model makes some up.
+"""Finds prices and percentages in an answer that no lookup of the same turn returned: the small local model makes some up.
 
 A price counts as looked up when its number is in a successful result of this turn. A failed lookup, another
 stock's figures, the wiki or the watchlist therefore never vouch for one. The same check decides what is
 streamed (``agent.runner``) and which reply is accepted (``agent.graph``).
+
+A percentage is checked where it describes a move ("down 0.3%"), once something was looked up. It must be one of the
+percentages of the results, or follow from figures in the same sentence. The model wrote a fall of ₹0.30 as 0.3%.
 """
 
 from collections.abc import Iterable
+from dataclasses import dataclass
+from itertools import combinations
 import json
 import re
 from typing import Any
@@ -73,6 +78,41 @@ _MAY_BECOME = re.compile(
 )
 
 
+_PERCENT = r"(\d++(?:,\d++)*+(?:\.\d++)?+)\s?(?:%|percent\b|per\s?cent\b)"
+_ANY_PERCENT = re.compile(rf"(?<![\w.]){_PERCENT}", re.IGNORECASE)
+_MINUS = re.compile(r"(?<![\w%.])[-−–]$")
+_MOVE = (
+    r"(?:up|down|higher|lower|r[io]se[ns]?|rising|f[ae]ll(?:s|en|ing)?|gain\w*|los(?:t|s|ses|es?|ing)|declin\w+|dropp?\w*|slipp?\w*"
+    r"|slid|sank|climb\w*|jump\w*|surg\w+|advanc\w+|increas\w+|decreas\w+|mov(?:ed?|es|ing|ements?)|chang\w+|return\w*)"
+)
+_MOVED = (
+    re.compile(rf"\b{_MOVE}\b[^%\n]{{0,60}}?(?<![\w.,])(?<!\d[-–—]){_PERCENT}", re.IGNORECASE),
+    re.compile(rf"(?<![\w%.])[+\-−–]{_PERCENT}", re.IGNORECASE),  # a sign makes it a move: "TCS: -0.5%"
+    re.compile(rf"(?<![\w.])(?<!\d[-–—]){_PERCENT}\W{{1,3}}{_MOVE}\b", re.IGNORECASE),
+)
+# Distances and comparisons, which the model works out from two looked-up figures ("22.7% below its 52-week high").
+_WORKED_OUT_PERCENT = re.compile(
+    r"\b(?:(?:above|below|than)(?!\s+(?:its|the)\s+(?:previous|last|prior)\b)|average|moving|[sd]ma|52[- ]?week|high|low|peak"
+    r"|target|difference|gap|spread|ahead|behind|(?:out|under)-?perform\w*|beat\w*|lag\w*|trail\w*|both|combined|together|total)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_END = re.compile(r"[,;]\s|$")
+# Also a number or percentage at the very end: "0.3%" may go on as "0.3% lower".
+_MAY_MOVE = re.compile(rf"\b{_MOVE}\b|(?<![\w.])\d[\d,.]*(?:\s?(?:%|percent\b|per\s?cent\b)\W{{0,3}})?\s?\w*$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Figures:
+    """What lookups vouch for: every number, which of them are percentages, and the moves given as an amount."""
+
+    numbers: frozenset[float] = frozenset()
+    percents: frozenset[float] = frozenset()
+    changes: frozenset[float] = frozenset()
+
+    def __or__(self, other: "Figures") -> "Figures":
+        return Figures(self.numbers | other.numbers, self.percents | other.percents, self.changes | other.changes)
+
+
 def _numbers(text: str) -> set[float]:
     """Every whole number written in ``text``, however it is grouped; ``₹1.25 lakh`` also as 125,000."""
     found: set[float] = set()
@@ -99,20 +139,44 @@ def _figures(value: Any) -> set[float]:
     return set().union(*(_figures(item) for item in parts))
 
 
-def figures_of(tool: str | None, output: str) -> set[float]:
+def _percents(value: Any, key: str = "") -> set[float]:
+    """The percentages of a result: fields named for one, and those written out in a text."""
+    if isinstance(value, dict):
+        return set().union(*(_percents(item, name) for name, item in value.items() if name not in _NOT_FIGURES))
+    if isinstance(value, list):
+        return set().union(*(_percents(item, key) for item in value))
+    if isinstance(value, str):
+        return {float(match[1].replace(",", "")) for match in _ANY_PERCENT.finditer(value)}
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return set()
+    if key == "pos_52w":  # from 0 to 1, and shown as a percentage
+        return {abs(value) * 100.0}
+    return {abs(float(value))} if key.endswith(("_pct", "_pts")) else set()
+
+
+def _changes(value: Any, key: str = "") -> set[float]:
+    """The ``change`` fields of a result: amounts of money or index points."""
+    if isinstance(value, dict):
+        return set().union(*(_changes(item, name) for name, item in value.items()))
+    if isinstance(value, list):
+        return set().union(*(_changes(item, key) for item in value))
+    return _figures(value) - {0.0} if key == "change" else set()
+
+
+def figures_of(tool: str | None, output: str) -> Figures:
     """The figures a tool result vouches for: none for a failed lookup, the wiki or the watchlist."""
     if tool in _NO_PRICES:
-        return set()
+        return Figures()
     try:
         parsed = json.loads(output)
     except (TypeError, ValueError):
-        return set()
+        return Figures()
     if not isinstance(parsed, dict) or parsed.get("error"):
-        return set()
-    return _figures(parsed)
+        return Figures()
+    return Figures(frozenset(_figures(parsed)), frozenset(_percents(parsed)), frozenset(_changes(parsed)))
 
 
-def _is_known(figure: str, known: set[float]) -> bool:
+def _is_known(figure: str, known: Iterable[float]) -> bool:
     """True when ``figure`` is one of ``known``, rounded or cut to the decimals it is written with."""
     decimals = len(figure.partition(".")[2])
     step = 10.0**-decimals
@@ -150,19 +214,67 @@ def _stated(sentence: str, looked_up: bool) -> Iterable[tuple[int, str]]:
             yield match.start(), match[1]
 
 
-def states_unknown_price(text: str, question: str, known: set[float]) -> bool:
-    """True when ``text`` gives a price that is neither in ``known`` (this turn's results) nor in ``question``.
+def _is_worked_out(sentence: str, figure: str) -> bool:
+    """True when ``figure`` percent is the change between two amounts of ``sentence``, or between two of its percentages."""
+    percents = {
+        float(match[1].replace(",", "")) * (-1 if _MINUS.search(sentence, 0, match.start()) else 1)
+        for match in _ANY_PERCENT.finditer(sentence)
+        if match[1] != figure
+    }
+    amounts = {number for number in _numbers(_ANY_PERCENT.sub(" ", sentence)) if number}
+    results = [abs(a - b) for a, b in combinations(percents, 2)]
+    for a, b in combinations(amounts, 2):
+        results += [abs(a / b - 1.0) * 100.0, abs(b / a - 1.0) * 100.0]
+    return _is_known(figure, results)
 
-    An example ("if a stock is trading at ₹100") isn't a price.
-    """
-    allowed = known | _numbers(question)
+
+def _is_amount_as_percent(figure: str, changes: Iterable[float]) -> bool:
+    """True when ``figure`` percent is really a move in rupees, dollars or points, with the same digits."""
+    decimals = len(figure.partition(".")[2])
+    value = float(figure.replace(",", ""))
+    return any(round(change, decimals) == value and (decimals or change == value) for change in changes)
+
+
+def _moves(sentence: str, changes: Iterable[float]) -> Iterable[str]:
+    """The percentages of ``sentence`` that describe a move, or are one of ``changes`` with a % sign."""
+    for match in _ANY_PERCENT.finditer(sentence):
+        if _is_amount_as_percent(match[1], changes):
+            yield match[1]
+    for pattern in _MOVED:
+        for match in pattern.finditer(sentence):
+            clause_end = _CLAUSE_END.search(sentence, match.end()).start()
+            if not _WORKED_OUT_PERCENT.search(sentence, match.start(), clause_end):
+                yield match[1]
+
+
+def _states_wrong_percent(sentence: str, allowed: set[float], known: Figures) -> bool:
+    example = _IMAGINED.search(sentence)
     return any(
-        not _is_known(figure, allowed) and not _is_imagined(sentence, start, figure)
-        for sentence in SENTENCE_END.split(text)
-        for start, figure in _stated(sentence, bool(known))
+        not _is_known(figure, allowed)
+        and not _is_worked_out(sentence, figure)
+        and not (example and float(figure.replace(",", "")) % 1 == 0)
+        for figure in _moves(sentence, known.changes)
     )
 
 
-def may_become_price(text: str) -> bool:
-    """True while the last, unfinished sentence of ``text`` could still turn into a price."""
-    return bool(_MAY_BECOME.search(SENTENCE_END.split(text)[-1]))
+def states_unknown_figure(text: str, question: str, known: Figures) -> bool:
+    """True when ``text`` gives a price, or the size of a move in percent, that nothing vouches for.
+
+    ``known`` (this turn's results) and ``question`` do. An example ("if a stock is trading at ₹100") isn't a price.
+    """
+    asked = _numbers(question)
+    prices, percents = known.numbers | asked, known.percents | asked
+    return any(
+        any(
+            not _is_known(figure, prices) and not _is_imagined(sentence, start, figure)
+            for start, figure in _stated(sentence, bool(known.numbers))
+        )
+        or (bool(known.numbers) and _states_wrong_percent(sentence, percents, known))
+        for sentence in SENTENCE_END.split(text)
+    )
+
+
+def may_become_figure(text: str) -> bool:
+    """True while the last, unfinished sentence of ``text`` could still turn into a price or a move in percent."""
+    sentence = SENTENCE_END.split(text)[-1]
+    return bool(_MAY_BECOME.search(sentence) or _MAY_MOVE.search(sentence))

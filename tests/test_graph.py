@@ -17,7 +17,7 @@ from agent.graph import (
     MAX_TOOL_ROUNDS,
     RETRY_ANSWER_INSTRUCTION,
     RETRY_NEXT_TOOL_INSTRUCTION,
-    RETRY_PRICE_INSTRUCTION,
+    RETRY_FIGURE_INSTRUCTION,
     RETRY_TOOL_INSTRUCTION,
     build_graph,
     visible_text,
@@ -661,7 +661,17 @@ def test_a_price_no_lookup_returned_is_asked_for_again(ctx, symbol, found):
     out = build_graph(fake, make_tools(ctx)).invoke({"messages": [HumanMessage(content="And Apple?")]})
     assert ("error" not in json.loads(out["messages"][2].content)) is found
     assert out["messages"][-1].content == refusal
-    assert fake.calls[2].messages[-1].content == RETRY_PRICE_INSTRUCTION
+    assert fake.calls[2].messages[-1].content == RETRY_FIGURE_INSTRUCTION
+
+
+def test_an_amount_given_as_a_percentage_is_asked_for_again(ctx):
+    """RELIANCE rose ₹36.25, which is 1.25%."""
+    lookup = AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="c1")])
+    right = "Reliance closed at ₹2,936.25, up 1.25%."
+    fake = ScriptedChatModel([lookup, AIMessage(content="Reliance closed at ₹2,936.25, up 36.25%."), AIMessage(content=right)])
+    out = build_graph(fake, make_tools(ctx)).invoke({"messages": [HumanMessage(content="And Reliance?")]})
+    assert out["messages"][-1].content == right
+    assert fake.calls[2].messages[-1].content == RETRY_FIGURE_INSTRUCTION
 
 
 def test_a_price_is_still_checked_when_no_more_lookups_are_allowed(ctx):

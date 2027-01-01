@@ -1992,6 +1992,18 @@ def test_a_made_up_price_is_never_shown_or_saved(tmp_path, settings, wh_root, co
     assert store.messages("alice", sess.id)[1].text == "It closed at ₹2,936.25."
 
 
+def test_a_wrong_percentage_is_never_shown_or_saved(tmp_path, settings, wh_root, config_root):
+    right = "It closed at ₹2,936.25. It was up 1.25% on the day."
+    fake = ScriptedChatModel([
+        _lookup("RELIANCE"), AIMessage(content="It closed at ₹2,936.25. It was up 36.25% on the day."), AIMessage(content=right),
+    ])
+    runner, store, gate = _make_runner(tmp_path, settings, wh_root, config_root, lambda: fake)
+    sess = store.create_session("alice", None)
+    events = asyncio.run(_collect_turn(runner, gate, "alice", sess.id, "And Reliance?"))
+    assert "36.25%" not in "".join(str(ev.data) for ev in events if ev.name in ("token", "rewrite"))
+    assert _shown(events) == store.messages("alice", sess.id)[1].text == right
+
+
 def test_text_that_only_looks_like_a_price_is_shown_whole(tmp_path, settings, wh_root, config_root):
     text = "The market is closed on Sundays. If a stock is trading at ₹100, one share costs ₹100. Nothing is closed"
     runner, store, gate = _make_runner(

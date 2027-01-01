@@ -19,7 +19,7 @@ from agent.countries import BOTH, COUNTRY_NAMES, result_country, result_uses_us
 from agent.gate import RunGate, Ticket
 from agent.graph import MAX_TOOL_ROUNDS, ThinkFilter, build_graph, visible_text
 from agent.llm import ModelStatus
-from agent.prices import SENTENCE_END, figures_of, may_become_price, states_unknown_price
+from agent.prices import SENTENCE_END, Figures, figures_of, may_become_figure, states_unknown_figure
 from agent.tools import ToolContext, make_tools, result_provenance, step_label
 from config.settings import Settings
 from core.auth import Role, User, WorkspaceUnavailable
@@ -89,7 +89,7 @@ class _TurnState:
     tokens: list[str] = field(default_factory=list)
     held: str = ""  # text not shown yet: it may turn out to be a price no lookup returned
     reasoning: str = ""  # the unfinished sentence of the model's reasoning
-    known: set[float] = field(default_factory=set)  # the figures this turn's lookups returned
+    known: Figures = Figures()  # the figures this turn's lookups returned
     steps: list[dict[str, Any]] = field(default_factory=list)
     sources: list[dict[str, Any]] = field(default_factory=list)
     seen_sources: set[tuple[str, str | None]] = field(default_factory=set)
@@ -626,12 +626,12 @@ class TurnRunner:
         state.rounds_after_human += 1
 
     def _show_or_hold(self, text: str, state: _TurnState) -> list[ChatEvent]:
-        """Stream ``text``, but keep back what may be a price until it is checked against this turn's lookups."""
+        """Stream ``text``, but keep back what may be a price or percentage until it is checked against this turn's lookups."""
         state.held += text
         written = self._round_text(state)
-        if states_unknown_price(written, state.question, state.known):
+        if states_unknown_figure(written, state.question, state.known):
             return []
-        if not may_become_price(written):
+        if not may_become_figure(written):
             return self._release_held(state)
         ends = [match.end() for match in SENTENCE_END.finditer(state.held)]
         if not ends:
@@ -644,9 +644,9 @@ class TurnRunner:
         return "".join(state.tokens[state.round_token_start :]) + state.held
 
     def _keep_checked_text(self, state: _TurnState) -> None:
-        """A turn that ends early keeps the held text up to the first price no lookup returned."""
+        """A turn that ends early keeps the held text up to the first figure no lookup returned."""
         cuts = [match.end() for match in SENTENCE_END.finditer(state.held)]
-        while states_unknown_price(self._round_text(state), state.question, state.known):
+        while states_unknown_figure(self._round_text(state), state.question, state.known):
             if not state.held:
                 return
             state.held = state.held[: max((cut for cut in cuts if cut < len(state.held)), default=0)]
@@ -656,9 +656,9 @@ class TurnRunner:
         text, state.held = state.held, ""
         return self._emit_token_text(text, state)
 
-    def _drop_made_up_price(self, state: _TurnState) -> list[ChatEvent]:
-        """Forget this round's text if it states a price no lookup returned; the graph asks the model again."""
-        if states_unknown_price(self._round_text(state), state.question, state.known):
+    def _drop_made_up_figure(self, state: _TurnState) -> list[ChatEvent]:
+        """Forget this round's text if it states a figure no lookup returned; the graph asks the model again."""
+        if states_unknown_figure(self._round_text(state), state.question, state.known):
             return self._take_back_round(state)
         return []
 
@@ -694,18 +694,18 @@ class TurnRunner:
             events.extend(self._checked_reasoning("", state, finished=True))
         else:
             state.held += state.think_filter.flush()
-        events.extend(self._drop_made_up_price(state))
+        events.extend(self._drop_made_up_figure(state))
         return events + self._release_held(state)
 
     def _checked_reasoning(self, text: str, state: _TurnState, *, finished: bool = False) -> list[ChatEvent]:
-        """Stream the finished sentences of the model's reasoning, without those that make up a price."""
+        """Stream the finished sentences of the model's reasoning, without those that make up a figure."""
         state.reasoning += text
         ends = [0, *(match.end() for match in SENTENCE_END.finditer(state.reasoning))]
         if finished:
             ends.append(len(state.reasoning))
         sentences = [state.reasoning[start:end] for start, end in zip(ends, ends[1:])]
         state.reasoning = state.reasoning[ends[-1] :]
-        shown = "".join(s for s in sentences if not states_unknown_price(s, state.question, state.known))
+        shown = "".join(s for s in sentences if not states_unknown_figure(s, state.question, state.known))
         return [ChatEvent("reasoning", {"text": shown})] if shown else []
 
     def _handle_message_chunk(

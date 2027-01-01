@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from agent.prices import figures_of, may_become_price, states_unknown_price
+from agent.prices import Figures, figures_of, may_become_figure, states_unknown_figure
 
 QUESTION = "I bought TCS in 2026 when it closed at ₹2,000. Good idea? I have ₹1.25 lakh and 150000 more."
 
@@ -40,7 +40,7 @@ QUESTION = "I bought TCS in 2026 when it closed at ₹2,000. Good idea? I have �
     "$1 = ₹100",
 ])  # fmt: skip
 def test_a_price_nobody_looked_up_is_recognised(text):
-    assert states_unknown_price(text, QUESTION, set()) is True
+    assert states_unknown_figure(text, QUESTION, Figures()) is True
 
 
 @pytest.mark.parametrize("text", [
@@ -71,7 +71,7 @@ def test_a_price_nobody_looked_up_is_recognised(text):
     "Apple is a US stock and is not available to this account.",
 ])  # fmt: skip
 def test_other_figures_are_not_prices(text):
-    assert states_unknown_price(text, QUESTION, set()) is False
+    assert states_unknown_figure(text, QUESTION, Figures()) is False
 
 
 TCS = json.dumps({"symbol": "TCS", "date": "2026-12-08", "close": 3812.456, "prev_close": "$42.36 (₹3,800.00)"})
@@ -88,21 +88,83 @@ TCS = json.dumps({"symbol": "TCS", "date": "2026-12-08", "close": 3812.456, "pre
     ("Apple closed at $197.57.", True),
 ])
 def test_a_price_must_be_in_a_result_of_this_turn(text, unknown):
-    assert states_unknown_price(text, "And Apple?", figures_of("get_stock", TCS)) is unknown
+    assert states_unknown_figure(text, "And Apple?", figures_of("get_stock", TCS)) is unknown
 
 
 def test_which_results_vouch_for_a_price():
     payload = {"close": 197.57}
-    assert figures_of("get_stock", json.dumps(payload)) == {197.57}
-    assert figures_of("get_stock", json.dumps(payload | {"error": "FinAiMine doesn't track AAPL."})) == set()
-    assert figures_of("find_securities", json.dumps({"query": "AAPL 197.57", "results": []})) == set()
+    assert figures_of("get_stock", json.dumps(payload)) == Figures(numbers=frozenset({197.57}))
+    assert figures_of("get_stock", json.dumps(payload | {"error": "FinAiMine doesn't track AAPL."})) == Figures()
+    assert figures_of("find_securities", json.dumps({"query": "AAPL 197.57", "results": []})) == Figures()
     for tool in ("search_workspace_wiki", "get_my_watchlist"):
-        assert figures_of(tool, json.dumps(payload)) == set()
-    assert figures_of("get_stock", "not json") == figures_of("get_stock", "[1]") == set()
+        assert figures_of(tool, json.dumps(payload)) == Figures()
+    assert figures_of("get_stock", "not json") == figures_of("get_stock", "[1]") == Figures()
 
 
 def test_text_is_kept_back_only_while_it_may_become_a_price():
-    for text in ("Apple closed", "Apple is worth", "The exchange rate", "Apple: $", "The price", "Done. It is trading", "| TCS | 3,8"):
-        assert may_become_price(text) is True, text
-    for text in ("Apple", "It closed higher. Then", "| Symbol | Name |"):
-        assert may_become_price(text) is False, text
+    for text in ("Apple closed", "Apple is worth", "The exchange rate", "Apple: $", "The price", "Done. It is trading", "| TCS | 3,8", "It fell 0.3", "It was down", "Its return was", "a 0.3", "a 0.3%", "0.3% lo", "0.3 percent "):
+        assert may_become_figure(text) is True, text
+    for text in ("Apple", "It closed higher. Then", "| Symbol | Name |", "token t5 ", "RSI is 40.5 and the", "Delivery was 47.94% of volume"):
+        assert may_become_figure(text) is False, text
+
+
+# Reliance on 1 January 2027, as get_stock gives it, and two figures of a comparison.
+RELIANCE = json.dumps({
+    "close": 1230.7, "change": "-₹0.30", "ret_1d_pct": -0.02, "ret_1m_pct": -4.15, "excess_1d_pts": 0.11, "prev_close": 1231.0,
+    "week_52_high": 1592.3, "sma_200": 1380.25, "delivery_pct": 47.94, "delivery_avg_20_pct": 50.95, "pos_52w": 0.3916, "pe": 22.5,
+    "past_test": "In past tests the model was right 51.00% of the time.",
+}, ensure_ascii=False)  # fmt: skip
+
+
+@pytest.mark.parametrize("text", [
+    # Said by the model: the rupees as a percentage, and a slipped decimal.
+    "The stock was down by 0.3% from its previous close of ₹1,231.0.",
+    "It traded down by 0.3% from a previous close of ₹1,231.0.",
+    "This was a slight decline of -0.3% from the previous close of ₹1,231.0.",
+    "Reliance moved down 0.20% today, closing at ₹1,230.7.",
+    "Reliance closed at ₹1,230.7 (-0.3%).",
+    "| 1-day change | -0.30% |",
+    "| 1-day change | 0.30% |",
+    "- Reliance: -1.25% (₹1,230.7)",
+    "That is a daily return of 1.2 percent.",
+    "It fell ₹0.30, or 0.3%, on the day.",
+    "It saw a 2.5% drop.",
+    "It ended 0.3% lower.",
+    "It rose 22.5%.",  # the P/E
+])  # fmt: skip
+def test_a_percentage_no_lookup_returned_is_recognised(text):
+    assert states_unknown_figure(text, "How did Reliance close?", figures_of("get_stock", RELIANCE)) is True
+
+
+@pytest.mark.parametrize("text", [
+    "It was down ₹0.30 (-0.02%) from the previous close of ₹1,231.0.",
+    "It was nearly flat, down 0.0%.",
+    "It fell 4.15% in a month, or about 4%.",
+    "It is down −4.15% over the month and beat the Nifty by 0.11 percentage points.",
+    "Delivery fell to 47.94% from an average of 50.95%.",
+    "It sits at 39.16% of its 52-week range.",
+    "The model was right 51.00% of the time.",
+    # Worked out from figures that were looked up.
+    "₹1,592.3 - ₹1,230.7 = **₹361.6** (or about 22.7% below the high).",
+    "It is down 22.7% from its 52-week high.",
+    "It is 10.8% below its 200-day average.",
+    "It rose from ₹1,231.00 to ₹1,353.85, up 9.98%.",
+    "Its return of -4.15% trails delivery's 47.94%, a change of 52.09%.",
+    "If it falls 50%, it must rise 100% to recover.",
+    "For example, a 10% drop takes ₹100 to ₹90.",
+    "Returns of 10-20% are not typical.",
+])  # fmt: skip
+def test_looked_up_and_worked_out_percentages_pass(text):
+    assert states_unknown_figure(text, "How did Reliance close?", figures_of("get_stock", RELIANCE)) is False
+
+
+def test_percentages_are_not_checked_before_a_lookup_and_may_come_from_the_question():
+    assert states_unknown_figure("A stock that falls 50% must rise 100%.", "How do losses work?", Figures()) is False
+    known = figures_of("get_stock", RELIANCE)
+    assert states_unknown_figure("It did not fall 7%; it was down 0.02%.", "Did Reliance fall 7%?", known) is False
+
+
+def test_the_figures_of_two_lookups_add_up():
+    both = figures_of("get_stock", RELIANCE) | figures_of("get_stock", json.dumps({"change": 5.5, "ret_1d_pct": 2.5}))
+    assert states_unknown_figure("TCS rose 2.5% and Reliance fell 0.02%.", "", both) is False
+    assert states_unknown_figure("TCS rose 5.5%.", "", both) is True

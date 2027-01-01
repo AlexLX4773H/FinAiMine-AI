@@ -13,7 +13,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 import ollama
 
-from agent.prices import figures_of, states_unknown_price
+from agent.prices import Figures, figures_of, states_unknown_figure
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +38,10 @@ RETRY_ANSWER_INSTRUCTION = (
     "Your previous reply was blank. Answer the user's question plainly now using only what you "
     "already have, without calling a tool."
 )
-RETRY_PRICE_INSTRUCTION = (
-    "Your previous reply gave a price that none of the lookups above returned. Answer again using only their "
-    "figures, or look the stock up now. If a lookup found nothing, say so and give no price."
+RETRY_FIGURE_INSTRUCTION = (
+    "Your previous reply gave a price or a percentage that none of the lookups above returned. Answer again using only "
+    "their figures, or look the stock up now. A `change` is an amount of money or points, never a percentage: the "
+    "percentages are in the fields that end in _pct. If a lookup found nothing, say so and give no figure."
 )
 FALLBACK_ANSWER = (
     "I couldn't work that one out. Try asking again with the stock's name or symbol."
@@ -144,16 +145,16 @@ def _has_tool_results_since_last_human(messages: Sequence[BaseMessage]) -> bool:
     return any(isinstance(msg, ToolMessage) for msg in _messages_since_last_human(messages))
 
 
-def _is_made_up_price(messages: Sequence[BaseMessage], reply: BaseMessage) -> bool:
-    """Return True for an answer that states a price which no lookup of this turn returned."""
+def _is_made_up_figure(messages: Sequence[BaseMessage], reply: BaseMessage) -> bool:
+    """Return True for an answer that states a price or percentage which no lookup of this turn returned."""
     if not isinstance(reply, AIMessage) or reply.tool_calls:
         return False
     question = next((str(msg.content) for msg in reversed(messages) if isinstance(msg, HumanMessage)), "")
-    known: set[float] = set()
+    known = Figures()
     for msg in _messages_since_last_human(messages):
         if isinstance(msg, ToolMessage) and msg.status != "error":
             known |= figures_of(msg.name, str(msg.content))
-    return states_unknown_price(visible_text(reply.content if isinstance(reply.content, str) else ""), question, known)
+    return states_unknown_figure(visible_text(reply.content if isinstance(reply.content, str) else ""), question, known)
 
 
 def _retry_instruction(
@@ -166,7 +167,7 @@ def _retry_instruction(
         # It wanted more data: told to answer now, it would make the missing figures up.
         return RETRY_NEXT_TOOL_INSTRUCTION
     if made_up:
-        return RETRY_PRICE_INSTRUCTION
+        return RETRY_FIGURE_INSTRUCTION
     return RETRY_ANSWER_INSTRUCTION
 
 
@@ -246,11 +247,11 @@ def build_graph(model: BaseChatModel, tools: list[BaseTool]) -> CompiledStateGra
                 malformed_call, made_up = True, False
                 _handle_retry_reason("malformed tool call", attempt)
                 continue
-            made_up = bool(tools) and _is_made_up_price(base_messages, response)
+            made_up = bool(tools) and _is_made_up_figure(base_messages, response)
             if not made_up and not _is_unusable_reply(response):
                 return {"messages": [response]}
             malformed_call = False
-            _handle_retry_reason("price no lookup returned" if made_up else "blank reply", attempt)
+            _handle_retry_reason("figure no lookup returned" if made_up else "blank reply", attempt)
         return {"messages": [AIMessage(content=FALLBACK_ANSWER)]}
 
     async def _call_model_async(state: MessagesState, config: RunnableConfig) -> dict[str, list[BaseMessage]]:
@@ -273,11 +274,11 @@ def build_graph(model: BaseChatModel, tools: list[BaseTool]) -> CompiledStateGra
                 malformed_call, made_up = True, False
                 _handle_retry_reason("malformed tool call", attempt)
                 continue
-            made_up = bool(tools) and _is_made_up_price(base_messages, response)
+            made_up = bool(tools) and _is_made_up_figure(base_messages, response)
             if not made_up and not _is_unusable_reply(response):
                 return {"messages": [response]}
             malformed_call = False
-            _handle_retry_reason("price no lookup returned" if made_up else "blank reply", attempt)
+            _handle_retry_reason("figure no lookup returned" if made_up else "blank reply", attempt)
         return {"messages": [AIMessage(content=FALLBACK_ANSWER)]}
 
     graph = StateGraph(MessagesState)
