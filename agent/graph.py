@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 import logging
+import re
 from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -43,6 +44,8 @@ RETRY_FIGURE_INSTRUCTION = (
     "their figures, or look the stock up now. A `change` is an amount of money or points, never a percentage: the "
     "percentages are in the fields that end in _pct. If a lookup found nothing, say so and give no figure."
 )
+_ISO_DATE = re.compile(r"(?<![\w/.-])(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?![\w/-])")
+_MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 FALLBACK_ANSWER = (
     "I couldn't work that one out. Try asking again with the stock's name or symbol."
 )
@@ -186,6 +189,18 @@ def _is_unusable_reply(msg: BaseMessage) -> bool:
     return not visible_text(content).strip()
 
 
+def with_written_dates(text: str) -> str:
+    """``text`` with ``2027-01-01`` as ``1 Jan 2027``, the way an answer writes it. Times and links stay."""
+    return _ISO_DATE.sub(lambda match: f"{int(match[3])} {_MONTHS[int(match[2]) - 1]} {match[1]}", text)
+
+
+def _as_read_by_model(message: BaseMessage) -> BaseMessage:
+    """A lookup's result with its dates as an answer writes them: the model copies dates, but rewrites them badly."""
+    if isinstance(message, ToolMessage) and isinstance(message.content, str):
+        return message.model_copy(update={"content": with_written_dates(message.content)})
+    return message
+
+
 def _attempt_messages(
     base_messages: list[BaseMessage],
     *,
@@ -195,13 +210,14 @@ def _attempt_messages(
     made_up: bool,
 ) -> list[BaseMessage]:
     """Return the prompt list for ``attempt`` without mutating ``base_messages``."""
+    messages = [_as_read_by_model(message) for message in base_messages]
     if attempt == 0:
-        return base_messages
+        return messages
     # Keep only one corrective instruction on retries so failed attempts never stack up.
     instruction = _retry_instruction(
         base_messages, tools_bound=tools_bound, malformed_call=malformed_call, made_up=made_up
     )
-    return [*base_messages, HumanMessage(content=instruction)]
+    return [*messages, HumanMessage(content=instruction)]
 
 
 def _handle_retry_reason(reason: str, attempt: int) -> None:

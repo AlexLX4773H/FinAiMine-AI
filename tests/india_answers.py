@@ -1,8 +1,9 @@
 """What an account without US stocks is offered and answered: every tool, argument, output and prompt.
 
 ``saved_india_answers.json`` holds this for the fixture world, written from the code before US stocks
-(72fe02f). Updated since: the ``compare_stocks`` tool description and schema for its optional period, and in the
-outputs ``change`` (an amount as text, with its unit) and percentages (two decimals).
+(72fe02f). Updated since: the ``compare_stocks`` tool description and schema for its optional period, in the
+outputs ``change`` (an amount as text, with its unit) and percentages (two decimals), and in the prompts the
+two sentences on dates.
 ``test_countries.py`` compares.
 """
 
