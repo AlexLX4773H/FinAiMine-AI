@@ -335,7 +335,7 @@ def test_history_returns_are_the_same_on_both_screens(india, american):
 def test_index_levels_are_points_from_both_screens(india, american, name):
     for ctx, other in ((american, None), (india, "This index is on the US screen. Say so first.")):
         index = call(ctx, "get_price_history", symbol=name, period="1m")
-        assert (index["symbol"], index["end_close"], index["high"]["close"]) == ("sp500", 6060.0, 6060.0)
+        assert (index["symbol"], index["end_close"], index["high"]["close"]) == ("sp500", "6,060.00 points", "6,060.00 points")
         assert index["unit"] == "points" and index.get("other_screen") == other
         assert index.keys().isdisjoint({"currency", "fx_rate", "fx_note", "nifty_return_pct"})
         assert not re.search(r"[$₹]", json.dumps(index, ensure_ascii=False))
@@ -343,7 +343,7 @@ def test_index_levels_are_points_from_both_screens(india, american, name):
 
 def test_the_nifty_from_the_us_screen_stays_in_points(american):
     index = call(american, "get_price_history", symbol="nifty50", period="1m")
-    assert (index["symbol"], index["end_close"], index["country"], index["unit"]) == ("nifty50", 20100.0, "India", "points")
+    assert (index["symbol"], index["end_close"], index["country"], index["unit"]) == ("nifty50", "20,100.00 points", "India", "points")
     assert "nifty_return_pct" in index and "currency" not in index
 
 
@@ -469,14 +469,14 @@ def test_the_us_screen_has_no_delivery_and_no_funds(american, india):
 
 def test_the_overview_of_each_country(india, american):
     home = call(american, "get_market_overview")
-    assert home["index"] == {"name": "S&P 500", "close": 6060.0, "change": "60.00 points", "change_pct": 1.0, "date": "2026-12-08", "unit": "points"}
+    assert home["index"] == {"name": "S&P 500", "close": "6,060.00 points", "change": "60.00 points", "change_pct": 1.0, "date": "2026-12-08", "unit": "points"}
     assert "nifty" not in home and home["currency"] == "USD"
     assert home["movers"]["gainers"][0]["close"] == 210.0
     away = call(india, "get_market_overview", country="us")
-    assert away["index"]["close"] == 6060.0 and away["movers"]["gainers"][0]["close"] == "₹18,900.00 ($210.00)"
+    assert away["index"]["close"] == "6,060.00 points" and away["movers"]["gainers"][0]["close"] == "₹18,900.00 ($210.00)"
     assert away["model"]["top_up"][0]["implied_close"] == "₹19,089.00 ($212.10)"
     nifty = call(american, "get_market_overview", country="india")
-    assert nifty["nifty"]["close"] == 20100.0 and nifty["movers"]["gainers"][0]["close"].startswith("$")
+    assert nifty["nifty"]["close"] == "20,100.00 points" and nifty["movers"]["gainers"][0]["close"].startswith("$")
 
 
 def test_searching_both_countries(india, american):
@@ -495,7 +495,7 @@ def test_searching_both_countries(india, american):
     assert (last["screen"], last["last"]) == ("US", "₹18,900.00 ($210.00)") and mixed["country"] == "both"
     assert "screen" not in mixed["results"][0]
     index = call(india, "find_securities", query="s&p")["results"][0]
-    assert (index["last"], index["screen"]) == (6060.0, "US")
+    assert (index["last"], index["screen"]) == ("6,060.00 points", "US")
     assert "country" not in call(india, "find_securities", query="zzzz")
 
 

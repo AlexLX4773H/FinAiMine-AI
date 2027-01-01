@@ -201,6 +201,20 @@ def test_a_move_says_its_unit_and_percentages_are_short(ctx):
     }
 
 
+def test_an_index_level_says_it_is_in_points(ctx):
+    """The model wrote a bare 25275.5 as ₹25,275.5."""
+    _, overview = _call(ctx, "get_market_overview", {})
+    assert overview["nifty"]["close"] == "20,100.00 points"
+    _, found = _call(ctx, "find_securities", {"query": "nifty"})
+    assert found["results"][0]["last"] == "20,100.00 points"
+    _, history = _call(ctx, "get_price_history", {"symbol": "nifty50", "period": "1y"})
+    levels = [history["start_close"], history["end_close"], history["high"]["close"], history["low"]["close"]]
+    levels += [point["close"] for point in history["points"]]
+    assert all(level.endswith(" points") for level in levels)
+    _, stock = _call(ctx, "get_price_history", {"symbol": "RELIANCE", "period": "1y"})
+    assert stock["points"][-1]["close"] == stock["end_close"] == 2936.25
+
+
 def test_missing_value_is_null_not_zero(ctx):
     _, infy = _call(ctx, "get_stock", {"symbol": "INFY"})
     assert infy["close"] is None
@@ -264,7 +278,7 @@ def test_price_history_ytd_and_1y_windows(ctx):
 
     _, nifty_1y = _call(ctx, "get_price_history", {"symbol": "nifty50", "period": "1y"})
     assert nifty_1y["symbol"] == "nifty50"
-    assert nifty_1y["start_close"] == 20000.0 and nifty_1y["end_close"] == 20100.0
+    assert nifty_1y["start_close"] == "20,000.00 points" and nifty_1y["end_close"] == "20,100.00 points"
     assert nifty_1y["return_pct"] == 0.5
 
     # History starts 2023-09-01, so 5y and 10y windows cannot be satisfied -> null return
@@ -490,7 +504,7 @@ def test_compare_overview_funds_and_search_match_builders(ctx):
     _, ov_data = _call(ctx, "get_market_overview")
     assert ov_data["as_of"] == ov.as_of
     assert ov_data["breadth"] == ov.breadth.model_dump()
-    assert ov_data["nifty"]["close"] == ov.nifty.close
+    assert ov_data["nifty"]["close"] == f"{ov.nifty.close:,.2f} points"
     assert all(
         "baseline_return_pct" in item and "beats_baseline" in item
         for item in ov_data["model"]["top_up"] + ov_data["model"]["top_down"]
