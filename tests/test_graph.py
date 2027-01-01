@@ -21,9 +21,11 @@ from agent.graph import (
     RETRY_TOOL_INSTRUCTION,
     build_graph,
     visible_text,
+    with_written_dates,
 )
 from agent.tools import make_tools
 from config.settings import BASE_DIR
+from core.markets import IN, US
 from core.universe import Universe, UniverseStock
 import prompts
 from prompts import LOOKUP_RULE, SYSTEM_PROMPT, system_prompt
@@ -31,13 +33,13 @@ from tests.fakes import ScriptedChatModel
 
 TODAY = date(2026, 12, 9)
 FORBIDDEN_US_TICKERS = ("AAPL", "MSFT", "GOOGL", "GOOG", "AMZN", "NVDA", "TSLA", "META", "SPY", "QQQ")
-READER_SYSTEM_PROMPT_SHA256 = "37942ba486526affcbe977d897dbc9d9629491f8283c00b089d6e571934f4c6b"
+READER_SYSTEM_PROMPT_SHA256 = "75a7876a35fb0ebc45235a2d07b0a9971415c950273c79beab1e946c966c302e"
 READER_LOOKUP_RULE_SHA256 = "370fac5628a72732327fb5e846db8ed8a3c4beb9186aa9d67c4a8c9656c68f5b"
 READER_RENDERED_SHA256 = {
-    "none": "77a82688ecd95030975f811f524c7f6213b70e5b5a63927db3b6fa02db976d76",
-    "stock": "0484c0c07792ff9d457ecc8751d1fba27a436ead3ac663aaa0960b7387859b7a",
-    "watchlist": "19115a1024cfb8d14f9d75562f57470144967b8f15b78a5400c87115a42c099e",
-    "funds": "11b2fd43cf72ab9cb2cd334f8c071786a82e79a3f4ccedcc61face89460c1a5d",
+    "none": "c5f05705fc8a8b41f09ecf60e11a84887f7b243b5023a37b456aee554a22577b",
+    "stock": "448640cab192d2f82f089ad84dda7b0076b7dbc95343721903ed4f5974225c14",
+    "watchlist": "5f8c6e9589947c1d0aa05e8fd7248ed6724dbd0e209150acbbafd9c826008c1f",
+    "funds": "d274668738557eb8f273a377e76c701d0d1dff056d6d527aae9a41731ff9ff9e",
 }
 
 
@@ -242,22 +244,22 @@ def test_system_prompt_context_lines():
     stock_prompt = system_prompt({"kind": "stock", "symbol": "reliance.ns"}, universe, TODAY, role="reader", predictions=True)
     assert stock_prompt.startswith(SYSTEM_PROMPT)
     assert "The user is asking about RELIANCE (Reliance Industries Ltd)." in stock_prompt
-    assert "Today is 2026-12-09 (IST); the data is end-of-day." in stock_prompt
+    assert "Today is 2026-12-09 (IST); the latest session may be earlier: give the date the tool returned." in stock_prompt
 
     watchlist_prompt = system_prompt({"kind": "watchlist"}, universe, TODAY, role="reader", predictions=True)
     assert watchlist_prompt.startswith(SYSTEM_PROMPT)
     assert "The user is asking about their watchlist: call get_my_watchlist first." in watchlist_prompt
-    assert "Today is 2026-12-09 (IST); the data is end-of-day." in watchlist_prompt
+    assert "Today is 2026-12-09 (IST); the latest session may be earlier: give the date the tool returned." in watchlist_prompt
 
     funds_prompt = system_prompt({"kind": "funds"}, universe, TODAY, role="reader", predictions=True)
     assert funds_prompt.startswith(SYSTEM_PROMPT)
     assert "The user is asking about mutual funds." in funds_prompt
-    assert "Today is 2026-12-09 (IST); the data is end-of-day." in funds_prompt
+    assert "Today is 2026-12-09 (IST); the latest session may be earlier: give the date the tool returned." in funds_prompt
 
     none_prompt = system_prompt(None, universe, TODAY, role="reader", predictions=True)
     assert none_prompt.startswith(SYSTEM_PROMPT)
     assert "The user is asking about" not in none_prompt
-    assert "Today is 2026-12-09 (IST); the data is end-of-day." in none_prompt
+    assert "Today is 2026-12-09 (IST); the latest session may be earlier: give the date the tool returned." in none_prompt
 
 
 @pytest.mark.parametrize("role", ["reader", "writer", "contributor", "admin"])
@@ -383,6 +385,14 @@ def test_prompt_forbids_invented_example_numbers_in_general_answers():
     assert "30" not in text
 
 
+def test_the_only_date_in_the_prompt_is_today():
+    """Found live: an example date in the rules was given as the day of the session ("closed on 9 Dec 2026")."""
+    universe = Universe(stocks=[], fund_codes=[])
+    for market in (IN, US):
+        text = system_prompt(None, universe, TODAY, role="reader", predictions=True, market=market, us_access=True)
+        assert re.findall(r"\d{4}-\d\d-\d\d|\d{1,2} [A-Z][a-z]{2,8} \d{4}", text) == [TODAY.isoformat()]
+
+
 def test_prompt_asks_for_figures_exactly_as_the_tools_return_them():
     """Found live: comparisons and summaries rounded -15.91% to "nearly 16%" / "about 16%" and
     differences like 11.72 to "roughly 12 points"."""
@@ -396,7 +406,7 @@ def test_prompt_asks_for_figures_exactly_as_the_tools_return_them():
 def test_prompt_includes_ux_presentation_and_boundary_rules_without_decimal_rounding():
     text = " ".join(SYSTEM_PROMPT.split())
     assert "Do not announce which tools you are about to call or narrate your plan." in text
-    assert 'Write dates as "9 Dec 2026", not ISO format.' in text
+    assert "Write dates exactly as the tools give them." in text
     assert 'When a value is missing, say "not available", never "null" or "None".' in text
     assert "Do not explain a move with causes the tools did not return." in text
     assert "End with the last fact; do not offer follow-ups or ask what the reader wants next." in text
@@ -662,6 +672,30 @@ def test_a_price_no_lookup_returned_is_asked_for_again(ctx, symbol, found):
     assert ("error" not in json.loads(out["messages"][2].content)) is found
     assert out["messages"][-1].content == refusal
     assert fake.calls[2].messages[-1].content == RETRY_FIGURE_INSTRUCTION
+
+
+def test_the_model_reads_dates_as_an_answer_writes_them(ctx):
+    """Found live: told only how to write dates, it gave the example's date or "D Jan 1 2027"."""
+    lookup = AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="c1")])
+    fake = ScriptedChatModel([lookup, AIMessage(content=""), AIMessage(content="Done.")])
+    out = build_graph(fake, make_tools(ctx)).invoke({"messages": [HumanMessage(content="And Reliance on 2026-12-09?")]})
+    for call in fake.calls[1:]:  # the retry too
+        assert call.messages[0].content == "And Reliance on 2026-12-09?"
+        seen = json.loads(call.messages[2].content)
+        assert seen["as_of"] == seen["date"] == "9 Dec 2026"
+    stored = json.loads(out["messages"][2].content)
+    assert stored["as_of"] == stored["date"] == "2026-12-09"
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ('{"date": "2027-01-01"}', '{"date": "1 Jan 2027"}'),
+    ("from 2026-12-31 to 2027-01-02.", "from 31 Dec 2026 to 2 Jan 2027."),
+    ('"2026-12-31T10:50:00+05:30"', '"2026-12-31T10:50:00+05:30"'),
+    ("https://example.com/2026-12-31/story", "https://example.com/2026-12-31/story"),
+    ("order 2026-13-45, a2026-12-31", "order 2026-13-45, a2026-12-31"),
+])  # fmt: skip
+def test_only_plain_dates_are_rewritten(text, expected):
+    assert with_written_dates(text) == expected
 
 
 def test_an_amount_given_as_a_percentage_is_asked_for_again(ctx):
