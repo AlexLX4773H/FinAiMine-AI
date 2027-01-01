@@ -86,7 +86,7 @@ Download the model on the machine that runs Ollama:
 ollama pull qwen3.5:9b
 ```
 
-To use another model, choose one that supports tool calling and put its name in `OLLAMA_MODEL`.
+This is the only supported model. The service won't start if `OLLAMA_MODEL` names a different one.
 
 > [!WARNING]
 > This service and Ollama use plain HTTP and are meant for a home or office network. Ollama has no login at all. **Never publish port 8000 or Ollama through a tunnel or router port forwarding.** If the dashboard is published over HTTPS (for example via Cloudflare Tunnel at `https://dashboard.example.com`), keep `WORKSPACE_URL` pointing to the internal Data address and add `https://dashboard.example.com` to `UI_ORIGINS`.
@@ -240,13 +240,19 @@ Settings live in `deploy/.env`. After a change, run `docker compose -f deploy/do
 | `FINAIMINE_WAREHOUSE_DIR` | Empty Docker volume | Data's Delta tables on this machine |
 | `FINAIMINE_CONFIG_DIR` | `FinAiMine-shared/config` beside the repositories | Data's config folder on this machine |
 | `OLLAMA_URL` | `http://host.docker.internal:11434` | Where Ollama runs |
-| `OLLAMA_MODEL` | `qwen3.5:9b` | The model to use |
+| `OLLAMA_MODEL` | `qwen3.5:9b` | Leave as is. No other model is supported |
+| `OLLAMA_THINK` | `false` | Lets the model reason before it answers. Slower |
 | `OLLAMA_NUM_CTX` | `16384` | Context size. Lower it if the model runs out of memory |
 | `OLLAMA_KEEP_ALIVE` | `30m` | How long the model stays loaded after an answer |
 | `CHAT_MAX_CONCURRENT_RUNS` | `1` | Answers generated at the same time |
+| `CHAT_MAX_QUEUE` | `8` | Questions that can wait across all users. `0` refuses new ones while an answer is running |
+| `CHAT_IDLE_TIMEOUT_S`, `CHAT_RUN_TIMEOUT_S` | `180`, `600` | Seconds before an answer is stopped: with no progress, and in total |
 | `CHAT_VIEWER_DAILY_LIMIT` | `100` | Questions a `viewer` may ask in a day, India time. `0` means no limit |
 | `CHAT_WARMUP` | `true` | Warms up the model and now also prepares each country's cached market data in the background before the first question |
+| `DELIVERY_SPIKE_RATIO` | `1.5` | A stock's delivery % counts as a spike at this multiple of its 20-session average. Use the same value in Data |
 | `FINAIMINE_AUTH_MODE` | `session` | Keep this. `dev` signs everyone in as admin |
+
+There is no secret key to set here. Data signs the login cookies, and this service asks Data to check them.
 
 `host.docker.internal` means "the machine Docker runs on". Inside a container, `localhost` means the container itself, so don't use it here.
 
