@@ -104,6 +104,11 @@ class ChatMessageOut(_Strict):
     created_at: str
     elapsed_ms: int | None
     cross_country: bool
+    suggestions: list[str] = Field(default_factory=list)
+
+
+class SuggestionsOut(_Strict):
+    suggestions: list[str]
 
 
 class ChatSessionsOut(_Strict):

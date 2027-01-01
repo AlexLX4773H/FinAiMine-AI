@@ -70,6 +70,7 @@ def test_message_wire_shape_and_ist_offset():
         "created_at",
         "elapsed_ms",
         "cross_country",
+        "suggestions",
     }
     assert wire["id"] == "msg_2"
     assert wire["role"] == "assistant"

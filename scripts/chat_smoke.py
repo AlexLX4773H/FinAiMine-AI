@@ -1074,6 +1074,7 @@ def run_turn(
     tap: ToolTap,
     log: RunLog,
     settings: Settings,
+    suggestions: bool = False,
 ) -> TurnResult:
     """Send one question to a chat, read the stream to its end and check the answer."""
     tap.context = {"q": question.id, "run": run}
@@ -1119,6 +1120,21 @@ def run_turn(
     gates = gate_results(metrics, cold=cold)
     result = TurnResult(question, run, cold, events, calls, metrics, flags, gates, _answer_text(events))
     done = next((data["message"] for name, data in events if name == "done"), None)
+    if suggestions and done and done["status"] == "complete":
+        path = f"/api/chat/sessions/{session_id}"
+        try:
+            response = http.post(f"{path}/messages/{done['id']}/suggestions", json={})
+            response.raise_for_status()
+            items = response.json()["suggestions"]
+            log.write("suggestions", q=question.id, run=run, suggestions=items)
+            if (not isinstance(items, list) or len(items) != 3
+                    or not all(isinstance(q, str) and 0 < len(q.strip()) <= 90 for q in items)
+                    or len({q.strip().casefold() for q in items}) != 3):
+                flags.hard.append("expected three different short suggestions")
+            elif http.get(path).json()["messages"][-1]["suggestions"] != items:
+                flags.hard.append("suggestions changed on reopen")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
+            flags.hard.append(f"suggestion check failed: {type(exc).__name__}")
     log.write(
         "result",
         q=question.id,
@@ -1268,6 +1284,7 @@ def rescore_log(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--suggestions", action="store_true", help="check follow-ups and persistence after each answer")
     parser.add_argument("--only", type=int, help="run question N (a follow-up runs with its chat)")
     parser.add_argument("--repeat", type=int, default=1, help="passes over the question set (default 1)")
     parser.add_argument("--cold", action="store_true", help="unload the model first and run with CHAT_WARMUP=true")
@@ -1343,7 +1360,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             chat_key = question.chat
                         cold_turn = args.cold and run == 1 and index == 0
                         result = run_turn(
-                            http, session_id, question, run=run, cold=cold_turn, tap=tap, log=log, settings=settings
+                            http, session_id, question, run=run, cold=cold_turn, tap=tap, log=log, settings=settings,
+                            suggestions=args.suggestions,
                         )
                         results.append(result)
                         print_result(result)

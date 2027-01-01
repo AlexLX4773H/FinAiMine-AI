@@ -12,7 +12,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic, sleep
@@ -57,6 +57,7 @@ _SCHEMA_STATEMENTS = (
         predictions  INTEGER,
         cross_country INTEGER NOT NULL DEFAULT 0,
         uses_us      INTEGER NOT NULL DEFAULT 0,
+        suggestions_json TEXT NOT NULL DEFAULT '[]',
         UNIQUE (session_id, seq)
     )
     """,
@@ -107,6 +108,7 @@ class MessageRecord:
     predictions: bool | None = None  # whether the account could see predictions; None before it was recorded
     cross_country: bool = False
     uses_us: bool = False
+    suggestions: list[str] = field(default_factory=list)
 
 
 class BadCursor(ValueError):
@@ -190,6 +192,7 @@ def _row_to_message(row: tuple[Any, ...]) -> MessageRecord:
         predictions=None if row[11] is None else bool(row[11]),
         cross_country=bool(row[12]),
         uses_us=bool(row[13]),
+        suggestions=json.loads(row[14]),
     )
 
 
@@ -211,6 +214,7 @@ class ChatStore:
                     "predictions": "INTEGER",
                     "cross_country": "INTEGER NOT NULL DEFAULT 0",
                     "uses_us": "INTEGER NOT NULL DEFAULT 0",
+                    "suggestions_json": "TEXT NOT NULL DEFAULT '[]'",
                 }),
             ):
                 columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -222,7 +226,7 @@ class ChatStore:
                 "ON chat_sessions (username, market, updated_at DESC, id DESC)"
             )
             conn.execute("DROP INDEX IF EXISTS idx_chat_sessions_user_updated")
-            conn.execute("PRAGMA user_version = 2")
+            conn.execute("PRAGMA user_version = 3")
 
     def _enable_wal(self) -> None:
         # SQLite can skip the busy handler when concurrent startup attempts switch journal mode.
@@ -428,7 +432,7 @@ class ChatStore:
             rows = conn.execute(
                 "SELECT m.id, m.session_id, m.seq, m.role, m.text, m.status, "
                 "m.steps_json, m.sources_json, m.context_json, m.created_at, m.elapsed_ms, m.predictions, "
-                "m.cross_country, m.uses_us "
+                "m.cross_country, m.uses_us, m.suggestions_json "
                 "FROM chat_messages m "
                 "JOIN chat_sessions s ON s.id = m.session_id "
                 "WHERE m.session_id = ? AND s.username = ? "
@@ -436,6 +440,20 @@ class ChatStore:
                 (session_id, username),
             ).fetchall()
         return [_row_to_message(row) for row in rows]
+
+    def save_suggestions(self, username: str, session_id: str, message_id: str, questions: list[str]) -> bool:
+        """Attach once, only while this is still the owner's latest completed answer."""
+        with self._write() as conn:
+            return conn.execute(
+                """
+                UPDATE chat_messages SET suggestions_json = ?
+                WHERE id = ? AND session_id = ? AND role = 'assistant' AND status = 'complete'
+                  AND suggestions_json = '[]'
+                  AND session_id IN (SELECT id FROM chat_sessions WHERE username = ?)
+                  AND seq = (SELECT MAX(seq) FROM chat_messages WHERE session_id = ?)
+                """,
+                (_dump_json(questions), message_id, session_id, username, session_id),
+            ).rowcount == 1
 
     def set_title_if_default(self, username: str, session_id: str, title: str) -> bool:
         """Set the session title only if it is still ``DEFAULT_TITLE``, leaving ``updated_at`` unchanged."""

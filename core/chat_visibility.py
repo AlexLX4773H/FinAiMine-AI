@@ -3,12 +3,14 @@
 Nothing is deleted: the answers come back if they are turned on again.
 """
 
+import re
 from collections.abc import Sequence
 from dataclasses import replace
 
 from core.chat_store import MessageRecord
 from core.markets import MARKETS
 
+PREDICTION_WORDS = re.compile(r"\b(model|guess|guesses|predictions?|accuracy|outlook|forecast)\b", re.I)
 PREDICTION_TOOL = "get_predictions"
 PREDICTION_SOURCES = frozenset(
     market.db_prefix + table
@@ -49,10 +51,14 @@ def prediction_answer_ids(messages: Sequence[MessageRecord]) -> set[str]:
 def without_predictions(messages: Sequence[MessageRecord]) -> list[MessageRecord]:
     """The chat with those answers replaced by a short note, their steps and sources removed."""
     hidden = prediction_answer_ids(messages)
-    return [
-        replace(msg, text=HIDDEN_ANSWER_TEXT, steps=[], sources=[]) if msg.id in hidden else msg
-        for msg in messages
-    ]
+    visible = []
+    for msg in messages:
+        if msg.id in hidden:
+            msg = replace(msg, text=HIDDEN_ANSWER_TEXT, steps=[], sources=[], suggestions=[])
+        elif any(PREDICTION_WORDS.search(q) for q in msg.suggestions):
+            msg = replace(msg, suggestions=[])
+        visible.append(msg)
+    return visible
 
 
 def without_us(messages: Sequence[MessageRecord]) -> list[MessageRecord]:
@@ -63,7 +69,7 @@ def without_us(messages: Sequence[MessageRecord]) -> list[MessageRecord]:
     it reads the steps and sources that this removes.
     """
     return [
-        replace(msg, text=HIDDEN_US_ANSWER_TEXT, steps=[], sources=[], cross_country=False)
+        replace(msg, text=HIDDEN_US_ANSWER_TEXT, steps=[], sources=[], suggestions=[], cross_country=False)
         if msg.role == "assistant" and msg.uses_us
         else msg
         for msg in messages

@@ -42,4 +42,5 @@ def message_wire(record: MessageRecord) -> dict[str, Any]:
         "created_at": format_ist(record.created_at),
         "elapsed_ms": record.elapsed_ms,
         "cross_country": record.cross_country,
+        "suggestions": list(record.suggestions),
     }

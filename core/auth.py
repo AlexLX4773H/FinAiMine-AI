@@ -22,7 +22,7 @@ UI_SESSION_COOKIE = "finaimine_ui_session"
 WORKSPACE_SESSION_COOKIE = "finaimine_session"
 SESSION_COOKIE = UI_SESSION_COOKIE
 SESSION_SCOPE_HEADER = "X-FinAiMine-Session-Scope"
-Role = Literal["viewer", "reader", "writer", "contributor", "admin"]
+Role = Literal["viewer", "reader", "reader_plus", "writer", "contributor", "admin"]
 ROLES = frozenset(get_args(Role))
 # The workspace cookie is a Starlette SessionMiddleware token: base64 data, then itsdangerous's
 # ".timestamp.signature". Anything else is rejected before it can reach an outgoing header.
@@ -83,7 +83,7 @@ class SessionChecker:
         self._cache: dict[str, tuple[float, User | None]] = {}
         self._lock = threading.Lock()
 
-    def check(self, cookie: str | None) -> User | None:
+    def check(self, cookie: str | None, *, fresh: bool = False) -> User | None:
         """Return the signed-in user, or None when there is no valid session.
 
         Raises WorkspaceUnavailable when the workspace gives any other answer.
@@ -94,7 +94,7 @@ class SessionChecker:
 
         with self._lock:
             entry = self._cache.get(key)
-            if entry is not None and entry[0] > self._clock():
+            if not fresh and entry is not None and entry[0] > self._clock():
                 return entry[1]
 
         user = self._ask_workspace(cookie)

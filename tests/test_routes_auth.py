@@ -12,7 +12,7 @@ UI_ORIGIN = "http://casaos.local:5173"
 FOREIGN_ORIGIN = "http://evil.example"
 WORKSPACE = "http://workspace.test:8090"
 
-PATH_PARAMS = {"symbol": "RELIANCE", "ticker": "RELIANCE", "code": "120716", "key": "prefs", "session_id": "abc"}
+PATH_PARAMS = {"symbol": "RELIANCE", "ticker": "RELIANCE", "code": "120716", "key": "prefs", "session_id": "abc", "message_id": "xyz"}
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -115,6 +115,7 @@ def test_every_api_route_requires_sign_in(session_client, client):
         ("PATCH", "/api/chat/sessions/{session_id}"),
         ("DELETE", "/api/chat/sessions/{session_id}"),
         ("POST", "/api/chat/sessions/{session_id}/messages"),
+        ("POST", "/api/chat/sessions/{session_id}/messages/{message_id}/suggestions"),
     } <= documented
     assert not any(path in ("/api/chat", "/api/stocks/{ticker}/chat") for _, path in documented)
 
@@ -156,6 +157,7 @@ JSON_WRITES = [
     ("PATCH", "/api/chat/sessions/abc", b'{"title": "Renamed"}'),
     ("DELETE", "/api/chat/sessions/abc", b"{}"),
     ("POST", "/api/chat/sessions/abc/messages", b'{"text": "hi"}'),
+    ("POST", "/api/chat/sessions/abc/messages/xyz/suggestions", b'{}'),
 ]
 GOOD = {"Cookie": "finaimine_ui_session=good"}
 
@@ -213,6 +215,7 @@ def test_write_with_stale_expected_user_is_412(session_client, method, path, bod
         ("PATCH", "/api/chat/sessions/abc", b'{"title": "Renamed"}', 404),
         ("DELETE", "/api/chat/sessions/abc", b"{}", 404),
         ("POST", "/api/chat/sessions/abc/messages", b'{"text": "hi"}', 404),
+        ("POST", "/api/chat/sessions/abc/messages/xyz/suggestions", b'{}', 404),
     ],
 )
 def test_json_write_from_the_ui_origin_is_served(session_client, method, path, body, expected_status):
@@ -267,6 +270,7 @@ def test_proxied_chat_and_state_writes_check_preserved_browser_origin(wh_root, c
         ("PATCH", "/api/chat/sessions/abc", b'{"title": "Renamed"}', 404),
         ("DELETE", "/api/chat/sessions/abc", b"{}", 404),
         ("POST", "/api/chat/sessions/abc/messages", b'{"text": "hi"}', 404),
+        ("POST", "/api/chat/sessions/abc/messages/xyz/suggestions", b'{}', 404),
     ]:
         base_headers = {**GOOD, "Content-Type": "application/json", "Host": ai_lan_host}
         allowed = write(lan_client, method, path, body, {**base_headers, "Origin": ui_lan_origin})

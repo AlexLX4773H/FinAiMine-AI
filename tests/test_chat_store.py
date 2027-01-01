@@ -56,7 +56,7 @@ def test_schema_version_and_wal(tmp_path):
         indexes = [r[1] for r in conn.execute("PRAGMA index_list('chat_sessions')").fetchall()]
 
     assert journal_mode.lower() == "wal"
-    assert user_version == 2
+    assert user_version == 3
     assert any("chat_sessions" in name or "user" in name for name in indexes)
 
 
@@ -403,9 +403,9 @@ def test_version_one_migrates_without_changing_old_content(tmp_path):
     assert store.messages("alice", "legacy")[0].cross_country is False
     assert store.messages("alice", "legacy")[0].uses_us is False
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (3,)
         assert conn.execute("SELECT * FROM chat_sessions WHERE id = 'legacy'").fetchone() == (*session, "IN")
-        assert conn.execute("SELECT * FROM chat_messages").fetchone() == (*message, 0, 0)
+        assert conn.execute("SELECT * FROM chat_messages").fetchone() == (*message, 0, 0, "[]")
 
 
 def test_market_paging_filters_before_limit_and_uses_index(tmp_path):

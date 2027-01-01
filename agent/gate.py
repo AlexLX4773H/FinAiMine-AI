@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Coroutine
 from typing import Literal
 
 _TicketState = Literal["waiting", "admitted", "released"]
@@ -57,12 +57,27 @@ class RunGate:
         self._waiting: deque[Ticket] = deque()
         self._sessions: set[str] = set()
         self._waiters = 0
+        self._suggestion: asyncio.Task[list[str]] | None = None
         self._notify_task: asyncio.Task[None] | None = None
 
     @property
     def busy(self) -> bool:
         """Whether a turn is running or waiting."""
         return bool(self._active or self._waiting)
+
+    async def suggest_if_idle(self, work: Callable[[], Coroutine[None, None, list[str]]]) -> list[str]:
+        """Reserve no ticket. Only one background request, including its cache check, can run."""
+        if self.busy or self._suggestion is not None:
+            return []
+        task = self._suggestion = asyncio.create_task(work())
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            return []  # A real turn joined, including before work even started.
+        finally:
+            self._suggestion = None
 
     def claim_session(self, session_id: str) -> bool:
         """Claim exclusive execution rights for ``session_id``; return ``False`` if already busy."""
@@ -77,6 +92,8 @@ class RunGate:
 
     def try_join(self) -> Ticket | None:
         """Admit immediately if capacity allows, enqueue if space remains, or return ``None``."""
+        if self._suggestion is not None and not self._suggestion.cancelling():
+            self._suggestion.cancel()
         if not self._waiting and len(self._active) < self._max_concurrent:
             ticket = Ticket(self, "admitted")
             self._active.add(ticket)

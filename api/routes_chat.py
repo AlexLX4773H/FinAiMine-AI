@@ -18,6 +18,7 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 from agent.gate import RunGate, Ticket
 from agent.llm import model_status
 from agent.runner import ChatEvent, TurnRequest, TurnRunner
+from agent.suggestions import choose, generate, topic_for
 from api.chat_schemas import (
     ChatContextIn,
     ChatSessionDetailOut,
@@ -29,6 +30,7 @@ from api.chat_schemas import (
     RenameSessionIn,
     SendMessageIn,
     StockContext,
+    SuggestionsOut,
 )
 from api.deps import (
     current_user,
@@ -41,9 +43,9 @@ from api.deps import (
     require_json_write,
 )
 from config.settings import Settings
-from core.auth import UI_SESSION_COOKIE, User
+from core.auth import UI_SESSION_COOKIE, User, WorkspaceUnavailable
 from core.chat_store import BadCursor, ChatStore, SessionRecord
-from core.chat_visibility import without_predictions, without_us
+from core.chat_visibility import prediction_answer_ids, without_predictions, without_us
 from core.chat_wire import message_wire, session_wire
 from core.markets import MarketId
 from core.universe import Universe
@@ -177,6 +179,58 @@ def delete_session(session_id: str, user: CurrentUser, store: Store) -> Response
     if not store.delete_session(user.username, session_id):
         raise HTTPException(404, NO_SUCH_CHAT)
     return Response(status_code=204)
+
+
+@router.post(
+    "/sessions/{session_id}/messages/{message_id}/suggestions",
+    response_model=SuggestionsOut,
+    dependencies=json_write,
+)
+async def suggest_questions(
+    request: Request,
+    session_id: str,
+    message_id: str,
+    user: CurrentUser,
+    store: Store,
+    universe_of: UniverseOf,
+    settings: Annotated[Settings, Depends(get_settings)],
+    client: Annotated[httpx.AsyncClient, Depends(get_ollama_client)],
+    gate: Annotated[RunGate, Depends(get_run_gate)],
+) -> dict:
+    session = await run_in_threadpool(_own_session, store, user, session_id)
+
+    async def suggest() -> list[str]:
+        messages = await asyncio.to_thread(store.messages, user.username, session_id)
+        if len(messages) < 2:
+            return []
+        question, answer = messages[-2:]
+        if (answer.id != message_id or question.role != "user" or answer.role != "assistant"
+                or answer.status != "complete" or not answer.text.strip()):
+            return []
+        if (answer.uses_us and not user.us_access
+                or not user.predictions and answer.id in prediction_answer_ids(messages)):
+            return []
+        if answer.suggestions:
+            return answer.suggestions if user.predictions else without_predictions(messages)[-1].suggestions
+        topic = await asyncio.to_thread(topic_for, session.market, user, question, answer, universe_of)
+        raw = await generate(client, settings, topic, question.text, answer.text)
+        questions = choose(topic, raw, [m.text for m in messages if m.role == "user"])
+        if settings.auth_mode == "session":
+            try:
+                checked = await asyncio.to_thread(
+                    request.app.state.session_checker.check, request.cookies.get(UI_SESSION_COOKIE), fresh=True
+                )
+            except WorkspaceUnavailable:
+                return []
+            if checked != user:
+                return []
+        if questions and await asyncio.to_thread(
+            store.save_suggestions, user.username, session_id, message_id, questions
+        ):
+            return questions
+        return []
+
+    return {"suggestions": await gate.suggest_if_idle(suggest)}
 
 
 # ---- the streamed turn -----------------------------------------------------------------
