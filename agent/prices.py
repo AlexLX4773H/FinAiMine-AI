@@ -1,13 +1,15 @@
 """Finds prices and percentages in an answer that no lookup of the same turn returned: the small local model makes some up.
 
 A price counts as looked up when its number is in a successful result of this turn. A failed lookup, another
-stock's figures, the wiki or the watchlist therefore never vouch for one. The same check decides what is
+stock's figures, the wiki or the watchlist therefore never vouch for one. How far a price is from another figure
+("trading ₹74.30 below its average") must be the difference of two looked-up figures. The same check decides what is
 streamed (``agent.runner``) and which reply is accepted (``agent.graph``).
 
 A percentage is checked where it describes a move ("down 0.3%"), once something was looked up. It must be one of the
 percentages of the results, or follow from figures in the same sentence. The model wrote a fall of ₹0.30 as 0.3%.
 """
 
+from bisect import bisect_left
 from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import combinations
@@ -71,6 +73,18 @@ _RATE = re.compile(
     re.IGNORECASE,
 )
 _IMAGINED = re.compile(r"\b(?:suppose|imagine|assum(?:e|ing)|for\s+example|e\.g\.|let['’]?s\s+say|say,|if\b)", re.IGNORECASE)
+# What makes an amount the distance to another figure: "₹74.30 below its average", "below its average by ₹74.30".
+_DISTANCE_AFTER = re.compile(
+    r"(?:\W{0,3}\([^()\n]{1,40}\))?\W{1,4}"
+    r"(?:above|below|higher|lower|more|less|over|under|away|ahead|behind|short|off)\b",
+    re.IGNORECASE,
+)
+_DISTANCE_BEFORE = re.compile(
+    r"\b(?:by|(?:premium|discount|gap|distance)(?:\s+(?:of|is|was))?)\W{1,6}"
+    rf"(?:(?:about|approximately|around|roughly|nearly|only|just)\W{{1,4}})?{_CURRENCY}?\s?$",
+    re.IGNORECASE,
+)
+_AT = re.compile(rf"\bat\W{{1,4}}(?:{_CURRENCY}\s?)?$", re.IGNORECASE)
 _MAY_BECOME = re.compile(
     r"\b(?:closed|closing|(?:last|previous)\s+close|settled|trad(?:ed|ing)|quoted|priced?|worth|valued|equivalent"
     rf"|(?:exchange|conversion)\s+rate)\b|{_CURRENCY}|^\s*\|.*\d",
@@ -201,17 +215,31 @@ def _is_imagined(sentence: str, start: int, figure: str) -> bool:
     return False
 
 
-def _stated(sentence: str, looked_up: bool) -> Iterable[tuple[int, str]]:
-    """Where ``sentence`` gives a price, and the price as it is written."""
+def _stated(sentence: str, looked_up: bool) -> Iterable[re.Match[str]]:
+    """Where ``sentence`` gives a price. The last group that matched is the price as it is written."""
     for pattern in (_TRADED, _PRICE_IS, _WORTH, _RATE):
         for match in pattern.finditer(sentence):
             if pattern is not _WORTH or not _NOT_ONE_SHARE.search(sentence, 0, match.end()):
-                yield match.start(), next(group for group in match.groups() if group)
+                yield match
     if (match := _LABELLED.search(sentence)) and not _WORKED_OUT.search(match[1]):
-        yield match.start(), match[2]
+        yield match
     if not looked_up:
-        for match in _CELL.finditer(sentence):
-            yield match.start(), match[1]
+        yield from _CELL.finditer(sentence)
+
+
+def _is_distance(price: re.Match[str], known: Iterable[float], prices: Iterable[float]) -> bool:
+    """True when what reads as a price is how far a looked-up figure is from another one, and the sum is right."""
+    sentence, (start, end) = price.string, price.span(price.lastindex)
+    if _AT.search(sentence, 0, start) or not (_DISTANCE_AFTER.match(sentence, end) or _DISTANCE_BEFORE.search(sentence, 0, start)):
+        return False
+    figure = price[price.lastindex]
+    distance, others = float(figure.replace(",", "")), sorted(prices)
+    for number in known:
+        for target in (number - distance, number + distance):
+            place = bisect_left(others, target)
+            if any(_is_known(figure, [abs(number - other)]) for other in others[max(place - 1, 0) : place + 1]):
+                return True
+    return False
 
 
 def _is_worked_out(sentence: str, figure: str) -> bool:
@@ -266,8 +294,10 @@ def states_unknown_figure(text: str, question: str, known: Figures) -> bool:
     prices, percents = known.numbers | asked, known.percents | asked
     return any(
         any(
-            not _is_known(figure, prices) and not _is_imagined(sentence, start, figure)
-            for start, figure in _stated(sentence, bool(known.numbers))
+            not _is_known(price[price.lastindex], prices)
+            and not _is_imagined(sentence, price.start(), price[price.lastindex])
+            and not _is_distance(price, known.numbers, prices)
+            for price in _stated(sentence, bool(known.numbers))
         )
         or (bool(known.numbers) and _states_wrong_percent(sentence, percents, known))
         for sentence in SENTENCE_END.split(text)
