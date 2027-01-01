@@ -982,3 +982,51 @@ def test_stored_market_reaches_runner_and_internal_flag_stays_private(chat, app,
     detail = chat.get(f"/api/chat/sessions/{us['id']}")
     assert detail.json()["messages"][-1] == done
     assert "uses_us" not in detail.text
+
+
+def test_a_viewer_gets_a_daily_number_of_questions_and_other_roles_any_number(tmp_path, wh_root, config_root, models):
+    app = build_app(tmp_path, wh_root, config_root, models, auth="session", CHAT_VIEWER_DAILY_LIMIT="2",
+                    CHAT_MAX_QUEUE="0")
+    client = TestClient(app)
+
+    def ask(name: str, sid: str):
+        return client.post(f"/api/chat/sessions/{sid}/messages", json={"text": "hi"}, headers=as_user(name))
+
+    def new_chat(name: str) -> str:
+        return client.post("/api/chat/sessions", json={}, headers=as_user(name)).json()["id"]
+
+    first, second = new_chat("viewer"), new_chat("viewer")
+    assert [ask("viewer", first).status_code, ask("viewer", second).status_code] == [200, 200]
+    for _ in range(2):  # 429 again, never 409: the refusal gives the chat and the only place back
+        refused = ask("viewer", first)
+        assert refused.status_code == 429
+        assert refused.json() == {"detail": "You've asked today's 2 questions. You can ask again after midnight, India time."}
+    assert len(client.get(f"/api/chat/sessions/{first}", headers=as_user("viewer")).json()["messages"]) == 2
+
+    alice = new_chat("alice")
+    assert [ask("alice", alice).status_code for _ in range(3)] == [200, 200, 200]
+
+
+def test_a_refused_question_does_not_count(tmp_path, wh_root, config_root, models):
+    app = build_app(tmp_path, wh_root, config_root, models, auth="session", CHAT_VIEWER_DAILY_LIMIT="1",
+                    CHAT_MAX_QUEUE="0")
+    client = TestClient(app)
+    viewer = as_user("viewer")
+    sid = client.post("/api/chat/sessions", json={}, headers=viewer).json()["id"]
+    url = f"/api/chat/sessions/{sid}/messages"
+
+    held = app.state.run_gate.try_join()
+    assert client.post(url, json={"text": "hi"}, headers=viewer).json() == FULL
+    held.release()
+    assert app.state.run_gate.claim_session(sid)
+    assert client.post(url, json={"text": "hi"}, headers=viewer).json() == BUSY
+    app.state.run_gate.release_session(sid)
+    assert client.post(url, json={"text": "hi"}, headers=viewer).status_code == 200
+
+
+def test_zero_means_no_daily_limit(tmp_path, wh_root, config_root, models):
+    client = TestClient(build_app(tmp_path, wh_root, config_root, models, auth="session", CHAT_VIEWER_DAILY_LIMIT="0"))
+    viewer = as_user("viewer")
+    sid = client.post("/api/chat/sessions", json={}, headers=viewer).json()["id"]
+    for _ in range(3):
+        assert client.post(f"/api/chat/sessions/{sid}/messages", json={"text": "hi"}, headers=viewer).status_code == 200

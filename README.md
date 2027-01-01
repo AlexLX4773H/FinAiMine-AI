@@ -66,6 +66,7 @@ flowchart LR
 - **Data checks every sign-in**, so there are no separate accounts here. Roles (`viewer` < `reader` < `reader_plus` < `writer` < `contributor` < `admin`) and the `predictions` flag from `/ui/whoami` are enforced by this service on both HTTP routes and assistant tools. Every `viewer` (including self-registered accounts) keeps the dashboard assistant; `viewer` accounts cannot access the Wiki or workspace assistant. When predictions are turned off for an account, its older answers that used them are hidden too, and come back if predictions are turned on again.
 - **Chats are private to each user** and are saved in a Docker volume.
 - **Questions queue up.** One answer runs at a time by default, so a small GPU isn't overloaded. The account's access is checked again when a waiting question starts.
+- **Viewers have a daily limit.** A `viewer` can ask 100 questions a day, counted from midnight India time. Stopped and failed answers count; a question refused because the assistant is busy doesn't. Other roles have no limit.
 - **Next questions are optional.** After an answer finishes, the dashboard can request three follow-ups with a JSON POST to `/api/chat/sessions/{id}/messages/{message_id}/suggestions`. They are saved with the answer. A new question anywhere cancels generation, and busy, stopped or failed turns return an empty list. Use `python scripts/chat_smoke.py --suggestions` to check follow-ups and reopening in the smoke test.
 - **Prices are checked.** An answer that states a price, a converted amount or an exchange rate which no lookup for that question returned is refused, and the model is asked again. If part of it was already on the screen, a `rewrite` event replaces it.
 
@@ -243,6 +244,7 @@ Settings live in `deploy/.env`. After a change, run `docker compose -f deploy/do
 | `OLLAMA_NUM_CTX` | `16384` | Context size. Lower it if the model runs out of memory |
 | `OLLAMA_KEEP_ALIVE` | `30m` | How long the model stays loaded after an answer |
 | `CHAT_MAX_CONCURRENT_RUNS` | `1` | Answers generated at the same time |
+| `CHAT_VIEWER_DAILY_LIMIT` | `100` | Questions a `viewer` may ask in a day, India time. `0` means no limit |
 | `CHAT_WARMUP` | `true` | Warms up the model and now also prepares each country's cached market data in the background before the first question |
 | `FINAIMINE_AUTH_MODE` | `session` | Keep this. `dev` signs everyone in as admin |
 

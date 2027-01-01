@@ -19,7 +19,7 @@ from time import monotonic, sleep
 from typing import Any, Literal
 from uuid import uuid4
 
-from core.markets import MarketId
+from core.markets import IN, MarketId
 
 ChatContext = dict
 
@@ -59,6 +59,13 @@ _SCHEMA_STATEMENTS = (
         uses_us      INTEGER NOT NULL DEFAULT 0,
         suggestions_json TEXT NOT NULL DEFAULT '[]',
         UNIQUE (session_id, seq)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS chat_daily_questions (
+        username TEXT PRIMARY KEY,
+        day      TEXT NOT NULL,
+        asked    INTEGER NOT NULL
     )
     """,
 )
@@ -226,7 +233,7 @@ class ChatStore:
                 "ON chat_sessions (username, market, updated_at DESC, id DESC)"
             )
             conn.execute("DROP INDEX IF EXISTS idx_chat_sessions_user_updated")
-            conn.execute("PRAGMA user_version = 3")
+            conn.execute("PRAGMA user_version = 4")
 
     def _enable_wal(self) -> None:
         # SQLite can skip the busy handler when concurrent startup attempts switch journal mode.
@@ -336,6 +343,22 @@ class ChatStore:
             cur = conn.execute(
                 "DELETE FROM chat_sessions WHERE id = ? AND username = ?",
                 (session_id, username),
+            )
+            return cur.rowcount > 0
+
+    def take_question(self, username: str, limit: int) -> bool:
+        """Count one question for ``username`` today (India time); ``False``, uncounted, once ``limit`` is reached.
+
+        Kept apart from the messages, so deleting a chat doesn't give its questions back.
+        """
+        day = _to_utc(self._clock()).astimezone(IN.tz).date().isoformat()
+        with self._write() as conn:
+            cur = conn.execute(
+                "INSERT INTO chat_daily_questions (username, day, asked) VALUES (?, ?, 1) "
+                "ON CONFLICT (username) DO UPDATE SET "
+                "asked = CASE WHEN day = excluded.day THEN asked + 1 ELSE 1 END, day = excluded.day "
+                "WHERE day <> excluded.day OR asked < ?",
+                (username, day, limit),
             )
             return cur.rowcount > 0
 

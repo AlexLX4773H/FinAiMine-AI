@@ -212,6 +212,7 @@ def test_deploy_env_example_keys_and_defaults():
     assert env["CHAT_RUN_TIMEOUT_S"] == "600"
     assert env["CHAT_MAX_CONCURRENT_RUNS"] == "1"
     assert env["CHAT_MAX_QUEUE"] == "8"
+    assert env["CHAT_VIEWER_DAILY_LIMIT"] == "100"
     assert env["CHAT_WARMUP"] == "true"
     assert env["OPENAI_API_KEY"] == ""
     assert env["OPENAI_MODEL"] == ""

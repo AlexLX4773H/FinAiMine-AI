@@ -48,7 +48,7 @@ from core.chat_store import BadCursor, ChatStore, SessionRecord
 from core.chat_visibility import prediction_answer_ids, without_predictions, without_us
 from core.chat_wire import message_wire, session_wire
 from core.markets import MarketId
-from core.messages import ASSISTANT_BUSY, US_ACCESS_DENIED
+from core.messages import ASSISTANT_BUSY, DAILY_LIMIT_REACHED, US_ACCESS_DENIED
 from core.universe import Universe
 
 logger = logging.getLogger(__name__)
@@ -286,12 +286,14 @@ async def begin_turn(
     store: Store,
     gate: Annotated[RunGate, Depends(get_run_gate)],
     universe_of: UniverseOf,
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> AsyncIterator[PendingTurn]:
     """Every pre-stream check, in order, so a refusal is a plain JSON error and no stream byte was sent.
 
     Sign-in, the JSON/Origin rule and the body are checked before this runs (route dependencies and
     FastAPI's own body validation). Then come ownership and market access (404), context (422),
-    the chat's claim (409), and a place in the run queue (429, giving the claim back).
+    the chat's claim (409), a place in the run queue (429, giving the claim back), and last a Viewer's
+    daily number of questions (429, giving both back), so a question refused earlier doesn't count.
     """
     record = await run_in_threadpool(_own_session, store, user, session_id)
     context = await run_in_threadpool(_checked_context, body.context, record.market, universe_of)
@@ -316,7 +318,10 @@ async def begin_turn(
             us_access=user.us_access,
         ),
     )
+    limit = settings.chat_viewer_daily_limit if user.role == "viewer" else 0
     try:
+        if limit and not await run_in_threadpool(store.take_question, user.username, limit):
+            raise HTTPException(429, DAILY_LIMIT_REACHED.format(limit=limit))
         yield turn
     finally:
         await turn.finish()
@@ -329,7 +334,7 @@ async def begin_turn(
     responses={
         404: {"description": NO_SUCH_CHAT},
         409: {"description": CHAT_BUSY},
-        429: {"description": ASSISTANT_BUSY},
+        429: {"description": f"{ASSISTANT_BUSY} Or: {DAILY_LIMIT_REACHED}"},
     },
 )
 async def send_message(
