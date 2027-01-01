@@ -124,6 +124,7 @@ def test_chat_defaults():
     assert settings.chat_run_timeout_s == 600
     assert settings.chat_max_concurrent_runs == 1
     assert settings.chat_max_queue == 8
+    assert settings.chat_viewer_daily_limit == 100
     assert settings.chat_warmup is True
     assert settings.openai_api_key == ""
     assert settings.openai_model == ""
@@ -159,6 +160,8 @@ def test_openai_key_is_read_but_unused():
         ("CHAT_MAX_CONCURRENT_RUNS", "1.5"),
         ("CHAT_MAX_QUEUE", "-1"),
         ("CHAT_MAX_QUEUE", "abc"),
+        ("CHAT_VIEWER_DAILY_LIMIT", "-1"),
+        ("CHAT_VIEWER_DAILY_LIMIT", "abc"),
         ("CHAT_RUN_TIMEOUT_S", "abc"),
         ("CHAT_RUN_TIMEOUT_S", "0"),
         ("CHAT_RUN_TIMEOUT_S", "nan"),

@@ -44,6 +44,7 @@ class Settings:
     chat_run_timeout_s: float
     chat_max_concurrent_runs: int
     chat_max_queue: int
+    chat_viewer_daily_limit: int  # questions a Viewer may ask in a day; 0 = no limit
     chat_warmup: bool
     openai_api_key: str = field(repr=False)
     openai_model: str
@@ -176,6 +177,9 @@ def load_settings(env: Mapping[str, str] = os.environ) -> Settings:
             env.get("CHAT_MAX_CONCURRENT_RUNS", "1"), "CHAT_MAX_CONCURRENT_RUNS"
         ),
         chat_max_queue=_parse_positive_int(env.get("CHAT_MAX_QUEUE", "8"), "CHAT_MAX_QUEUE", allow_zero=True),
+        chat_viewer_daily_limit=_parse_positive_int(
+            env.get("CHAT_VIEWER_DAILY_LIMIT", "100"), "CHAT_VIEWER_DAILY_LIMIT", allow_zero=True
+        ),
         chat_warmup=_parse_bool(env.get("CHAT_WARMUP", "true"), "CHAT_WARMUP"),
         openai_api_key=env.get("OPENAI_API_KEY", ""),
         openai_model=env.get("OPENAI_MODEL", ""),

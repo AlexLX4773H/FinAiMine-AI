@@ -56,7 +56,7 @@ def test_schema_version_and_wal(tmp_path):
         indexes = [r[1] for r in conn.execute("PRAGMA index_list('chat_sessions')").fetchall()]
 
     assert journal_mode.lower() == "wal"
-    assert user_version == 3
+    assert user_version == 4
     assert any("chat_sessions" in name or "user" in name for name in indexes)
 
 
@@ -403,7 +403,7 @@ def test_version_one_migrates_without_changing_old_content(tmp_path):
     assert store.messages("alice", "legacy")[0].cross_country is False
     assert store.messages("alice", "legacy")[0].uses_us is False
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (3,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (4,)
         assert conn.execute("SELECT * FROM chat_sessions WHERE id = 'legacy'").fetchone() == (*session, "IN")
         assert conn.execute("SELECT * FROM chat_messages").fetchone() == (*message, 0, 0, "[]")
 
@@ -432,3 +432,30 @@ def test_market_paging_filters_before_limit_and_uses_index(tmp_path):
         ).fetchall()
     assert any("username=? AND market=?" in row[3] for row in plan)
     assert all("TEMP B-TREE" not in row[3] for row in plan)
+
+
+def test_daily_questions_stop_at_the_limit_and_start_again_at_midnight_in_india(tmp_path):
+    now = datetime(2027, 1, 1, 18, 29, tzinfo=timezone.utc)  # 23:59 in India
+    store = ChatStore(tmp_path / "chat.db", clock=lambda: now)
+
+    assert [store.take_question("alice", 2) for _ in range(3)] == [True, True, False]
+    assert store.take_question("bob", 2)
+    assert not ChatStore(tmp_path / "chat.db", clock=lambda: now).take_question("alice", 2)  # kept over a restart
+
+    now += timedelta(minutes=1)
+    assert [store.take_question("alice", 2) for _ in range(3)] == [True, True, False]
+
+
+def test_deleting_chats_does_not_give_questions_back(tmp_path):
+    store = ChatStore(tmp_path / "chat.db")
+    session = store.create_session("alice", None)
+    assert store.take_question("alice", 1)
+    assert store.delete_session("alice", session.id)
+    assert not store.take_question("alice", 1)
+
+
+def test_concurrent_questions_never_pass_the_daily_limit(tmp_path):
+    store = ChatStore(tmp_path / "chat.db")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        taken = list(pool.map(lambda _: store.take_question("alice", 5), range(20)))
+    assert taken.count(True) == 5
