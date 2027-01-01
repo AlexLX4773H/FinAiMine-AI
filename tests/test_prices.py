@@ -91,6 +91,46 @@ def test_a_price_must_be_in_a_result_of_this_turn(text, unknown):
     assert states_unknown_figure(text, "And Apple?", figures_of("get_stock", TCS)) is unknown
 
 
+AVERAGES = json.dumps({"close": 1230.7, "sma_200": 1305.0, "sma_50": 1196.22, "week_52_high": 1592.3, "week_52_low": 1068.4})
+
+
+@pytest.mark.parametrize("text", [  # said by the model, and refused as a price of ₹74.30
+    "Reliance is trading ₹74.30 below its 200-day average.",
+    "Reliance is trading **₹74.30 below** its 200-day average.",
+    "Reliance is trading **₹74.30** below its 200-day average.",
+    "The stock is trading below its 200-day average by ₹74.30 (₹1,230.70 vs ₹1,305.00).",
+    "It is trading below its average by approximately ₹74.30.",
+    "The stock is trading ₹74.30 (or about 5.69%) below its 200-day average.",
+    "So it is trading ₹162.3 higher than its 52-week low.",
+    "The current price is **₹34.48 above** the 50-day SMA.",
+    "- Premium: ₹34.48 (≈2.88% above the 50-day average)",
+    "It is trading at a premium of ₹34.48 to its 50-day average.",
+    "It is trading about ₹74 below its average.",
+    "It is trading ₹230.70 above the ₹1,000 you paid.",
+])  # fmt: skip
+def test_a_distance_between_two_figures_is_not_a_price(text):
+    assert states_unknown_figure(text, "I paid ₹1,000. Is it above its average?", figures_of("get_stock", AVERAGES)) is False
+
+
+@pytest.mark.parametrize("text", [
+    "Reliance is trading ₹75.30 below its 200-day average.",  # the model's own sum was wrong
+    "The stock is trading ₹75.30 (or about 5.69%) below its 200-day average.",
+    "It is trading below its average by ₹75.30.",
+    "- Premium: ₹35.48",
+    "Reliance closed at ₹74.30.",
+    "Reliance closed at ₹74.30 below its average.",
+    "Reliance is trading at ₹74.30, below its average.",
+    "Reliance is trading ₹74.30 a share.",
+])  # fmt: skip
+def test_a_wrong_distance_or_a_distance_given_as_the_price_is_recognised(text):
+    assert states_unknown_figure(text, "Is it above its average?", figures_of("get_stock", AVERAGES)) is True
+
+
+def test_a_distance_needs_a_lookup():
+    text = "Reliance is trading ₹74.30 below its 200-day average."
+    assert states_unknown_figure(text, "Is ₹1,230.70 below ₹1,305?", Figures()) is True
+
+
 def test_which_results_vouch_for_a_price():
     payload = {"close": 197.57}
     assert figures_of("get_stock", json.dumps(payload)) == Figures(numbers=frozenset({197.57}))
