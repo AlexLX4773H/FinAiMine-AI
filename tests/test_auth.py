@@ -2,8 +2,10 @@ import hashlib
 
 import httpx
 import pytest
+from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
+from api.deps import current_user
 from config.settings import load_settings
 from core.auth import SessionChecker, User, WorkspaceUnavailable
 from main import create_app
@@ -58,6 +60,19 @@ def workspace() -> FakeWorkspace:
     return FakeWorkspace()
 
 
+WHO = "/who"
+
+
+def with_who(app: FastAPI) -> TestClient:
+    """A client for ``app`` plus a route, this file's own, that answers with the signed-in user."""
+
+    @app.get(WHO)
+    def who(user: User = Depends(current_user)) -> dict:
+        return {"username": user.username, "role": user.role, "predictions": user.predictions}
+
+    return TestClient(app)
+
+
 @pytest.fixture
 def checker(workspace) -> SessionChecker:
     return SessionChecker(WORKSPACE, transport=workspace.transport)
@@ -77,12 +92,12 @@ def session_client(wh_root, config_root, tmp_path, checker) -> TestClient:
             "CHAT_WARMUP": "false",
         }
     )
-    return TestClient(create_app(settings, session_checker=checker))
+    return with_who(create_app(settings, session_checker=checker))
 
 
-def test_me_with_good_cookie(session_client):
+def test_user_with_good_cookie(session_client):
     session_client.cookies.set("finaimine_ui_session", "good")
-    resp = session_client.get("/api/me")
+    resp = session_client.get(WHO)
     assert resp.status_code == 200
     assert resp.json() == {"username": "alex", "role": "reader", "predictions": True}
 
@@ -98,9 +113,9 @@ def test_me_with_good_cookie(session_client):
         ("reader-on", {"username": "alex", "role": "reader", "predictions": True}),
     ],
 )
-def test_me_returns_predictions_flag(session_client, cookie, expected):
+def test_user_carries_the_predictions_flag(session_client, cookie, expected):
     session_client.cookies.set("finaimine_ui_session", cookie)
-    resp = session_client.get("/api/me")
+    resp = session_client.get(WHO)
     assert resp.status_code == 200
     assert resp.json() == expected
 
@@ -132,27 +147,27 @@ def test_viewer_predictions_flag_is_preserved_in_cache(workspace):
 
 def test_workspace_cookie_alone_is_rejected_and_ui_cookie_wins_when_both_present(session_client, workspace):
     session_client.cookies.set("finaimine_session", "good")
-    resp = session_client.get("/api/me")
+    resp = session_client.get(WHO)
     assert resp.status_code == 401
     assert workspace.calls == 0
 
     # Invalid UI cookie + valid workspace cookie -> 401 (no permissive fallback).
     session_client.cookies.set("finaimine_ui_session", "bad")
-    assert session_client.get("/api/me").status_code == 401
+    assert session_client.get(WHO).status_code == 401
     assert workspace.calls == 1
     assert workspace.requests[0].headers["cookie"] == "finaimine_ui_session=bad"
 
     # Valid UI cookie + workspace cookie -> authenticates strictly from UI cookie.
     session_client.cookies.set("finaimine_ui_session", "good")
-    ok = session_client.get("/api/me")
+    ok = session_client.get(WHO)
     assert ok.status_code == 200
     assert ok.json() == {"username": "alex", "role": "reader", "predictions": True}
     assert workspace.requests[-1].headers["cookie"] == "finaimine_ui_session=good"
     assert workspace.requests[-1].headers["x-finaimine-session-scope"] == "ui"
 
 
-def test_me_without_cookie_is_401(session_client, workspace):
-    resp = session_client.get("/api/me")
+def test_no_cookie_is_401(session_client, workspace):
+    resp = session_client.get(WHO)
     assert resp.status_code == 401
     assert resp.json() == {"detail": "login required"}
     assert workspace.calls == 0
@@ -160,22 +175,22 @@ def test_me_without_cookie_is_401(session_client, workspace):
 
 def test_bad_cookie_is_401_and_cached(session_client, workspace):
     session_client.cookies.set("finaimine_ui_session", "bad")
-    assert session_client.get("/api/me").status_code == 401
-    assert session_client.get("/api/me").status_code == 401
+    assert session_client.get(WHO).status_code == 401
+    assert session_client.get(WHO).status_code == 401
     assert workspace.calls == 1
 
 
 def test_workspace_down_is_503_and_not_cached(session_client, workspace):
     session_client.cookies.set("finaimine_ui_session", "boom")
     for _ in range(2):
-        resp = session_client.get("/api/me")
+        resp = session_client.get(WHO)
         assert resp.status_code == 503
         assert resp.json() == {"detail": "Can't check your sign-in right now."}
     assert workspace.calls == 2
 
 
-def test_dev_mode_is_admin(client):
-    resp = client.get("/api/me")
+def test_dev_mode_is_admin(settings):
+    resp = with_who(create_app(settings)).get(WHO)
     assert resp.status_code == 200
     assert resp.json() == {"username": "dev", "role": "admin", "predictions": True}
 
@@ -205,7 +220,7 @@ HOSTILE_COOKIE_HEADERS = [
 
 @pytest.mark.parametrize("header", HOSTILE_COOKIE_HEADERS)
 def test_malformed_cookie_is_401_without_asking_the_workspace(session_client, workspace, header):
-    resp = session_client.get("/api/me", headers={"Cookie": header})
+    resp = session_client.get(WHO, headers={"Cookie": header})
     assert resp.status_code == 401
     assert resp.json() == {"detail": "login required"}
     assert workspace.calls == 0
@@ -263,7 +278,7 @@ def test_close_closes_the_client(checker):
 def test_503_cause_is_logged_without_the_cookie(session_client, caplog):
     session_client.cookies.set("finaimine_ui_session", "boom")
     with caplog.at_level("WARNING", logger="api.deps"):
-        assert session_client.get("/api/me").status_code == 503
+        assert session_client.get(WHO).status_code == 503
     assert "workspace answered 500" in caplog.text
     assert "boom" not in caplog.text.replace("workspace answered 500", "")
 
@@ -365,16 +380,16 @@ def test_session_mode_builds_a_checker_when_none_is_injected(wh_root, config_roo
 
 def test_cors_allows_ui_origin_with_credentials(session_client):
     ok = session_client.options(
-        "/api/me", headers={"Origin": UI_ORIGIN, "Access-Control-Request-Method": "GET"}
+        WHO, headers={"Origin": UI_ORIGIN, "Access-Control-Request-Method": "GET"}
     )
     assert ok.headers["access-control-allow-origin"] == UI_ORIGIN
     assert ok.headers["access-control-allow-credentials"] == "true"
 
     evil = session_client.options(
-        "/api/me", headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "GET"}
+        WHO, headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "GET"}
     )
     assert "access-control-allow-origin" not in evil.headers
 
     session_client.cookies.set("finaimine_ui_session", "good")
-    simple = session_client.get("/api/me", headers={"Origin": "http://evil.example"})
+    simple = session_client.get(WHO, headers={"Origin": "http://evil.example"})
     assert "access-control-allow-origin" not in simple.headers

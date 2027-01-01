@@ -9,12 +9,11 @@ Missing is ``None``, never 0.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date
 from types import MappingProxyType
 
 import pandas as pd
 
-from api.schemas import FundDetail, FundNav, FundReturns, FundRow, FundsResponse, NavPoint
+from api.schemas import FundDetail, FundReturns, FundRow, FundsResponse
 from core.calc import (
     cagr_pct,
     dated,
@@ -62,11 +61,6 @@ def _build_fund_frames(frame: pd.DataFrame) -> Mapping[str, pd.DataFrame]:
 def _series(frame: pd.DataFrame | None) -> pd.Series:
     """NAV by ``datetime.date``, ascending; an empty float series when the scheme has no rows."""
     return _empty_series() if frame is None or frame.empty else dated(frame, "nav")
-
-
-def fund_series(wh: Warehouse, code: str) -> pd.Series:
-    """The scheme's NAV by date (``datetime.date``), oldest first, one per date; empty if it has none."""
-    return _series(_fund_frames(wh).get(code))
 
 
 @dataclass(frozen=True)
@@ -137,7 +131,7 @@ def _row(scheme: _Scheme) -> FundRow:
 
 
 def build_funds_response(wh: Warehouse, uni: Universe) -> FundsResponse:
-    """The ``GET /api/funds`` body: enabled schemes sorted by name; ``as_of`` is the latest NAV date among them."""
+    """Enabled schemes sorted by name; ``as_of`` is the latest NAV date among them."""
     frames = _fund_frames(wh)
     schemes = [_scheme(frames, code) for code in uni.fund_codes]
     rows = sorted((_row(x) for x in schemes), key=lambda r: (r.name.casefold(), r.code))
@@ -166,23 +160,4 @@ def build_fund_detail(wh: Warehouse, uni: Universe, code: str) -> FundDetail | N
         ),
         history_start=None if series.empty else series.index[0].isoformat(),
         history_points=len(series),
-    )
-
-
-def build_fund_nav(wh: Warehouse, uni: Universe, code: str, start: date | None, end: date | None) -> FundNav | None:
-    """The scheme's own NAV rows (``start..end`` inclusive, oldest first), or None when it is not an enabled fund.
-
-    ``as_of`` is the scheme's latest NAV date, whatever range was asked for.
-    """
-    if code not in uni.fund_codes:
-        return None
-    series = fund_series(wh, code)
-    window = series[
-        [(start is None or day >= start) and (end is None or day <= end) for day in series.index]
-    ]
-    return FundNav(
-        as_of=_latest_date(series),
-        source=FUNDS_SOURCE,
-        code=code,
-        points=[NavPoint(date=day.isoformat(), nav=_round_nav(nav)) for day, nav in window.items()],
     )

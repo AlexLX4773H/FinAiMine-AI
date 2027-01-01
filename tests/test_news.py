@@ -2,28 +2,20 @@ import base64
 import hashlib
 import json
 import time
+from contextlib import nullcontext
 from datetime import date, timedelta
 
 import pytest
-from fastapi.testclient import TestClient
 
-from api.deps import today_ist
-from config.settings import load_settings
 from core.calc import snippet
 from core import news
 from core.news import NEWS_SOURCE, BadCursor, query_news
 from core.universe import load_universe
 from core.warehouse import Warehouse
-from main import create_app
 from tests.factories import NEWS_SCHEMA, _write
 
 TODAY = date(2026, 12, 9)
 A, B, C, D = (f"https://news.example/{x}" for x in "abcd")
-
-
-class _NobodySignedIn:
-    def check(self, cookie):
-        return None
 
 
 def article(
@@ -81,6 +73,16 @@ def fx(wh_root, config_root):
 
 def b64(text: str) -> str:
     return base64.urlsafe_b64encode(text.encode()).decode()
+
+
+def assert_empty_feed(feed) -> None:
+    assert feed.items == [] and feed.next_cursor is None and feed.as_of is None
+    assert feed.source == "silver_news"
+    summary = feed.summary
+    assert (summary.total, summary.bullish, summary.bearish, summary.neutral) == (0, 0, 0, 0)
+    assert summary.most_covered == [] and summary.sources == []
+    assert len(summary.daily_14) == 14
+    assert all((d.bullish, d.bearish, d.neutral) == (0, 0, 0) for d in summary.daily_14)
 
 
 # ---- the brief's tests -------------------------------------------------------------------
@@ -199,6 +201,7 @@ def test_cursor_is_base64url_json_of_time_and_id(fx):
         "not base64 !!",
         "éé",
         b64("not json"),
+        b64("nope"),
         b64('"just a string"'),
         b64('{"a": 1}'),
         b64("[]"),
@@ -212,44 +215,17 @@ def test_cursor_is_base64url_json_of_time_and_id(fx):
         b64('["9999-12-31T23:59:59+05:30", "id"]'),
     ],
 )
-def test_bad_cursor_is_400(client, cursor):
-    client.app.dependency_overrides[today_ist] = lambda: TODAY
-    response = client.get("/api/news", params={"cursor": cursor})
-    assert response.status_code == 400
-    assert response.json() == {"detail": "Bad cursor."}
-
-
-def test_empty_cursor_is_the_first_page(fx, client):
-    client.app.dependency_overrides[today_ist] = lambda: TODAY
-    first = run(*fx, limit=2)
-    assert run(*fx, limit=2, cursor="") == first
-    response = client.get("/api/news", params={"cursor": "", "limit": 2})
-    assert response.status_code == 200
-    assert response.json() == client.get("/api/news", params={"limit": 2}).json()
-    assert [i["id"] for i in response.json()["items"]] == [i.id for i in first.items]
-
-
-def test_empty_source_symbols_and_sentiment_mean_no_filter(fx, client):
-    client.app.dependency_overrides[today_ist] = lambda: TODAY
-    assert len(run(*fx, source="", sentiment="").items) == 4
-    response = client.get("/api/news", params={"source": "", "symbols": "", "sentiment": ""})
-    assert response.status_code == 200
-    assert len(response.json()["items"]) == 4
-
-
-def test_bad_cursor_raises_in_core(fx):
+def test_bad_cursor_is_refused(fx, cursor):
     with pytest.raises(BadCursor):
-        run(*fx, cursor=b64("nope"))
+        run(*fx, cursor=cursor)
 
 
-@pytest.mark.parametrize("limit", [0, 101, -1])
-def test_limit_out_of_range_is_422(client, limit):
-    assert client.get("/api/news", params={"limit": limit}).status_code == 422
+def test_empty_cursor_is_the_first_page(fx):
+    assert run(*fx, limit=2, cursor="") == run(*fx, limit=2)
 
 
-@pytest.mark.parametrize("sentiment", ["mixed", "BULLISH", "x"])
-def test_bad_sentiment_is_422(client, sentiment):
-    assert client.get("/api/news", params={"sentiment": sentiment}).status_code == 422
+def test_empty_source_symbols_and_sentiment_mean_no_filter(fx):
+    assert len(run(*fx, source="", symbols=[""], sentiment="").items) == 4
 
 
 @pytest.mark.parametrize(
@@ -262,10 +238,10 @@ def test_bad_sentiment_is_422(client, sentiment):
     ],
 )
 def test_supported_time_range_is_1970_inclusive_to_2200_exclusive(tmp_path, when, accepted):
-    # As a cursor: a bad one is a 400, a good one is a normal request.
-    client = world_client(tmp_path, [article(url=A)])
-    response = client.get("/api/news", params={"cursor": b64(json.dumps([when, "id"]))})
-    assert response.status_code == (200 if accepted else 400)
+    # As a cursor: a bad one is refused, a good one is a normal request.
+    wh, uni, *_ = news_world(tmp_path / "cursor", [article(url=A)])
+    with nullcontext() if accepted else pytest.raises(BadCursor):
+        run(wh, uni, cursor=b64(json.dumps([when, "id"])))
     # As a data row: the article is kept or dropped.
     wh, uni, *_ = news_world(tmp_path / "row", [article(url=B, when=when)])
     kept = run(wh, uni, start=date(1900, 1, 1), end=date(2300, 1, 1)).items
@@ -433,33 +409,6 @@ def test_empty_or_missing_table_gives_empty_response(tmp_path):
     assert run(bare, uni).as_of is None
 
 
-def assert_empty_feed(body: dict) -> None:
-    assert body["items"] == [] and body["next_cursor"] is None and body["as_of"] is None
-    assert body["source"] == "silver_news"
-    summary = body["summary"]
-    assert (summary["total"], summary["bullish"], summary["bearish"], summary["neutral"]) == (0, 0, 0, 0)
-    assert summary["most_covered"] == [] and summary["sources"] == []
-    assert len(summary["daily_14"]) == 14
-    assert all((d["bullish"], d["bearish"], d["neutral"]) == (0, 0, 0) for d in summary["daily_14"])
-
-
-def world_client(tmp_path, rows: list[dict]) -> TestClient:
-    _, _, wh_root, config_root = news_world(tmp_path, rows)
-    settings = load_settings(
-        {
-            "FINAIMINE_AUTH_MODE": "dev",
-            "DELTA_WAREHOUSE_PATH": str(wh_root),
-            "CONFIG_STORE_PATH": str(config_root),
-            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
-            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
-            "CHAT_WARMUP": "false",
-        }
-    )
-    client = TestClient(create_app(settings))
-    client.app.dependency_overrides[today_ist] = lambda: TODAY
-    return client
-
-
 @pytest.mark.parametrize(
     "rows",
     [
@@ -469,82 +418,52 @@ def world_client(tmp_path, rows: list[dict]) -> TestClient:
     ],
     ids=["all-untracked", "all-blank-url", "all-bad-time"],
 )
-def test_no_row_surviving_the_filters_is_an_empty_feed_not_a_500(tmp_path, rows):
-    response = world_client(tmp_path, rows).get("/api/news")
-    assert response.status_code == 200
-    assert_empty_feed(response.json())
+def test_no_row_surviving_the_filters_is_an_empty_feed_not_an_error(tmp_path, rows):
+    wh, uni, *_ = news_world(tmp_path, rows)
+    assert_empty_feed(run(wh, uni))
 
 
-def test_times_outside_the_supported_range_are_dropped_not_a_500(tmp_path):
+def test_times_outside_the_supported_range_are_dropped_not_an_error(tmp_path):
     rows = [
         article(url=A, when="0001-01-01T00:00:00+05:30"),
         article(url=B, when="3000-01-01T00:00:00+05:30"),
         article(url=C, when="1800-01-01T00:00:00+05:30"),  # its IST offset would not be +05:30
         article(url=D),
     ]
-    client = world_client(tmp_path, rows)
-    body = client.get("/api/news", params={"from": "2026-12-01"}).json()
-    assert [i["url"] for i in body["items"]] == [D]
-    assert body["as_of"] == "2026-12-09"
-    only_bad = world_client(tmp_path / "bad", rows[:3]).get("/api/news")
-    assert only_bad.status_code == 200
-    assert_empty_feed(only_bad.json())
+    wh, uni, *_ = news_world(tmp_path / "mixed", rows)
+    feed = run(wh, uni, start=date(2026, 12, 1))
+    assert [i.url for i in feed.items] == [D]
+    assert feed.as_of == "2026-12-09"
+    bad_wh, bad_uni, *_ = news_world(tmp_path / "bad", rows[:3])
+    assert_empty_feed(run(bad_wh, bad_uni))
 
 
-# ---- the route ---------------------------------------------------------------------------
+# ---- the answer's shape -------------------------------------------------------------------
 
 
-def test_route_returns_the_contract_shape(client):
-    client.app.dependency_overrides[today_ist] = lambda: TODAY
-    response = client.get("/api/news", params={"symbols": "reliance, tcs,", "limit": 2})
-    assert response.status_code == 200
-    body = response.json()
+def test_feed_has_the_contract_shape(fx):
+    symbols = ["reliance", " tcs", ""]
+    body = run(*fx, symbols=symbols, limit=2).model_dump(mode="json")
     assert set(body) == {"as_of", "source", "items", "next_cursor", "summary"}
     assert body["source"] == "silver_news" and body["as_of"] == "2026-12-09"
     assert len(body["items"]) == 2 and body["next_cursor"]
     assert set(body["items"][0]) == {
         "id", "published_at_ist", "source", "headline", "url", "snippet", "symbols", "sentiment_label", "sentiment_compound",
     }  # fmt: skip
-    follow = client.get("/api/news", params={"symbols": "reliance, tcs,", "limit": 2, "cursor": body["next_cursor"]})
-    assert follow.status_code == 200 and len(follow.json()["items"]) == 2
-    assert follow.json()["next_cursor"] is None
+    follow = run(*fx, symbols=symbols, limit=2, cursor=body["next_cursor"])
+    assert len(follow.items) == 2 and follow.next_cursor is None
 
 
-def test_route_unknown_symbol_is_empty_not_404(client):
-    client.app.dependency_overrides[today_ist] = lambda: TODAY
-    response = client.get("/api/news", params={"symbols": "NOSUCH"})
-    assert response.status_code == 200
-    assert response.json()["items"] == [] and response.json()["summary"]["total"] == 0
+def test_unknown_symbol_is_an_empty_feed(fx):
+    feed = run(*fx, symbols=["NOSUCH"])
+    assert feed.items == [] and feed.summary.total == 0
 
 
-def test_route_from_and_to_and_source(client):
-    client.app.dependency_overrides[today_ist] = lambda: TODAY
-    body = client.get("/api/news", params={"from": "2026-12-08", "to": "2026-12-08"}).json()
-    assert [i["url"] for i in body["items"]] == [B]
-    assert client.get("/api/news", params={"source": "fixture wire"}).json()["items"] == []  # exact match
-    assert len(client.get("/api/news", params={"source": "Fixture Wire"}).json()["items"]) == 4
-
-
-def test_today_ist_is_a_date():
-    assert isinstance(today_ist(), date)
-
-
-def test_news_requires_login(wh_root, config_root, tmp_path):
-    settings = load_settings(
-        {
-            "FINAIMINE_AUTH_MODE": "session",
-            "WORKSPACE_URL": "http://workspace.test:8090",
-            "UI_ORIGINS": "http://casaos.local:5173",
-            "DELTA_WAREHOUSE_PATH": str(wh_root),
-            "CONFIG_STORE_PATH": str(config_root),
-            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
-            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
-            "CHAT_WARMUP": "false",
-        }
-    )
-    response = TestClient(create_app(settings, session_checker=_NobodySignedIn())).get("/api/news")
-    assert response.status_code == 401
-    assert response.json() == {"detail": "login required"}
+def test_from_and_to_and_source(fx):
+    day = date(2026, 12, 8)
+    assert [i.url for i in run(*fx, start=day, end=day).items] == [B]
+    assert run(*fx, source="fixture wire").items == []  # exact match
+    assert len(run(*fx, source="Fixture Wire").items) == 4
 
 
 # ---- the article index is built once per table version ----------------------------------

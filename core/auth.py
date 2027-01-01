@@ -20,7 +20,6 @@ import httpx
 
 UI_SESSION_COOKIE = "finaimine_ui_session"
 WORKSPACE_SESSION_COOKIE = "finaimine_session"
-SESSION_COOKIE = UI_SESSION_COOKIE
 SESSION_SCOPE_HEADER = "X-FinAiMine-Session-Scope"
 Role = Literal["viewer", "reader", "reader_plus", "writer", "contributor", "admin"]
 ROLES = frozenset(get_args(Role))

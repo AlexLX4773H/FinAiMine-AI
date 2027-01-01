@@ -3,8 +3,8 @@
 ``q`` is trimmed and lowercased; a blank ``q`` finds nothing. India's index matches when ``"nifty"``
 starts with ``q`` or ``q`` starts with ``"nifty"``, and the US one the same way for its own names. A stock matches on a symbol prefix and a fund
 on a code prefix; both also match when ``q`` starts a word of the name (a multi-word ``q`` can span
-words). Results are the index, then at most 8 stocks in ``/api/stocks`` order, then at most 8 funds
-in ``/api/funds`` order. A missing price is ``None``, never 0.
+words). Results are the index, then at most 8 stocks in the stock list's order, then at most 8 funds
+in the fund list's order. A missing price is ``None``, never 0.
 """
 
 from api.schemas import SearchResponse, SearchResult
@@ -30,7 +30,7 @@ def _word_prefix(name: str, q: str) -> bool:
 
 
 def search(wh: Warehouse, uni: Universe, s: Settings, q: str | None) -> SearchResponse:
-    """The ``GET /api/search`` body, built from one snapshot of the warehouse."""
+    """The matches, built from one snapshot of the warehouse."""
     q = (q or "").strip().lower()
     if not q:
         return SearchResponse(results=[])

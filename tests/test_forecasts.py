@@ -1,13 +1,11 @@
 """Tests for multi-horizon forecasts (core/forecasts.py) and the get_predictions tool."""
 
-from dataclasses import replace
 from datetime import date
 import json
 import time
 
 import pandas as pd
 import pyarrow as pa
-import pytest
 from deltalake import write_deltalake
 
 from agent.tools import MAX_TOOL_OUTPUT_CHARS, ToolContext, make_tools, step_label
@@ -35,7 +33,6 @@ from tests.factories import (
     PREDICTION_GUESSES_SCHEMA,
     PREDICTION_OUTCOMES_SCHEMA,
     make_config_store,
-    make_warehouse,
 )
 
 TODAY = date(2026, 12, 9)

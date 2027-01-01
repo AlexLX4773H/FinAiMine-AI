@@ -110,27 +110,6 @@ def test_session_mode_does_not_warn_about_dev_mode(tmp_path, caplog):
     assert "everyone is signed in" not in caplog.text
 
 
-@pytest.mark.parametrize(
-    ("method", "path", "status"),
-    [
-        ("GET", "/api/me", 200),
-        ("GET", "/api/me/state/prefs", 200),
-        ("GET", "/api/me/state/BAD KEY", 400),
-        ("PUT", "/api/me/state/prefs", 415),
-        ("GET", "/api/me/nothing-here", 404),
-    ],
-)
-def test_me_responses_are_private_and_never_stored(client, method, path, status):
-    response = client.request(method, path)
-    assert response.status_code == status
-    assert response.headers["cache-control"] == "private, no-store"
-
-
-def test_other_responses_keep_their_caching(client):
-    assert "cache-control" not in client.get("/api/stocks").headers
-    assert "cache-control" not in client.get("/api/media").headers  # a lookalike prefix is not /api/me
-
-
 def test_chat_defaults():
     settings = load_settings(DEV)
     assert settings.llm_provider == "ollama"

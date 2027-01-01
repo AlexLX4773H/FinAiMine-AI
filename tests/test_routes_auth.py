@@ -12,7 +12,7 @@ UI_ORIGIN = "http://casaos.local:5173"
 FOREIGN_ORIGIN = "http://evil.example"
 WORKSPACE = "http://workspace.test:8090"
 
-PATH_PARAMS = {"symbol": "RELIANCE", "ticker": "RELIANCE", "code": "120716", "key": "prefs", "session_id": "abc", "message_id": "xyz"}
+PATH_PARAMS = {"session_id": "abc", "message_id": "xyz"}
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -103,9 +103,8 @@ def test_every_api_route_requires_sign_in(session_client, client):
     walked = walked_endpoints(session_client.app) - {("GET", "/api/health")}
     # A route hidden from the schema, or mounted with an include-time prefix, must not escape this test.
     assert walked == documented
-    assert len(documented) >= 15
+    assert len(documented) >= 9
     assert not any(path.startswith("/api/dashboard") for _, path in documented)
-    assert ("PUT", "/api/me/state/{key}") in documented
     # Every chat route, every write included, is in the walk below.
     assert {
         ("GET", "/api/chat/status"),
@@ -152,7 +151,6 @@ def test_the_old_surface_is_gone(session_client):
 # ---- every cookie-authenticated write: JSON only, from an allowed Origin ------------------
 
 JSON_WRITES = [
-    ("PUT", "/api/me/state/prefs", b'{"value": ["A"], "version": 0}'),
     ("POST", "/api/chat/sessions", b"{}"),
     ("PATCH", "/api/chat/sessions/abc", b'{"title": "Renamed"}'),
     ("DELETE", "/api/chat/sessions/abc", b"{}"),
@@ -210,7 +208,6 @@ def test_write_with_stale_expected_user_is_412(session_client, method, path, bod
 @pytest.mark.parametrize(
     ("method", "path", "body", "expected_status"),
     [
-        ("PUT", "/api/me/state/prefs", b'{"value": ["A"], "version": 0}', 200),
         ("POST", "/api/chat/sessions", b"{}", 201),
         ("PATCH", "/api/chat/sessions/abc", b'{"title": "Renamed"}', 404),
         ("DELETE", "/api/chat/sessions/abc", b"{}", 404),
@@ -239,14 +236,14 @@ def test_every_protected_route_fails_closed_when_data_is_unreachable(wh_root, co
     assert health.status_code == 200 and health.json() == {"status": "healthy"}
 
     documented = documented_endpoints(client.app) - {("GET", "/api/health")}
-    assert len(documented) >= 15
+    assert len(documented) >= 9
     for method, path in sorted(documented):
         resp = request_endpoint(offline_client, method, path)
         assert resp.status_code == 503, f"{method} {path} answered {resp.status_code}"
         assert resp.json() == {"detail": "Can't check your sign-in right now."}
 
 
-def test_proxied_chat_and_state_writes_check_preserved_browser_origin(wh_root, config_root, tmp_path):
+def test_proxied_chat_writes_check_preserved_browser_origin(wh_root, config_root, tmp_path):
     ui_lan_origin = "http://192.168.1.30:5173"
     ai_lan_host = "192.168.1.20:8000"
     settings = load_settings(
@@ -265,7 +262,6 @@ def test_proxied_chat_and_state_writes_check_preserved_browser_origin(wh_root, c
     lan_client = TestClient(create_app(settings, session_checker=checker))
 
     for method, path, body, expected_status in [
-        ("PUT", "/api/me/state/prefs", b'{"value": ["A"], "version": 0}', 200),
         ("POST", "/api/chat/sessions", b"{}", 201),
         ("PATCH", "/api/chat/sessions/abc", b'{"title": "Renamed"}', 404),
         ("DELETE", "/api/chat/sessions/abc", b"{}", 404),
@@ -281,15 +277,10 @@ def test_proxied_chat_and_state_writes_check_preserved_browser_origin(wh_root, c
 
 
 def test_the_browser_may_send_every_header_the_dashboard_uses(session_client):
-    """The dashboard is on another origin: a header missing from this list blocks its chats and saved settings."""
+    """The dashboard is on another origin: a header missing from this list blocks its chats."""
     asked = "content-type,x-finaimine-session-scope,x-finaimine-expected-user,x-finaimine-expected-account"
-    response = session_client.options("/api/me/state/prefs", headers={
-        "Origin": UI_ORIGIN, "Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": asked,
+    response = session_client.options("/api/chat/sessions/abc", headers={
+        "Origin": UI_ORIGIN, "Access-Control-Request-Method": "PATCH", "Access-Control-Request-Headers": asked,
     })
     assert response.status_code == 200
     assert set(asked.split(",")) <= {name.strip().lower() for name in response.headers["access-control-allow-headers"].split(",")}
-
-
-def test_saved_state_is_not_read_for_another_user(session_client):
-    response = session_client.get("/api/me/state/prefs", headers={**GOOD, "X-FinAiMine-Expected-User": "bob"})
-    assert response.status_code == 412

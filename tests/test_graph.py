@@ -22,11 +22,9 @@ from agent.graph import (
     build_graph,
     visible_text,
 )
-from agent.tools import ToolContext, make_tools
+from agent.tools import make_tools
 from config.settings import BASE_DIR
-from core.state_store import StateStore
-from core.universe import Universe, UniverseStock, load_universe
-from core.warehouse import Warehouse
+from core.universe import Universe, UniverseStock
 import prompts
 from prompts import LOOKUP_RULE, SYSTEM_PROMPT, system_prompt
 from tests.fakes import ScriptedChatModel
@@ -43,25 +41,8 @@ READER_RENDERED_SHA256 = {
 }
 
 
-@pytest.fixture
-def tool_ctx(settings, wh_root, config_root, tmp_path) -> ToolContext:
-    wh = Warehouse(wh_root)
-    uni = load_universe(config_root, wh)
-    store = StateStore(tmp_path / "user_state.db")
-    return ToolContext(
-        warehouse=wh,
-        universe=uni,
-        settings=settings,
-        state_store=store,
-        username="alice",
-        today=TODAY,
-        role="reader",
-        predictions=True,
-    )
-
-
-def test_graph_answers_without_tools(tool_ctx):
-    tools = make_tools(tool_ctx)
+def test_graph_answers_without_tools(ctx):
+    tools = make_tools(ctx)
     fake = ScriptedChatModel([AIMessage(content="FinAiMine tracks NSE Nifty 50 stocks.")])
     graph = build_graph(fake, tools)
 
@@ -72,8 +53,8 @@ def test_graph_answers_without_tools(tool_ctx):
     assert fake.calls[0].tools == [t.name for t in tools]
 
 
-def test_graph_runs_a_tool_then_answers(tool_ctx):
-    tools = make_tools(tool_ctx)
+def test_graph_runs_a_tool_then_answers(ctx):
+    tools = make_tools(ctx)
     fake = ScriptedChatModel(
         [
             AIMessage(
@@ -98,8 +79,8 @@ def test_graph_runs_a_tool_then_answers(tool_ctx):
     assert any(isinstance(m, ToolMessage) for m in fake.calls[1].messages)
 
 
-def test_bad_tool_call_becomes_a_failed_step_and_the_run_continues(tool_ctx):
-    tools = make_tools(tool_ctx)
+def test_bad_tool_call_becomes_a_failed_step_and_the_run_continues(ctx):
+    tools = make_tools(ctx)
     fake = ScriptedChatModel(
         [
             AIMessage(
@@ -140,8 +121,8 @@ class _AlwaysToolCallingFake(ScriptedChatModel):
         return AIMessage(content="Reached tool limit; here is the summary.")
 
 
-def test_tool_rounds_are_capped(tool_ctx):
-    tools = make_tools(tool_ctx)
+def test_tool_rounds_are_capped(ctx):
+    tools = make_tools(ctx)
     fake = _AlwaysToolCallingFake()
     graph = build_graph(fake, tools)
 
@@ -156,8 +137,8 @@ def test_tool_rounds_are_capped(tool_ctx):
     assert result["messages"][-1].content == "Reached tool limit; here is the summary."
 
 
-def test_tool_cap_stops_even_if_unbound_model_returns_tool_call(tool_ctx):
-    tools = make_tools(tool_ctx)
+def test_tool_cap_stops_even_if_unbound_model_returns_tool_call(ctx):
+    tools = make_tools(ctx)
     tool_msg = AIMessage(
         content="Stopped.",
         tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="tc")],
@@ -173,8 +154,8 @@ def test_tool_cap_stops_even_if_unbound_model_returns_tool_call(tool_ctx):
     assert fake.calls[-1].tools == []
 
 
-def test_round_count_resets_after_last_human_message(tool_ctx):
-    tools = make_tools(tool_ctx)
+def test_round_count_resets_after_last_human_message(ctx):
+    tools = make_tools(ctx)
     fake = _AlwaysToolCallingFake()
     graph = build_graph(fake, tools)
 
@@ -201,8 +182,8 @@ def test_round_count_resets_after_last_human_message(tool_ctx):
     assert fake.calls[-1].tools == []
 
 
-def test_graph_streams_chunks_and_updates(tool_ctx):
-    tools = make_tools(tool_ctx)
+def test_graph_streams_chunks_and_updates(ctx):
+    tools = make_tools(ctx)
     fake = ScriptedChatModel(
         [
             AIMessage(
@@ -478,8 +459,8 @@ def test_visible_text_strips_think_spans_and_orphan_close():
 
 
 @pytest.mark.parametrize("status_code", [500, -1])
-def test_sync_retries_malformed_tool_call_error_then_succeeds(tool_ctx, status_code):
-    tools = make_tools(tool_ctx)
+def test_sync_retries_malformed_tool_call_error_then_succeeds(ctx, status_code):
+    tools = make_tools(ctx)
     fake = ScriptedChatModel(
         [
             _malformed_tool_call_error(status_code=status_code),
@@ -515,8 +496,8 @@ def test_sync_retries_malformed_tool_call_error_then_succeeds(tool_ctx, status_c
         AIMessage(content="reasoning</think>"),
     ],
 )
-def test_sync_retries_blank_or_think_only_reply_then_succeeds(tool_ctx, blank_msg):
-    tools = make_tools(tool_ctx)
+def test_sync_retries_blank_or_think_only_reply_then_succeeds(ctx, blank_msg):
+    tools = make_tools(ctx)
     fake = ScriptedChatModel([blank_msg, AIMessage(content="Real answer.")])
     graph = build_graph(fake, tools)
 
@@ -528,8 +509,8 @@ def test_sync_retries_blank_or_think_only_reply_then_succeeds(tool_ctx, blank_ms
     assert result["messages"][-1].content == "Real answer."
 
 
-def test_sync_returns_fallback_after_max_retries_without_stacking_instructions(tool_ctx):
-    tools = make_tools(tool_ctx)
+def test_sync_returns_fallback_after_max_retries_without_stacking_instructions(ctx):
+    tools = make_tools(ctx)
     fake = ScriptedChatModel(
         [
             _malformed_tool_call_error(),
@@ -552,8 +533,8 @@ def test_sync_returns_fallback_after_max_retries_without_stacking_instructions(t
     assert result["messages"][-1].content == FALLBACK_ANSWER
 
 
-def test_async_retries_blank_after_tool_result_with_answer_now_instruction(tool_ctx):
-    tools = make_tools(tool_ctx)
+def test_async_retries_blank_after_tool_result_with_answer_now_instruction(ctx):
+    tools = make_tools(ctx)
     fake = ScriptedChatModel(
         [
             AIMessage(
@@ -576,7 +557,7 @@ def test_async_retries_blank_after_tool_result_with_answer_now_instruction(tool_
     assert result["messages"][-1].content == "RELIANCE closed at ₹2,936.25."
 
 
-def test_malformed_second_tool_call_is_asked_for_again_not_answered_from_memory(tool_ctx):
+def test_malformed_second_tool_call_is_asked_for_again_not_answered_from_memory(ctx):
     fake = ScriptedChatModel(
         [
             AIMessage(content="", tool_calls=[tool_call(name="find_securities", args={"query": "rel"}, id="t1")]),
@@ -586,7 +567,7 @@ def test_malformed_second_tool_call_is_asked_for_again_not_answered_from_memory(
         ]
     )
     result = asyncio.run(
-        build_graph(fake, make_tools(tool_ctx)).ainvoke({"messages": [HumanMessage(content="How big is Reliance?")]})
+        build_graph(fake, make_tools(ctx)).ainvoke({"messages": [HumanMessage(content="How big is Reliance?")]})
     )
     assert fake.calls[2].messages[-1].content == RETRY_NEXT_TOOL_INSTRUCTION
     assert [m.name for m in result["messages"] if isinstance(m, ToolMessage)] == ["find_securities", "get_stock"]
@@ -606,8 +587,8 @@ def test_async_no_tools_bound_uses_answer_now_instruction():
     assert result["messages"][-1].content == "Plain answer."
 
 
-def test_sync_and_async_do_not_retry_other_errors(tool_ctx):
-    tools = make_tools(tool_ctx)
+def test_sync_and_async_do_not_retry_other_errors(ctx):
+    tools = make_tools(ctx)
     errors = [
         ollama.ResponseError("model not found", status_code=404),
         ollama.ResponseError("out of memory", status_code=500),
@@ -627,8 +608,8 @@ def test_sync_and_async_do_not_retry_other_errors(tool_ctx):
         assert len(fake_async.calls) == 1
 
 
-def test_retry_after_tool_cap_uses_unbound_model_and_answer_now_instruction(tool_ctx):
-    tools = make_tools(tool_ctx)
+def test_retry_after_tool_cap_uses_unbound_model_and_answer_now_instruction(ctx):
+    tools = make_tools(ctx)
     script: list[AIMessage] = [
         AIMessage(
             content="",
@@ -652,12 +633,12 @@ def test_retry_after_tool_cap_uses_unbound_model_and_answer_now_instruction(tool
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-def test_a_price_without_a_lookup_is_asked_for_again(tool_ctx, use_async):
+def test_a_price_without_a_lookup_is_asked_for_again(ctx, use_async):
     lookup = AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": "RELIANCE"}, id="c1")])
     fake = ScriptedChatModel([
         AIMessage(content="Reliance closed at ₹999.00."), lookup, AIMessage(content="Reliance closed at ₹2,936.25."),
     ])
-    graph = build_graph(fake, make_tools(tool_ctx))
+    graph = build_graph(fake, make_tools(ctx))
     state = {"messages": [HumanMessage(content="And Reliance?")]}
     out = asyncio.run(graph.ainvoke(state)) if use_async else graph.invoke(state)
     assert out["messages"][-1].content == "Reliance closed at ₹2,936.25."
@@ -665,29 +646,29 @@ def test_a_price_without_a_lookup_is_asked_for_again(tool_ctx, use_async):
     assert fake.calls[1].messages[-1].content == RETRY_TOOL_INSTRUCTION
 
 
-def test_a_price_made_up_every_time_ends_in_the_fallback(tool_ctx):
+def test_a_price_made_up_every_time_ends_in_the_fallback(ctx):
     fake = ScriptedChatModel([AIMessage(content="Reliance closed at ₹999.00.")] * 3)
-    out = build_graph(fake, make_tools(tool_ctx)).invoke({"messages": [HumanMessage(content="And Reliance?")]})
+    out = build_graph(fake, make_tools(ctx)).invoke({"messages": [HumanMessage(content="And Reliance?")]})
     assert out["messages"][-1].content == FALLBACK_ANSWER
 
 
 @pytest.mark.parametrize(("symbol", "found"), [("AAPL", False), ("TCS", True)])
-def test_a_price_no_lookup_returned_is_asked_for_again(tool_ctx, symbol, found):
+def test_a_price_no_lookup_returned_is_asked_for_again(ctx, symbol, found):
     """A failed lookup and another stock's figures don't vouch for a price."""
     lookup = AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": symbol}, id="c1")])
     refusal = "Apple isn't available to this account."
     fake = ScriptedChatModel([lookup, AIMessage(content="Apple closed at $197.57."), AIMessage(content=refusal)])
-    out = build_graph(fake, make_tools(tool_ctx)).invoke({"messages": [HumanMessage(content="And Apple?")]})
+    out = build_graph(fake, make_tools(ctx)).invoke({"messages": [HumanMessage(content="And Apple?")]})
     assert ("error" not in json.loads(out["messages"][2].content)) is found
     assert out["messages"][-1].content == refusal
     assert fake.calls[2].messages[-1].content == RETRY_PRICE_INSTRUCTION
 
 
-def test_a_price_is_still_checked_when_no_more_lookups_are_allowed(tool_ctx):
+def test_a_price_is_still_checked_when_no_more_lookups_are_allowed(ctx):
     lookups = [
         AIMessage(content="", tool_calls=[tool_call(name="get_stock", args={"symbol": "ZZZZ"}, id=f"c{i}")])
         for i in range(MAX_TOOL_ROUNDS)
     ]
     fake = ScriptedChatModel([*lookups, *[AIMessage(content="Apple closed at $197.57.")] * (MAX_RETRIES + 1)])
-    out = build_graph(fake, make_tools(tool_ctx)).invoke({"messages": [HumanMessage(content="And Apple?")]})
+    out = build_graph(fake, make_tools(ctx)).invoke({"messages": [HumanMessage(content="And Apple?")]})
     assert out["messages"][-1].content == FALLBACK_ANSWER

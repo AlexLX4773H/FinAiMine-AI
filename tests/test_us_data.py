@@ -33,6 +33,7 @@ from tests.factories import (
     PREDICTION_OUTCOMES_SCHEMA,
     STOCK_FEATURES_SCHEMA,
 )
+from tests.reads import Reads
 
 US_LAST = "2026-12-08"
 US_FEATURES = pa.schema([f for f in STOCK_FEATURES_SCHEMA if not f.name.startswith("delivery_")])
@@ -364,7 +365,7 @@ def test_a_us_chat_takes_a_tracked_us_stock_and_no_other(us_root, settings):
     assert create("in", "RELIANCE").status_code == 201
 
 
-def test_the_market_routes_stay_indian(us_root, settings):
-    body = TestClient(create_app(settings)).get("/api/stocks").json()
+def test_the_indian_stock_list_stays_indian(us_root, settings):
+    body = Reads(settings).stocks()
     assert body["as_of"] == "2026-12-09" and "AAPL" not in {s["symbol"] for s in body["stocks"]}
     assert DeltaTable.is_deltatable(str(us_root / "us_gold" / "stock_features"))

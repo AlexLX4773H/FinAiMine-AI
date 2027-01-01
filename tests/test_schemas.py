@@ -2,7 +2,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from api import schemas
-from api.schemas import MarketOverview, Me, StockRow
+from api.schemas import MarketOverview, StockRow
 
 STOCK_ROW_NULLABLE = [
     "date",
@@ -61,15 +61,6 @@ def test_stock_row_requires_non_nullable_fields():
     del payload["symbol"]
     with pytest.raises(ValidationError):
         StockRow(**payload)
-
-
-def test_me_role_is_restricted():
-    assert Me(username="a@b.c", role="viewer", predictions=False).role == "viewer"
-    assert Me(username="a@b.c", role="writer", predictions=True).role == "writer"
-    with pytest.raises(ValidationError):
-        Me(username="a@b.c", role="owner", predictions=True)
-    with pytest.raises(ValidationError):
-        Me(username="a@b.c", role="viewer")
 
 
 def test_market_overview_allows_null_model():
