@@ -20,7 +20,6 @@ Ollama in ``tests/test_chat_smoke_flags.py``. Nothing here prints or logs a valu
 import argparse
 import asyncio
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 import json

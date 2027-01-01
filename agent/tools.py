@@ -50,7 +50,6 @@ from core.search import search
 from core.state_store import StateStore
 from core.stock_rows import (
     HISTORY_SOURCE,
-    STOCK_SOURCE,
     build_detail,
     build_nifty_history,
     build_stock_history,
@@ -1351,7 +1350,6 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
 
 __all__ = [
     "MAX_TOOL_OUTPUT_CHARS",
-    "STOCK_SOURCE",
     "ToolContext",
     "make_tools",
     "result_provenance",

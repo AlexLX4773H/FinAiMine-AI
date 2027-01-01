@@ -557,9 +557,6 @@ class TurnRunner:
             await producer
             for event in self._flush_tokens(state):
                 yield event
-        except TimeoutError:
-            await self._cancel_producer_and_wait(producer)
-            raise
         except (asyncio.CancelledError, GeneratorExit):
             if producer is not None:
                 producer.cancel()

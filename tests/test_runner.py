@@ -21,7 +21,7 @@ from agent.llm import ModelStatus
 from agent.runner import FOLLOW_UP_REMINDER, ChatEvent, TurnRequest, TurnRunner, _build_history, make_title
 from agent.tools import ToolContext
 from core.auth import Role
-from core.chat_store import DEFAULT_TITLE, ChatStore
+from core.chat_store import ChatStore
 from core.state_store import StateStore
 from core.universe import load_universe
 from core.warehouse import Warehouse
@@ -601,17 +601,7 @@ def test_the_first_question_of_a_chat_carries_no_follow_up_reminder(tmp_path, se
 
 
 def test_think_tags_never_reach_tokens_or_the_store(tmp_path, settings, wh_root, config_root):
-    fake = ScriptedChatModel(
-        [
-            AIMessage(
-                content="<thi nk>plan</th ink>Answer",
-                additional_kwargs={"reasoning_content": "Hidden reasoning"},
-            )
-        ]
-    )
-    # Wait: ScriptedChatModel splits on whitespace; send the exact split chunks via a custom subclass
-    # or spaces? No: build a small subclass that returns the exact three split chunks:
-    # "<thi", "nk>plan</th", "ink>Answer".
+    # ScriptedChatModel splits on whitespace, so a subclass returns the tags cut across chunks.
     class _SplitThinkFake(ScriptedChatModel):
         def _chunks_for(self, msg, call_num):
             return [
