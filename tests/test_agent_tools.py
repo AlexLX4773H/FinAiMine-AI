@@ -53,23 +53,6 @@ FORBIDDEN_PREDICTION_TERMS = (
 )
 
 
-@pytest.fixture
-def ctx(settings, wh_root, config_root, tmp_path) -> ToolContext:
-    wh = Warehouse(wh_root)
-    uni = load_universe(config_root, wh)
-    store = StateStore(tmp_path / "user_state.db")
-    return ToolContext(
-        warehouse=wh,
-        universe=uni,
-        settings=settings,
-        state_store=store,
-        username="alice",
-        today=TODAY,
-        role="reader",
-        predictions=True,
-    )
-
-
 def _by_name(ctx: ToolContext) -> dict:
     return {t.name: t for t in make_tools(ctx)}
 
