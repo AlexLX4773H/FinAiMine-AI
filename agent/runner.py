@@ -27,6 +27,7 @@ from core.chat_store import ChatStore, MessageRecord
 from core.chat_visibility import message_has_source, message_used_tool, prediction_answer_ids
 from core.chat_wire import message_wire
 from core.markets import MARKETS, US, MarketId
+from core.messages import SIGN_IN_UNCHECKED
 from core.stock_rows import normalise_symbol
 from core.wiki import WIKI_SOURCE
 from prompts import system_prompt
@@ -49,7 +50,6 @@ MODEL_UNAVAILABLE_MESSAGE = (
 TIMEOUT_MESSAGE = "The answer took too long and was stopped."
 INTERNAL_MESSAGE = "Something went wrong. Try again."
 ACCESS_CHANGED_MESSAGE = "Your sign-in or access changed while this question waited. Reload the page and ask again."
-SIGN_IN_UNCHECKED_MESSAGE = "Can't check your sign-in right now."
 
 
 class AccessChanged(Exception):
@@ -233,7 +233,7 @@ def _error_for(exc: Exception) -> tuple[str, str]:
     if isinstance(exc, AccessChanged):
         return "internal", ACCESS_CHANGED_MESSAGE
     if isinstance(exc, WorkspaceUnavailable):
-        return "internal", SIGN_IN_UNCHECKED_MESSAGE
+        return "internal", SIGN_IN_UNCHECKED
     return "internal", INTERNAL_MESSAGE
 
 

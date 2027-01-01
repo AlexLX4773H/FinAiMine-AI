@@ -25,7 +25,7 @@ from agent.countries import (
     serialise,
     source_names,
 )
-from api.schemas import ModelOut, NewsItem, NewsResponse, SearchResult, StockRow, StocksResponse
+from api.schemas import ModelOut, NewsItem, NewsResponse, SearchResult, Sentiment, StockRow, StocksResponse
 from config.settings import Settings
 from core.auth import Role, SESSION_SCOPE_HEADER, UI_SESSION_COOKIE, WorkspaceUnavailable
 from core.calc import round_or_none
@@ -68,6 +68,7 @@ MAX_SCREEN_LIMIT = 10
 MAX_NEWS_LIMIT = 10
 MAX_NEWS_DAYS = 30
 MAX_ALSO_FOUND = 3
+WATCHLIST_UNAVAILABLE = "The saved watchlist is temporarily unavailable."
 
 Period = Literal["1m", "3m", "6m", "ytd", "1y", "3y", "5y", "10y"]
 SortField = Literal[
@@ -88,7 +89,6 @@ SortField = Literal[
 # Delivery is an Indian figure: the US has none to sort by.
 UsSortField = Literal[tuple(name for name in get_args(SortField) if name != "delivery_pct")]
 SortOrder = Literal["desc", "asc"]
-SentimentFilter = Literal["bullish", "bearish", "neutral"]
 
 _PERIOD_LABELS: dict[str, str] = {
     "1m": "1 month",
@@ -1028,7 +1028,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
 
     def _get_news(
         symbols: list[str] | None = None,
-        sentiment: SentimentFilter | None = None,
+        sentiment: Sentiment | None = None,
         days: int = 7,
         limit: int = MAX_NEWS_LIMIT,
         country: Country = None,
@@ -1151,7 +1151,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         key = "us:watchlist" if american else "watchlist"
         if ctx.settings.auth_mode == "session":
             if not ctx.session_cookie:
-                return dumps({"error": "The saved watchlist is temporarily unavailable."})
+                return dumps({"error": WATCHLIST_UNAVAILABLE})
             # Data owns dashboard preferences. Forward only the UI session cookie to its configured origin.
             try:
                 response = httpx.get(
@@ -1163,10 +1163,10 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                     trust_env=False,
                 )
                 if response.status_code != 200:
-                    return dumps({"error": "The saved watchlist is temporarily unavailable."})
+                    return dumps({"error": WATCHLIST_UNAVAILABLE})
                 raw = response.json()["value"]
             except (httpx.HTTPError, ValueError, TypeError, KeyError):
-                return dumps({"error": "The saved watchlist is temporarily unavailable."})
+                return dumps({"error": WATCHLIST_UNAVAILABLE})
         else:
             raw, _ = ctx.state_store.get(ctx.username, key)
         items, has_funds = _resolve_watchlist_items(raw, ctx)

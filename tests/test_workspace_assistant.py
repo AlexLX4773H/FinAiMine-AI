@@ -12,12 +12,12 @@ from agent.countries import MarketData, result_country, result_uses_us
 from agent.gate import Ticket
 from agent.runner import _TurnState
 from agent.tools import make_tools
-from api.routes_workspace_assistant import COUNTRY_RULE, NO_MATCH, NO_US_ACCESS, SYSTEM_PROMPT
+from api.routes_workspace_assistant import COUNTRY_RULE, NO_MATCH, SYSTEM_PROMPT
 from core import wiki
 from core.markets import US
+from core.messages import US_ACCESS_DENIED
 from core.warehouse import Warehouse
 from tests.fakes import ScriptedChatModel
-from tests.test_agent_tools import ctx
 from tests.test_routes_chat import build_app, models
 
 ASK = "/api/workspace/assistant/ask"
@@ -424,7 +424,7 @@ def test_workspace_api_reader_without_us_access_gets_denial_and_mixed_answers_in
 
     denied = client.post(ASK, headers=WORKSPACE, json={"question": "How is us_bronze.prices filled?"})
     assert denied.status_code == 200
-    assert denied.json() == {"answer": NO_US_ACCESS, "sources": []}
+    assert denied.json() == {"answer": US_ACCESS_DENIED, "sources": []}
     assert denied.headers["cache-control"] == "private, no-store"
     assert model.calls == []
 

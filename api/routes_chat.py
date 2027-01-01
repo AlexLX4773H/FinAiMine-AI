@@ -48,15 +48,14 @@ from core.chat_store import BadCursor, ChatStore, SessionRecord
 from core.chat_visibility import prediction_answer_ids, without_predictions, without_us
 from core.chat_wire import message_wire, session_wire
 from core.markets import MarketId
+from core.messages import ASSISTANT_BUSY, US_ACCESS_DENIED
 from core.universe import Universe
 
 logger = logging.getLogger(__name__)
 
 CLOSE_TIMEOUT_S = 5.0  # closing a finished or parked stream takes microseconds; this only bounds a stuck one
 NO_SUCH_CHAT = "No such chat."
-US_ACCESS_DENIED = "US stocks are not available to this account."
 CHAT_BUSY = "This chat is already answering."
-ASSISTANT_BUSY = "The assistant is busy. Try again in a minute."
 BAD_CURSOR = "Bad cursor."
 DEFAULT_PAGE_SIZE = 30
 MAX_PAGE_SIZE = 100
