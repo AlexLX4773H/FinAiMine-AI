@@ -81,7 +81,7 @@ junit-*.xml
 .ruff_cache/
 
 # Private overrides and local state
-.env.*
+.env*
 !.env.example
 !.env.*.example
 !.env.sample
@@ -96,3 +96,87 @@ junit-*.xml
 *.p12
 credentials.json
 secrets/
+
+# ---------------------------------------------------------------------------------------------
+# Keep private files off GitHub. This repository is public. To commit a file on purpose even
+# though a rule below matches it, use: git add -f <file>
+
+# Settings files under other names, and edited deploy files holding real passwords or addresses
+*.env
+.envrc
+docker-compose.override.yml
+*.local.yml
+*.local.yaml
+casaos-app*.yml
+!casaos-app.yml
+
+# Database files in every form: journals, copies and dumps
+*.db-journal
+*.db.*
+*.sqlite
+*.sqlite-*
+*.sqlite3-*
+*.sqlite3.*
+*.dump
+*.bak
+
+# Accounts, warehouse and config folders (FinAiMine-Data's, if they end up in here)
+/state/
+accounts_delta/
+/delta_warehouse/
+/config_store/
+*.parquet
+
+# Keys, logins and Cloudflare Tunnel files
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*.ppk
+*.pfx
+*.jks
+.cloudflared/
+cloudflared*.json
+cloudflared*.txt
+.netrc
+.npmrc
+.pypirc
+secrets.json
+*client_secret*.json
+*service-account*.json
+token.txt
+*-token.txt
+
+# Personal holdings files and exports
+*.csv
+*.xls
+*.xlsx
+*.xlsm
+*.pdf
+
+# Archives, browser recordings (they hold cookies), memory dumps and screenshots
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.tgz
+*.har
+*.dmp
+*.log.*
+/*.png
+/*.jpg
+/*.jpeg
+screenshots/
+/tmp/
+.playwright-mcp/
+
+# Personal settings of AI coding tools (.mcp.json can hold access tokens)
+CLAUDE.local.md
+.mcp.json
+.cursor/
+.windsurf/
+.gemini/
+.aider*
+
+# Tools
+node_modules/
+/notebooks/
