@@ -10,6 +10,7 @@ import pytest
 
 import api.routes_chat as routes_chat
 import agent.tools as tools_mod
+from agent.countries import dumps
 from agent.tools import (
     MAX_TOOL_OUTPUT_CHARS,
     ToolContext,
@@ -143,7 +144,7 @@ def test_get_stock_matches_the_stock_page(ctx):
         "name": detail.name,
         "date": detail.quote.date,
         "close": detail.quote.close,
-        "change": detail.quote.change,
+        "change": "₹36.25",
         "ret_1d_pct": detail.quote.change_pct,
         "excess_1d_pts": detail.quote.excess_1d_pts,
         "prev_close": detail.quote.prev_close,
@@ -176,7 +177,7 @@ def test_get_stock_matches_the_stock_page(ctx):
         "above_sma_200": row.above_sma_200,
         "sentiment_7d": row.sentiment_7d.model_dump(),
     }
-    for key, value in expected.items():
+    for key, value in json.loads(dumps(expected)).items():  # percentages as they are shown
         assert data[key] == value, f"mismatch on {key}"
 
     # Verify a stock with missing fundamentals/indicators also matches
@@ -184,7 +185,20 @@ def test_get_stock_matches_the_stock_page(ctx):
     assert tcs_detail is not None
     _, tcs_data = _call(ctx, "get_stock", {"symbol": "TCS"})
     assert tcs_data["fundamentals"] is None and tcs_data["rsi_14"] is None
-    assert tcs_data["model"] == tcs_detail.model.model_dump()
+    assert tcs_data["model"] == json.loads(dumps(tcs_detail.model.model_dump()))
+
+
+def test_a_move_says_its_unit_and_percentages_are_short(ctx):
+    """The model wrote ₹0.30 as 0.3%, and 0.0561 as 0.56%."""
+    _, data = _call(ctx, "get_stock", {"symbol": "RELIANCE"})
+    assert data["change"] == "₹36.25"
+    _, rows = _call(ctx, "screen_stocks", {})
+    assert {row["symbol"]: row["change"] for row in rows["stocks"]}["RELIANCE"] == "₹36.25"
+    _, overview = _call(ctx, "get_market_overview", {})
+    assert overview["nifty"]["change"] == "100.00 points"
+    assert json.loads(dumps({"ret_1d_pct": 0.0561, "rows": [{"excess_pts": -0.0244, "rsi_14": 40.4512}], "x_pct": -0.001})) == {
+        "ret_1d_pct": 0.06, "rows": [{"excess_pts": -0.02, "rsi_14": 40.4512}], "x_pct": 0.0,
+    }
 
 
 def test_missing_value_is_null_not_zero(ctx):

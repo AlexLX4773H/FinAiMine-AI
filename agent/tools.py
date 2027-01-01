@@ -354,7 +354,7 @@ def _row_summary(
     }
     if period_fields is None:
         period_fields = {
-            "change": result.price(data, row.change, row.date),
+            "change": result.change(data, row.change, row.date),
             "ret_1d_pct": row.ret_1d_pct,
             "ret_1w_pct": row.ret_1w_pct,
             "ret_1m_pct": row.ret_1m_pct,
@@ -391,7 +391,7 @@ def _compact_mover(result: Result, data: MarketData, row: StockRow) -> dict[str,
             "symbol": row.symbol,
             "name": result.stock_name(data, row.name),
             "close": result.price(data, row.close, row.date),
-            "change": result.price(data, row.change, row.date),
+            "change": result.change(data, row.change, row.date),
             "ret_1d_pct": row.ret_1d_pct,
             "delivery_pct": row.delivery_pct,
             "delivery_spike": row.delivery_spike,
@@ -709,7 +709,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             "name": result.stock_name(data, detail.name),
             "date": detail.quote.date,
             "close": price(detail.quote.close),
-            "change": price(detail.quote.change),
+            "change": result.change(data, detail.quote.change, quote_day),
             "ret_1d_pct": detail.quote.change_pct,
             "ret_1w_pct": row.ret_1w_pct if row is not None else None,
             "ret_1m_pct": row.ret_1m_pct if row is not None else None,
@@ -997,7 +997,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         )
         level: dict[str, Any] = {
             "close": ov.nifty.close,
-            "change": ov.nifty.change,
+            "change": None if ov.nifty.change is None else f"{ov.nifty.change:,.2f} points",
             "change_pct": ov.nifty.change_pct,
             "date": ov.nifty.date,
         }

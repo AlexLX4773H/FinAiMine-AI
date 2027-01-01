@@ -227,7 +227,7 @@ def test_apple_from_the_indian_screen(india):
 
 def test_a_us_stock_on_its_own_screen_is_in_plain_dollars(american):
     stock = call(american, "get_stock", symbol="AAPL")
-    assert (stock["close"], stock["change"], stock["currency"], stock["country"]) == (210.0, 10.0, "USD", "US")
+    assert (stock["close"], stock["change"], stock["currency"], stock["country"]) == (210.0, "$10.00", "USD", "US")
     assert stock["fundamentals"]["market_cap"] == "$3.50 trillion"
     assert not {"other_screen", "fx_rate", "fx_note"} & stock.keys() and "₹" not in json.dumps(stock, ensure_ascii=False)
     assert not [key for key in stock if key.startswith("delivery")]
@@ -469,7 +469,7 @@ def test_the_us_screen_has_no_delivery_and_no_funds(american, india):
 
 def test_the_overview_of_each_country(india, american):
     home = call(american, "get_market_overview")
-    assert home["index"] == {"name": "S&P 500", "close": 6060.0, "change": 60.0, "change_pct": 1.0, "date": "2026-12-08", "unit": "points"}
+    assert home["index"] == {"name": "S&P 500", "close": 6060.0, "change": "60.00 points", "change_pct": 1.0, "date": "2026-12-08", "unit": "points"}
     assert "nifty" not in home and home["currency"] == "USD"
     assert home["movers"]["gainers"][0]["close"] == 210.0
     away = call(india, "get_market_overview", country="us")

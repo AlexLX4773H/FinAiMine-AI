@@ -12,6 +12,7 @@ import json
 from typing import Any
 
 from core.calc import rupees_text
+from core.forecasts import SHOWN_DP
 from core.markets import IN, US, Market, MarketId
 from core.money import FxRate, fx_on, money_text
 from core.stock_rows import normalise_symbol
@@ -80,8 +81,19 @@ def source_names(market: Market, source: str) -> str:
     return ",".join(market.db_prefix + table for table in source.split(","))
 
 
+def _short_percents(value: Any, key: str = "") -> Any:
+    """``value`` with its percentages at two decimals: the model wrote 0.0561 as 0.56%."""
+    if isinstance(value, dict):
+        return {name: _short_percents(item, name) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_short_percents(item, key) for item in value]
+    if isinstance(value, float) and key.endswith(("_pct", "_pts")):
+        return round(value, SHOWN_DP) + 0.0  # never -0.0
+    return value
+
+
 def dumps(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    return json.dumps(_short_percents(payload), ensure_ascii=False, allow_nan=False)
 
 
 def serialise(payload: dict[str, Any], list_targets: Sequence[tuple[dict[str, Any], str]] = ()) -> str:
@@ -177,6 +189,12 @@ class Result:
         if amount is None or not self.is_foreign(data):
             return amount
         return money_text(amount, data.market.id, self._screen.market.id, self._rate(day))
+
+    def change(self, data: MarketData, amount: float | None, day: str | None) -> str | None:
+        """A price's move as text with its currency: the model wrote a bare -0.3 as 0.3%."""
+        if self.is_foreign(data):
+            return self.price(data, amount, day)
+        return money_text(amount, data.market.id, data.market.id, None)
 
     def large(self, data: MarketData, amount: float | None, day: str | None) -> str | None:
         """A market value or yearly figure as text; ``day`` is the country's latest session."""
