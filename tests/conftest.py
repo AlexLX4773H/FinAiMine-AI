@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 from config.settings import Settings, load_settings
 from main import create_app
 from tests.factories import make_config_store, make_warehouse
+from tests.reads import Reads
 
 
 @pytest.fixture
@@ -37,3 +38,8 @@ def settings(tmp_path, wh_root, config_root) -> Settings:
 @pytest.fixture
 def client(settings) -> TestClient:
     return TestClient(create_app(settings))
+
+
+@pytest.fixture
+def reads(settings) -> Reads:
+    return Reads(settings)

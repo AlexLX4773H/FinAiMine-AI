@@ -4,11 +4,10 @@ Every field is required; "number | null" in the contract is ``float | None`` her
 value must be sent as an explicit null, never omitted and never 0.
 """
 
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from core.auth import Role
 
 
 class _Contract(BaseModel):
@@ -102,16 +101,7 @@ class CloseBar(_Contract):
     close: float | None
 
 
-# ---- GET /api/me -----------------------------------------------------------------------
-
-
-class Me(_Contract):
-    username: str
-    role: Role
-    predictions: bool
-
-
-# ---- GET /api/market/overview ----------------------------------------------------------
+# ---- market overview -------------------------------------------------------------------
 
 
 class NiftyOverview(_Contract):
@@ -177,7 +167,7 @@ class MarketOverview(_Contract):
     model: OverviewModel | None
 
 
-# ---- GET /api/stocks -------------------------------------------------------------------
+# ---- stock list ------------------------------------------------------------------------
 
 
 class StocksResponse(_Contract):
@@ -187,7 +177,7 @@ class StocksResponse(_Contract):
     stocks: list[StockRow]
 
 
-# ---- GET /api/stocks/{symbol} ----------------------------------------------------------
+# ---- stock detail ----------------------------------------------------------------------
 
 
 class Quote(_Contract):
@@ -263,7 +253,7 @@ class StockDetail(_Contract):
     sentiment_daily: list[SentimentDay]  # last 7 dates with data, oldest first
 
 
-# ---- GET /api/stocks/{symbol}/history, GET /api/index/nifty50/history ------------------
+# ---- stock and index history -----------------------------------------------------------
 
 
 class HistoryBar(_Contract):
@@ -320,18 +310,6 @@ class FundDetail(_Contract):
     history_points: int
 
 
-class NavPoint(_Contract):
-    date: str
-    nav: float | None
-
-
-class FundNav(_Contract):
-    as_of: str | None
-    source: str
-    code: str
-    points: list[NavPoint]
-
-
 # ---- news ------------------------------------------------------------------------------
 
 
@@ -378,22 +356,3 @@ class SearchResult(_Contract):
 
 class SearchResponse(_Contract):
     results: list[SearchResult]
-
-
-# ---- saved UI state --------------------------------------------------------------------
-
-
-class StateOut(_Contract):
-    key: str
-    value: Any | None
-    version: int
-
-
-class StatePutIn(_Contract):
-    value: Any
-    version: int
-
-
-class StatePutOut(_Contract):
-    key: str
-    version: int

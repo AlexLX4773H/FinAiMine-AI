@@ -1,28 +1,17 @@
 import json
 
-import httpx
 import pyarrow as pa
-import pytest
-from fastapi.testclient import TestClient
 
-from config.settings import load_settings
-from core.auth import SessionChecker
 from core.market import build_market_overview
 from core.stock_rows import STOCK_SOURCE, STOCK_SOURCE_NO_PREDICTIONS
-from main import create_app
 from tests.factories import (
     FUNDAMENTALS_SCHEMA,
     PREDICTIONS_SCHEMA,
     SENTIMENT_AGG_SCHEMA,
 )
-from tests.test_history import _NobodySignedIn
+from tests.reads import Reads
+from tests.test_news import run as news
 from tests.test_stocks import custom_world, prediction, sentiment, stock
-
-
-def overview(client) -> dict:
-    response = client.get("/api/market/overview")
-    assert response.status_code == 200, response.text
-    return response.json()
 
 
 def symbols(rows: list[dict]) -> list[str]:
@@ -52,40 +41,40 @@ def tickers_of(*symbols_: str) -> list[str]:
 # ---- the fixture world -----------------------------------------------------------------
 
 
-def test_shape_as_of_and_source(client):
-    body = overview(client)
+def test_shape_as_of_and_source(reads):
+    body = reads.overview()
     assert set(body) == {"as_of", "source", "nifty", "breadth", "movers", "map", "sentiment", "model"}
     assert body["as_of"] == "2026-12-09"
     assert body["source"] == STOCK_SOURCE == "gold_stock_features,gold_sentiment_agg,gold_predictions,silver_fundamentals"
 
 
-def test_breadth_counts(client):
+def test_breadth_counts(reads):
     # RELIANCE is up; TCS is flat (0.0 exactly); INFY has no close and HDFCBANK has no rows (both null).
-    assert overview(client)["breadth"] == {"up": 1, "down": 0, "unchanged": 1, "missing": 2, "delivery_spikes": 1}
+    assert reads.overview()["breadth"] == {"up": 1, "down": 0, "unchanged": 1, "missing": 2, "delivery_spikes": 1}
 
 
-def test_gainers_first_is_reliance(client):
-    body = overview(client)
+def test_gainers_first_is_reliance(reads):
+    body = reads.overview()
     assert symbols(body["movers"]["gainers"]) == ["RELIANCE"]
     assert body["movers"]["losers"] == []  # TCS is 0.0, INFY and HDFCBANK are null: none of them lose
-    assert body["movers"]["gainers"][0] == stock(client, "RELIANCE")  # the very same row as /api/stocks
+    assert body["movers"]["gainers"][0] == stock(reads, "RELIANCE")  # the very same row as the stock list's
 
 
-def test_delivery_spikes_only_flagged_rows(client):
-    spikes = overview(client)["movers"]["delivery_spikes"]
+def test_delivery_spikes_only_flagged_rows(reads):
+    spikes = reads.overview()["movers"]["delivery_spikes"]
     assert symbols(spikes) == ["RELIANCE"]
     assert all(r["delivery_spike"] for r in spikes)
 
 
-def test_most_news_and_most_covered_rank_by_last_session_count(client):
-    body = overview(client)
+def test_most_news_and_most_covered_rank_by_last_session_count(reads):
+    body = reads.overview()
     assert symbols(body["movers"]["most_news"]) == ["RELIANCE", "TCS"]
     assert body["sentiment"]["most_covered"] == [{"symbol": "RELIANCE", "count": 4}, {"symbol": "TCS", "count": 1}]
     assert body["sentiment"]["last_session"] == {"bullish": 3, "bearish": 1, "neutral": 1}
 
 
-def test_sentiment_daily_14_len(client):
-    daily = overview(client)["sentiment"]["daily_14"]
+def test_sentiment_daily_14_len(reads):
+    daily = reads.overview()["sentiment"]["daily_14"]
     assert len(daily) == 14
     dates = [d["date"] for d in daily]
     assert dates == sorted(dates) and dates[-1] == "2026-12-09"
@@ -93,8 +82,8 @@ def test_sentiment_daily_14_len(client):
     assert daily[-1] == {"date": "2026-12-09", "bullish": 3, "bearish": 1, "neutral": 1}  # RELIANCE + TCS
 
 
-def test_model_rows_and_top_lists(client):
-    model = overview(client)["model"]
+def test_model_rows_and_top_lists(reads):
+    model = reads.overview()["model"]
     assert model["rows_total"] == 2 and model["rows_beating"] == 2
     assert model["as_of_date"] == "2026-12-09"
     assert model["top_up"][0]["symbol"] == "RELIANCE"
@@ -126,8 +115,8 @@ def test_model_top_lists_include_all_eligible_when_none_beat(tmp_path):
     assert model.rows_beating == 0 and model.rows_total == 2
 
 
-def test_nifty_block(client):
-    nifty = overview(client)["nifty"]
+def test_nifty_block(reads):
+    nifty = reads.overview()["nifty"]
     assert nifty["close"] == 20100.0
     assert nifty["change"] == 100.0
     assert nifty["change_pct"] == 0.5
@@ -139,8 +128,8 @@ def test_nifty_block(client):
     assert bars[-1] == {"date": "2026-12-09", "close": 20100.0}
 
 
-def test_map_has_every_enabled_stock(client):
-    entries = overview(client)["map"]
+def test_map_has_every_enabled_stock(reads):
+    entries = reads.overview()["map"]
     assert symbols(entries) == ["HDFCBANK", "INFY", "RELIANCE", "TCS"]
     by_symbol = {e["symbol"]: e for e in entries}
     assert by_symbol["RELIANCE"] == {
@@ -319,18 +308,18 @@ def test_sentiment_dated_after_the_last_session_never_leaks(tmp_path):
         moves(RELIANCE=(50.0, 51.0)),
         gold_sentiment_agg=(rows, SENTIMENT_AGG_SCHEMA),
     )
-    client = TestClient(create_app(settings))
-    body = overview(client)
+    reads = Reads(settings)
+    body = reads.overview()
     assert body["as_of"] == "2026-12-09"
     daily = body["sentiment"]["daily_14"]
     assert [d["date"] for d in daily] == ["2026-12-08", "2026-12-09"]
     assert daily[-1] == {"date": "2026-12-09", "bullish": 2, "bearish": 1, "neutral": 0}
     assert body["sentiment"]["last_session"] == {"bullish": 2, "bearish": 1, "neutral": 0}  # the last bar's counts
     assert body["sentiment"]["most_covered"] == [{"symbol": "RELIANCE", "count": 4}]
-    detail = client.get("/api/stocks/RELIANCE").json()
+    detail = reads.stock("RELIANCE")
     assert [d["date"] for d in detail["sentiment_daily"]] == ["2026-12-08", "2026-12-09"]
     assert detail["sentiment_daily"][-1]["avg"] == 0.2
-    assert stock(client, "RELIANCE")["sentiment_7d"] == {"bullish": 3, "bearish": 1, "neutral": 0, "avg": 0.15}
+    assert stock(reads, "RELIANCE")["sentiment_7d"] == {"bullish": 3, "bearish": 1, "neutral": 0, "avg": 0.15}
 
 
 # ---- the model block -------------------------------------------------------------------
@@ -484,25 +473,7 @@ def test_overview_is_one_snapshot(tmp_path):
     assert result.as_of == result.nifty.date == result.movers.gainers[0].date == "2026-12-09"
 
 
-# ---- auth ------------------------------------------------------------------------------
-
-
-def test_overview_requires_login(wh_root, config_root, tmp_path):
-    settings = load_settings(
-        {
-            "FINAIMINE_AUTH_MODE": "session",
-            "WORKSPACE_URL": "http://workspace.test:8090",
-            "UI_ORIGINS": "http://casaos.local:5173",
-            "DELTA_WAREHOUSE_PATH": str(wh_root),
-            "CONFIG_STORE_PATH": str(config_root),
-            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
-            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
-            "CHAT_WARMUP": "false",
-        }
-    )
-    response = TestClient(create_app(settings, session_checker=_NobodySignedIn())).get("/api/market/overview")
-    assert response.status_code == 401
-    assert response.json() == {"detail": "login required"}
+# ---- predictions switched off ----------------------------------------------------------
 
 
 FORBIDDEN_PREDICTION_TERMS = (
@@ -521,113 +492,56 @@ FORBIDDEN_PREDICTION_TERMS = (
 )
 
 
-def _session_client(wh_root, config_root, tmp_path) -> TestClient:
-    def whoami(request: httpx.Request) -> httpx.Response:
-        cookie = request.headers.get("cookie", "")
-        identities = {
-            "finaimine_ui_session=viewer-off": {"user": "val", "role": "viewer", "predictions": False},
-            "finaimine_ui_session=viewer-on": {"user": "val", "role": "viewer", "predictions": True},
-            "finaimine_ui_session=reader-off": {"user": "alex", "role": "reader", "predictions": False},
-            "finaimine_ui_session=reader-on": {"user": "alex", "role": "reader", "predictions": True},
-        }
-        if cookie in identities:
-            return httpx.Response(200, json=identities[cookie])
-        return httpx.Response(401, json={"detail": "login required"})
-
-    settings = load_settings(
-        {
-            "FINAIMINE_AUTH_MODE": "session",
-            "WORKSPACE_URL": "http://workspace.test:8090",
-            "UI_ORIGINS": "http://casaos.local:5173",
-            "DELTA_WAREHOUSE_PATH": str(wh_root),
-            "CONFIG_STORE_PATH": str(config_root),
-            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
-            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
-            "CHAT_WARMUP": "false",
-        }
-    )
-    checker = SessionChecker("http://workspace.test:8090", transport=httpx.MockTransport(whoami))
-    return TestClient(create_app(settings, session_checker=checker))
-
-
-def _assert_no_prediction_terms(payload: dict) -> None:
+def _assert_no_prediction_terms(payload: dict | list) -> None:
     encoded = json.dumps(payload)
     for term in FORBIDDEN_PREDICTION_TERMS:
-        assert term not in encoded, f"Unexpected prediction term {term!r} in response"
+        assert term not in encoded, f"Unexpected prediction term {term!r} in the answer"
 
 
-@pytest.mark.parametrize("cookie", ["viewer-off", "reader-off"])
-def test_http_routes_hide_predictions_and_never_mutate_cached_rows(wh_root, config_root, tmp_path, cookie):
-    c = _session_client(wh_root, config_root, tmp_path)
-
-    # First hit as viewer/predictions=False (cold cache)
-    c.cookies.set("finaimine_ui_session", cookie)
-    ov_hidden = c.get("/api/market/overview").json()
-    assert ov_hidden["model"] is None
-    assert "model" in ov_hidden
+def test_hidden_predictions_stay_hidden_and_never_mutate_cached_rows(reads):
+    # First read without predictions (cold cache)
+    ov_hidden = reads.overview(predictions=False)
+    assert "model" in ov_hidden and ov_hidden["model"] is None
     assert ov_hidden["source"] == STOCK_SOURCE_NO_PREDICTIONS
-    assert "gold_predictions" not in ov_hidden["source"]
     for group in ("gainers", "losers", "delivery_spikes", "most_news"):
         assert all(row["model"] is None for row in ov_hidden["movers"][group])
     _assert_no_prediction_terms(ov_hidden)
 
-    stocks_hidden = c.get("/api/stocks").json()
+    stocks_hidden = reads.stocks(predictions=False)
     assert stocks_hidden["source"] == STOCK_SOURCE_NO_PREDICTIONS
     assert all(row["model"] is None for row in stocks_hidden["stocks"])
     _assert_no_prediction_terms(stocks_hidden)
 
-    detail_hidden = c.get("/api/stocks/RELIANCE").json()
+    detail_hidden = reads.stock("RELIANCE", predictions=False)
     assert detail_hidden["source"] == STOCK_SOURCE_NO_PREDICTIONS
     assert "model" in detail_hidden and detail_hidden["model"] is None
     _assert_no_prediction_terms(detail_hidden)
 
-    # Reader immediately after gets full predictions (viewer call did not poison memoised cache)
-    c.cookies.set("finaimine_ui_session", "reader-on")
-    ov_reader = c.get("/api/market/overview").json()
-    assert ov_reader["model"] is not None and ov_reader["model"]["rows_beating"] == 2
-    assert ov_reader["source"] == STOCK_SOURCE
-    assert ov_reader["movers"]["gainers"][0]["model"] is not None
+    # A read with predictions right after gets them all (the first read did not poison the memoised cache)
+    ov_shown = reads.overview()
+    assert ov_shown["model"] is not None and ov_shown["model"]["rows_beating"] == 2
+    assert ov_shown["source"] == STOCK_SOURCE
+    assert ov_shown["movers"]["gainers"][0]["model"] is not None
+    assert reads.stocks()["source"] == STOCK_SOURCE
+    assert stock(reads, "RELIANCE")["model"] is not None
+    detail_shown = reads.stock("RELIANCE")
+    assert detail_shown["source"] == STOCK_SOURCE and detail_shown["model"] is not None
 
-    stocks_reader = c.get("/api/stocks").json()
-    assert stocks_reader["source"] == STOCK_SOURCE
-    reliance_reader = next(r for r in stocks_reader["stocks"] if r["symbol"] == "RELIANCE")
-    assert reliance_reader["model"] is not None
-
-    detail_reader = c.get("/api/stocks/RELIANCE").json()
-    assert detail_reader["source"] == STOCK_SOURCE
-    assert detail_reader["model"] is not None
-
-    # Viewer immediately after reader still sees no predictions (reader call did not leak)
-    c.cookies.set("finaimine_ui_session", cookie)
-    ov_hidden_again = c.get("/api/market/overview").json()
+    # And without them again: still none (the read with predictions did not leak)
+    ov_hidden_again = reads.overview(predictions=False)
     assert ov_hidden_again["model"] is None
     assert all(row["model"] is None for row in ov_hidden_again["movers"]["gainers"])
     _assert_no_prediction_terms(ov_hidden_again)
-    _assert_no_prediction_terms(c.get("/api/stocks").json())
-    _assert_no_prediction_terms(c.get("/api/stocks/RELIANCE").json())
+    _assert_no_prediction_terms(reads.stocks(predictions=False))
+    _assert_no_prediction_terms(reads.stock("RELIANCE", predictions=False))
 
-    # Other read endpoints also carry no prediction fields.
-    for path in (
-        "/api/stocks/RELIANCE/history",
-        "/api/index/nifty50/history",
-        "/api/search?q=rel",
-        "/api/news",
-        "/api/funds",
-        "/api/funds/120716",
+    # The other reads carry no prediction fields at all.
+    for answer in (
+        reads.history("RELIANCE"),
+        reads.nifty(),
+        reads.search("rel"),
+        news(reads.wh, reads.uni).model_dump(mode="json"),
+        reads.funds(),
+        reads.fund("120716"),
     ):
-        resp = c.get(path)
-        assert resp.status_code == 200, path
-        _assert_no_prediction_terms(resp.json())
-
-
-def test_viewer_with_predictions_enabled_sees_http_predictions(wh_root, config_root, tmp_path):
-    c = _session_client(wh_root, config_root, tmp_path)
-    c.cookies.set("finaimine_ui_session", "viewer-on")
-    ov = c.get("/api/market/overview").json()
-    assert ov["source"] == STOCK_SOURCE
-    assert ov["model"] is not None and ov["model"]["rows_beating"] == 2
-    stocks = c.get("/api/stocks").json()
-    assert stocks["source"] == STOCK_SOURCE
-    assert next(r for r in stocks["stocks"] if r["symbol"] == "RELIANCE")["model"] is not None
-    detail = c.get("/api/stocks/RELIANCE").json()
-    assert detail["source"] == STOCK_SOURCE and detail["model"] is not None
+        _assert_no_prediction_terms(answer)

@@ -1,4 +1,4 @@
-"""FastAPI dependencies shared by the platform routes."""
+"""FastAPI dependencies shared by the chat and workspace routes."""
 
 import logging
 from collections.abc import Callable
@@ -14,9 +14,7 @@ from config.settings import Settings
 from core.auth import UI_SESSION_COOKIE, User, WorkspaceUnavailable
 from core.chat_store import ChatStore
 from core.markets import IN, MARKETS, US, Market, MarketId
-from core.state_store import StateStore
 from core.universe import Universe, load_universe
-from core.warehouse import Warehouse
 
 logger = logging.getLogger(__name__)
 EXPECTED_USER_HEADER = "X-FinAiMine-Expected-User"
@@ -26,14 +24,6 @@ EXPECTED_ACCOUNT_HEADER = "X-FinAiMine-Expected-Account"
 
 def get_settings(request: HTTPConnection) -> Settings:
     return request.app.state.settings
-
-
-def get_warehouse(request: Request) -> Warehouse:
-    return request.app.state.warehouse
-
-
-def get_state_store(request: Request) -> StateStore:
-    return request.app.state.state_store
 
 
 def get_chat_store(request: Request) -> ChatStore:
@@ -53,13 +43,8 @@ def get_ollama_client(request: Request) -> httpx.AsyncClient:
     return request.app.state.ollama_client()
 
 
-def get_universe(request: Request) -> Universe:
-    settings = get_settings(request)
-    return load_universe(settings.config_store_path, get_warehouse(request))
-
-
 def get_universe_of(request: Request) -> Callable[[MarketId], Universe]:
-    """Loads a country's universe when asked. Only the chat needs both: every other route is India's."""
+    """Loads a country's universe when asked."""
     state = request.app.state
     warehouses = {IN.id: state.warehouse, US.id: state.us_warehouse}
     return lambda market: load_universe(state.settings.config_store_path, warehouses[market], market=MARKETS[market])
@@ -119,11 +104,6 @@ def require_json_write(request: Request, user: User = Depends(current_user)) -> 
     if not origin_allowed(request):
         raise HTTPException(403, "Origin not allowed.")
     require_expected_account(request, user)
-
-
-def today_ist() -> date:
-    """Today's date in India (a dependency so tests can pin it)."""
-    return today_in(IN)
 
 
 def today_in(market: Market) -> date:

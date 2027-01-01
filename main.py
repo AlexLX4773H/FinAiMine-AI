@@ -13,8 +13,6 @@ import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
-from starlette.datastructures import MutableHeaders
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 import uvicorn
 
 from agent.countries import MarketData
@@ -31,45 +29,17 @@ from core.prepare import keep_prepared
 from core.state_store import StateStore
 from core.universe import Universe, load_universe
 from core.warehouse import Warehouse
-from api.routes_me import router as me_router
-from api.routes_index import router as index_router
-from api.routes_market import router as market_router
-from api.routes_funds import router as funds_router
-from api.routes_news import router as news_router
-from api.routes_search import router as search_router
 from api.routes_chat import router as chat_router
-from api.routes_stocks import router as stocks_router
 from api.routes_workspace_assistant import router as workspace_assistant_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per whoami cache miss is noise
 logger = logging.getLogger("FinAiMine-AI")
 
-PRIVATE_PATH = "/api/me"
 DEV_MODE_WARNING = (
     "FINAIMINE_AUTH_MODE is 'dev': everyone is signed in as admin and the API docs are served. "
     "Never use dev mode when deployed."
 )
-
-
-class PrivateNoStore:
-    """Sets ``Cache-Control: private, no-store`` on every ``/api/me`` and ``/api/me/*`` response, errors included."""
-
-    def __init__(self, app: ASGIApp) -> None:
-        self.app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        path = scope.get("path", "")
-        if scope["type"] != "http" or not (path == PRIVATE_PATH or path.startswith(PRIVATE_PATH + "/")):
-            await self.app(scope, receive, send)
-            return
-
-        async def send_private(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                MutableHeaders(scope=message)["Cache-Control"] = "private, no-store"
-            await send(message)
-
-        await self.app(scope, receive, send_private)
 
 
 def create_app(
@@ -135,8 +105,7 @@ def create_app(
     app = FastAPI(
         title="Fin AI Mine API",
         description=(
-            "Platform API for the Fin AI Mine UI: Indian stocks, mutual funds, market, news, search "
-            "and per-user saved state, read from the shared Delta warehouse, plus the chat agent. "
+            "The chat agent for the Fin AI Mine UI and workspace, answering from the shared Delta warehouse. "
             "Every endpoint except /api/health needs a signed-in user."
         ),
         version="1.0.0",
@@ -203,15 +172,7 @@ def create_app(
         allow_methods=["GET", "PUT", "POST", "PATCH", "DELETE"],
         allow_headers=["Content-Type", SESSION_SCOPE_HEADER, EXPECTED_USER_HEADER, EXPECTED_ACCOUNT_HEADER],
     )
-    app.add_middleware(PrivateNoStore)
 
-    app.include_router(me_router)
-    app.include_router(index_router)
-    app.include_router(market_router)
-    app.include_router(funds_router)
-    app.include_router(news_router)
-    app.include_router(search_router)
-    app.include_router(stocks_router)
     app.include_router(chat_router)
     app.include_router(workspace_assistant_router)
 

@@ -4,28 +4,19 @@ from datetime import date
 import pandas as pd
 import pyarrow as pa
 import pytest
-from fastapi.testclient import TestClient
 
-from config.settings import load_settings
 from core.calc import iso_dates
 from core.stock_rows import _own_rows, build_nifty_history, build_stock_history, build_stocks_response, load_snapshot
 from core.universe import Universe, UniverseStock, load_universe
 from core.warehouse import Warehouse
-from main import create_app
 from tests.factories import DOUBLE, STRING, _write
 from tests.test_stocks import custom_world, two_sessions
 
 HISTORY_SOURCE = "gold_stock_features"
 
 
-def history(client, symbol: str = "RELIANCE", **params) -> dict:
-    response = client.get(f"/api/stocks/{symbol}/history", params=params)
-    assert response.status_code == 200, response.text
-    return response.json()
-
-
-def test_history_all_bars_oldest_first(client):
-    body = history(client)
+def test_history_all_bars_oldest_first(reads):
+    body = reads.history("RELIANCE")
     dates = [b["date"] for b in body["bars"]]
     assert body["symbol"] == "RELIANCE"
     assert body["as_of"] == "2026-12-09"
@@ -39,8 +30,8 @@ def test_history_all_bars_oldest_first(client):
     }  # fmt: skip
 
 
-def test_history_bar_values(client):
-    last = history(client)["bars"][-1]
+def test_history_bar_values(reads):
+    last = reads.history("RELIANCE")["bars"][-1]
     assert last == {
         "date": "2026-12-09",
         "open": 2936.25,
@@ -55,32 +46,27 @@ def test_history_bar_values(client):
     }
 
 
-def test_history_from_to_inclusive(client):
-    body = history(client, **{"from": "2026-12-03", "to": "2026-12-09"})
+def test_history_from_to_inclusive(reads):
+    body = reads.history("RELIANCE", date(2026, 12, 3), date(2026, 12, 9))
     assert [b["date"] for b in body["bars"]] == [
         "2026-12-03", "2026-12-04", "2026-12-07", "2026-12-08", "2026-12-09",
     ]  # fmt: skip
     assert body["as_of"] == "2026-12-09"  # the snapshot's, not the window's
 
 
-def test_history_one_sided_bounds(client):
-    assert [b["date"] for b in history(client, **{"from": "2026-12-08"})["bars"]] == ["2026-12-08", "2026-12-09"]
-    assert [b["date"] for b in history(client, to="2023-09-04")["bars"]] == ["2023-09-01", "2023-09-04"]
+def test_history_one_sided_bounds(reads):
+    assert [b["date"] for b in reads.history("RELIANCE", start=date(2026, 12, 8))["bars"]] == ["2026-12-08", "2026-12-09"]
+    assert [b["date"] for b in reads.history("RELIANCE", end=date(2023, 9, 4))["bars"]] == ["2023-09-01", "2023-09-04"]
 
 
-def test_history_from_after_to_is_empty(client):
-    body = history(client, **{"from": "2026-12-09", "to": "2026-12-03"})
+def test_history_from_after_to_is_empty(reads):
+    body = reads.history("RELIANCE", date(2026, 12, 9), date(2026, 12, 3))
     assert body["bars"] == []
     assert body["symbol"] == "RELIANCE" and body["as_of"] == "2026-12-09"
 
 
-@pytest.mark.parametrize("params", [{"from": "yesterday"}, {"to": "2026-13-40"}, {"from": "09/12/2026"}])
-def test_history_invalid_date_is_422(client, params):
-    assert client.get("/api/stocks/RELIANCE/history", params=params).status_code == 422
-
-
-def test_history_nulls_kept(client):
-    last = history(client, "INFY")["bars"][-1]
+def test_history_nulls_kept(reads):
+    last = reads.history("INFY")["bars"][-1]
     assert last["date"] == "2026-12-09"
     assert last["close"] is None and last["open"] is None and last["volume"] is None
     assert last["delivery_pct"] is None
@@ -88,8 +74,8 @@ def test_history_nulls_kept(client):
     assert last["news_count"] is None and last["avg_sentiment"] is None
 
 
-def test_history_reliance_spike_flag(client):
-    bars = history(client)["bars"]
+def test_history_reliance_spike_flag(reads):
+    bars = reads.history("RELIANCE")["bars"]
     assert bars[-1]["delivery_spike"] is True
     assert bars[-2]["delivery_spike"] is False  # ratio 1.0
 
@@ -102,28 +88,20 @@ def test_history_spike_ratio_comes_from_settings(settings, wh_root, config_root)
     assert build_stock_history(wh, uni, lowered, "TCS", None, None).bars[-1].delivery_spike is True
 
 
-def test_history_symbol_is_case_insensitive_and_normalised(client):
-    assert history(client, "reliance.ns")["symbol"] == "RELIANCE"
+def test_history_symbol_is_case_insensitive_and_normalised(reads):
+    assert reads.history("reliance.ns")["symbol"] == "RELIANCE"
 
 
-def test_history_enabled_stock_without_rows_is_200_empty(client):
-    body = history(client, "HDFCBANK")
+def test_history_of_an_enabled_stock_without_rows_is_empty(reads):
+    body = reads.history("HDFCBANK")
     assert body["bars"] == []
     assert body["symbol"] == "HDFCBANK"
     assert body["as_of"] == "2026-12-09"
     assert body["source"] == HISTORY_SOURCE
 
 
-def test_history_unknown_404(client):
-    response = client.get("/api/stocks/XYZ/history")
-    assert response.status_code == 404
-    assert response.json() == {"detail": "FinAiMine doesn't track XYZ."}
-
-
-def test_history_disabled_and_nifty_are_404(client):
-    wipro = client.get("/api/stocks/WIPRO/history")
-    assert wipro.status_code == 404 and wipro.json()["detail"] == "FinAiMine doesn't track WIPRO."
-    assert client.get("/api/stocks/%5ENSEI/history").status_code == 404
+def test_unknown_and_disabled_stocks_and_the_nifty_have_no_stock_history(reads):
+    assert [reads.history(symbol) for symbol in ("XYZ", "WIPRO", "^NSEI")] == [None, None, None]
 
 
 def test_history_bars_are_the_stocks_own_rows_only(tmp_path):
@@ -163,9 +141,9 @@ def test_history_without_a_date_column_is_empty_not_an_error(tmp_path, settings)
 
 
 @pytest.mark.parametrize(("symbol", "expected"), [("RELIANCE", True), ("TCS", False)])
-def test_history_latest_spike_flag_is_the_stocks_row_flag(client, symbol, expected):
-    row = next(s for s in client.get("/api/stocks").json()["stocks"] if s["symbol"] == symbol)
-    assert history(client, symbol)["bars"][-1]["delivery_spike"] is row["delivery_spike"] is expected
+def test_history_latest_spike_flag_is_the_stocks_row_flag(reads, symbol, expected):
+    row = next(s for s in reads.stocks()["stocks"] if s["symbol"] == symbol)
+    assert reads.history(symbol)["bars"][-1]["delivery_spike"] is row["delivery_spike"] is expected
 
 
 def test_history_dates_are_normalised(tmp_path):
@@ -197,10 +175,8 @@ def test_history_keeps_rows_whose_date_format_differs(tmp_path):
     assert [(b.date, b.close) for b in body.bars] == [("2026-12-08", 50.0), ("2026-12-09", 51.0)]
 
 
-def test_nifty_history(client):
-    response = client.get("/api/index/nifty50/history")
-    assert response.status_code == 200
-    body = response.json()
+def test_nifty_history(reads):
+    body = reads.nifty()
     assert body["as_of"] == "2026-12-09"
     assert body["source"] == HISTORY_SOURCE
     assert body["bars"][-1] == {"date": "2026-12-09", "close": 20100.0}
@@ -209,15 +185,10 @@ def test_nifty_history(client):
     assert dates == sorted(dates) and dates[0] == "2023-09-01"
 
 
-def test_nifty_history_from_to_inclusive(client):
-    body = client.get("/api/index/nifty50/history", params={"from": "2026-12-08", "to": "2026-12-09"}).json()
+def test_nifty_history_from_to_inclusive(reads):
+    body = reads.nifty(date(2026, 12, 8), date(2026, 12, 9))
     assert [b["date"] for b in body["bars"]] == ["2026-12-08", "2026-12-09"]
-    reversed_window = client.get("/api/index/nifty50/history", params={"from": "2026-12-09", "to": "2026-12-08"})
-    assert reversed_window.json()["bars"] == []
-
-
-def test_nifty_history_invalid_date_is_422(client):
-    assert client.get("/api/index/nifty50/history", params={"from": "nope"}).status_code == 422
+    assert reads.nifty(date(2026, 12, 9), date(2026, 12, 8))["bars"] == []
 
 
 def test_nifty_history_without_nifty_rows_is_empty_not_invented(tmp_path):
@@ -233,27 +204,3 @@ def test_nifty_history_keeps_a_null_close(tmp_path):
     _, wh, _ = custom_world(tmp_path, ["RELIANCE.NS"], rows)
     body = build_nifty_history(wh, None, None)
     assert [(b.date, b.close) for b in body.bars] == [("2026-12-08", 100.0), ("2026-12-09", None)]
-
-
-class _NobodySignedIn:
-    def check(self, cookie):
-        return None
-
-
-@pytest.mark.parametrize("path", ["/api/stocks/RELIANCE/history", "/api/index/nifty50/history"])
-def test_history_routes_require_login(wh_root, config_root, tmp_path, path):
-    settings = load_settings(
-        {
-            "FINAIMINE_AUTH_MODE": "session",
-            "WORKSPACE_URL": "http://workspace.test:8090",
-            "UI_ORIGINS": "http://casaos.local:5173",
-            "DELTA_WAREHOUSE_PATH": str(wh_root),
-            "CONFIG_STORE_PATH": str(config_root),
-            "STATE_DB_PATH": str(tmp_path / "state" / "user_state.db"),
-            "CHAT_DB_PATH": str(tmp_path / "chat.db"),
-            "CHAT_WARMUP": "false",
-        }
-    )
-    response = TestClient(create_app(settings, session_checker=_NobodySignedIn())).get(path)
-    assert response.status_code == 401
-    assert response.json() == {"detail": "login required"}

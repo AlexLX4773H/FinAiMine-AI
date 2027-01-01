@@ -454,7 +454,7 @@ def strip_row_model(row: StockRow) -> StockRow:
 def build_stocks_response(
     wh: Warehouse, uni: Universe, s: Settings, *, predictions: bool = True
 ) -> StocksResponse:
-    """The ``GET /api/stocks`` body; ``as_of`` comes from the same snapshot as the rows."""
+    """Every enabled stock's row; ``as_of`` comes from the same snapshot as the rows."""
     t = load_snapshot(wh)
     rows, nifty_spark_30 = rows_for(wh, t, uni, s)
     if not predictions:
