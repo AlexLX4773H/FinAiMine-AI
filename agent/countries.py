@@ -123,6 +123,11 @@ def _tracked(data: MarketData, raw: str) -> UniverseStock | None:
     return next((stock for stock in data.universe.stocks if stock.symbol in names), None)
 
 
+def points_text(level: float | None) -> str | None:
+    """An index level or move as text: the model wrote a bare one with a currency."""
+    return None if level is None else f"{level:,.2f} points"
+
+
 class Result:
     """One tool result in the making: finds its stocks, writes its amounts and says which country it is from.
 

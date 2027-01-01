@@ -93,6 +93,7 @@ _NOISE_RE = re.compile(
         ]
     )
 )
+_LEVEL_RE = re.compile(r"(-?[\d,]+\.\d\d) points")  # an index level or move, as the tools write it
 _NUMBER_RE = re.compile(
     r"(?:(?P<sign>[+\-\u2212])(?P<money>₹|Rs\.?|INR|US\$|\$|USD)\s*"
     r"|(?P<money2>₹|Rs\.?|INR|US\$|\$|USD)\s*(?P<inner_sign>[+\-\u2212])?"
@@ -409,6 +410,8 @@ def _is_index(node: dict, key: str) -> bool:
 def _walk(node: Any, key: str, entity: str, out: list[Leaf], *, unit: str, pairable: bool = True) -> None:
     if node is None or isinstance(node, bool):
         return
+    if isinstance(node, str) and (level := _LEVEL_RE.fullmatch(node)):
+        node, unit = float(level[1].replace(",", "")), POINTS
     if isinstance(node, (int, float)):
         if math.isfinite(node):
             shown = unit if _is_money(key) else ""

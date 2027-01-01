@@ -22,6 +22,7 @@ from agent.countries import (
     describe,
     dumps,
     index_of,
+    points_text,
     serialise,
     source_names,
 )
@@ -663,8 +664,10 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
                 row = item.model_dump()
                 if item.kind == "stock":
                     row["last"] = result.price(data, item.last, snap_day)
-                elif item.kind == "index" and (american or result.is_foreign(data)):
-                    row["unit"] = "points"
+                elif item.kind == "index":
+                    row["last"] = points_text(item.last)
+                    if american or result.is_foreign(data):
+                        row["unit"] = "points"
                 if result.is_foreign(data):
                     row["screen"] = result.name(data)
                 results.append(row)
@@ -792,7 +795,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
         )
 
         def close_on(close: float | None, day: str | None) -> float | str | None:
-            return close if index is not None else result.price(data, close, day)
+            return points_text(close) if index is not None else result.price(data, close, day)
 
         valid = [(bar.date, bar.close) for bar in window if bar.close is not None]
         if valid:
@@ -805,6 +808,9 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             low = None
 
         converted = index is None and result.is_foreign(data)
+        points = _change_points(window) if converted else _sample_points(window)
+        if index is not None:
+            points = [{**point, "close": points_text(point["close"])} for point in points]
         payload: dict[str, Any] = {
             "source": source_names(data.market, source),
             "as_of": as_of,
@@ -819,7 +825,7 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             "low": low,
             "max_drawdown_pct": _max_drawdown_pct(window),
             **period_fields,
-            "points": _change_points(window) if converted else _sample_points(window),
+            "points": points,
         }
         if index is not None and (american or result.is_foreign(data)):
             payload["unit"] = "points"
@@ -996,8 +1002,8 @@ def make_tools(ctx: ToolContext) -> list[BaseTool]:
             data, {name: [_compact_mover(result, data, r) for r in rows] for name, rows in movers.items()}
         )
         level: dict[str, Any] = {
-            "close": ov.nifty.close,
-            "change": None if ov.nifty.change is None else f"{ov.nifty.change:,.2f} points",
+            "close": points_text(ov.nifty.close),
+            "change": points_text(ov.nifty.change),
             "change_pct": ov.nifty.change_pct,
             "date": ov.nifty.date,
         }

@@ -683,6 +683,17 @@ def test_plain_numbers_beside_the_other_countrys_text_are_in_the_screens_currenc
     assert len(wrong_units("TCS $3,200.00", tool_values(calls))) == 1
 
 
+def test_an_index_level_written_with_its_unit_is_checked_like_a_number():
+    calls = [_call("get_market_overview", {"nifty": {"close": "25,275.50 points", "change": "-34.40 points"}, "stock": {"close": 2506.0}})]
+    values = tool_values(calls)
+    assert wrong_units("The NIFTY 50 closed at 25,275.50 points.", values) == []
+    assert any("index level" in flag for flag in wrong_units("The NIFTY 50 closed at ₹25,275.50.", values))
+    assert wrong_units("TCS closed at ₹2,506.00.", values) == []
+    history = {"symbol": "nifty50", "start_close": "24,005.85 points", "end_close": "25,275.50 points"}
+    answer = "NIFTY 50: 25,275.50, which is 1,269.65 above 24,005.85."
+    assert grade_numbers(answer, tool_values([_call("get_price_history", history)])) == ([], [])
+
+
 def test_an_index_level_is_never_money():
     assert _checked(ON_US, "The S&P 500 closed at 6,800.00 on 8 Dec.", SP500) == []
     assert any("index level" in flag for flag in _checked(ON_US, "The S&P 500 closed at $6,800.00 on 8 Dec.", SP500))
