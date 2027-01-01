@@ -164,3 +164,16 @@ def test_gate_rejects_invalid_limits():
         RunGate(max_concurrent=0, max_queue=1)
     with pytest.raises(ValueError):
         RunGate(max_concurrent=1, max_queue=-1)
+
+
+def test_is_waiting_is_about_the_owners_place_in_the_queue_only():
+    gate = RunGate(max_concurrent=1, max_queue=3)
+    running = gate.try_join("alice")
+    assert not gate.is_waiting("alice")  # her question is being answered, not waiting
+    queued = gate.try_join("alice")
+    gate.try_join()
+    assert gate.is_waiting("alice") and not gate.is_waiting("bob")
+    assert running is not None and queued is not None
+    running.release()
+    assert not gate.is_waiting("alice")
+    queued.release()

@@ -1030,3 +1030,43 @@ def test_zero_means_no_daily_limit(tmp_path, wh_root, config_root, models):
     sid = client.post("/api/chat/sessions", json={}, headers=viewer).json()["id"]
     for _ in range(3):
         assert client.post(f"/api/chat/sessions/{sid}/messages", json={"text": "hi"}, headers=viewer).status_code == 200
+
+
+def test_a_viewer_has_one_waiting_question_and_other_roles_any_number(tmp_path, wh_root, config_root, models):
+    app = build_app(tmp_path, wh_root, config_root, models, auth="session", CHAT_MAX_CONCURRENT_RUNS="1",
+                    CHAT_MAX_QUEUE="8", CHAT_VIEWER_DAILY_LIMIT="2")
+    gate = app.state.run_gate
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE) as client:
+
+            async def new_chat(name: str) -> str:
+                return (await client.post("/api/chat/sessions", json={}, headers=as_user(name))).json()["id"]
+
+            def ask(name: str, sid: str):
+                return client.post(f"/api/chat/sessions/{sid}/messages", json={"text": "hi"}, headers=as_user(name))
+
+            async def waiting(count: int) -> None:
+                async with asyncio.timeout(10):
+                    while len(gate._waiting) < count:
+                        await asyncio.sleep(0.01)
+
+            first, second = await new_chat("viewer"), await new_chat("viewer")
+            readers = [await new_chat("alice"), await new_chat("alice")]
+            held = gate.try_join()
+            tasks = [asyncio.create_task(ask("viewer", first))]
+            await waiting(1)
+            for _ in range(2):  # 429 again, never 409: the refusal gives the chat back
+                refused = await ask("viewer", second)
+                assert refused.status_code == 429
+                assert refused.json() == {"detail": "You already have a question waiting. Ask again once it's being answered."}
+            assert (await ask("viewer", first)).json() == BUSY  # the same chat keeps its own message
+            for number, sid in enumerate(readers, 2):
+                tasks.append(asyncio.create_task(ask("alice", sid)))
+                await waiting(number)
+            held.release()
+            async with asyncio.timeout(20):
+                assert [(await task).status_code for task in tasks] == [200, 200, 200]
+                assert (await ask("viewer", second)).status_code == 200  # the refusals didn't use up the day's two
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))  # without the rule the second question waits for ever

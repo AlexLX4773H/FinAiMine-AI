@@ -11,8 +11,9 @@ _TicketState = Literal["waiting", "admitted", "released"]
 class Ticket:
     """Queue position handle returned by ``RunGate.try_join``."""
 
-    def __init__(self, gate: "RunGate", state: _TicketState) -> None:
+    def __init__(self, gate: "RunGate", state: _TicketState, owner: str | None = None) -> None:
         self._gate = gate
+        self.owner = owner
         self._state: _TicketState = state
 
     async def wait(self) -> AsyncIterator[int]:
@@ -90,17 +91,21 @@ class RunGate:
         """Release ``session_id`` idempotently."""
         self._sessions.discard(session_id)
 
-    def try_join(self) -> Ticket | None:
+    def is_waiting(self, owner: str) -> bool:
+        """Whether a question of ``owner`` is in the queue and not yet being answered."""
+        return any(ticket.owner == owner for ticket in self._waiting)
+
+    def try_join(self, owner: str | None = None) -> Ticket | None:
         """Admit immediately if capacity allows, enqueue if space remains, or return ``None``."""
         if self._suggestion is not None and not self._suggestion.cancelling():
             self._suggestion.cancel()
         if not self._waiting and len(self._active) < self._max_concurrent:
-            ticket = Ticket(self, "admitted")
+            ticket = Ticket(self, "admitted", owner)
             self._active.add(ticket)
             return ticket
         if len(self._waiting) >= self._max_queue:
             return None
-        ticket = Ticket(self, "waiting")
+        ticket = Ticket(self, "waiting", owner)
         self._waiting.append(ticket)
         return ticket
 

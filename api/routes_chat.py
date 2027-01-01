@@ -48,7 +48,7 @@ from core.chat_store import BadCursor, ChatStore, SessionRecord
 from core.chat_visibility import prediction_answer_ids, without_predictions, without_us
 from core.chat_wire import message_wire, session_wire
 from core.markets import MarketId
-from core.messages import ASSISTANT_BUSY, DAILY_LIMIT_REACHED, US_ACCESS_DENIED
+from core.messages import ALREADY_WAITING, ASSISTANT_BUSY, DAILY_LIMIT_REACHED, US_ACCESS_DENIED
 from core.universe import Universe
 
 logger = logging.getLogger(__name__)
@@ -292,17 +292,20 @@ async def begin_turn(
 
     Sign-in, the JSON/Origin rule and the body are checked before this runs (route dependencies and
     FastAPI's own body validation). Then come ownership and market access (404), context (422),
-    the chat's claim (409), a place in the run queue (429, giving the claim back), and last a Viewer's
-    daily number of questions (429, giving both back), so a question refused earlier doesn't count.
+    the chat's claim (409), a place in the run queue (429, giving the claim back; a Viewer
+    may hold one waiting place), and last a Viewer's daily number of questions (429, giving both back),
+    so a question refused earlier doesn't count.
     """
     record = await run_in_threadpool(_own_session, store, user, session_id)
     context = await run_in_threadpool(_checked_context, body.context, record.market, universe_of)
     if not gate.claim_session(session_id):
         raise HTTPException(409, CHAT_BUSY)
-    ticket = gate.try_join()
+    # No await between the two calls, so questions sent together can't both take a place.
+    already_waiting = user.role == "viewer" and gate.is_waiting(user.username)
+    ticket = None if already_waiting else gate.try_join(user.username)
     if ticket is None:
         gate.release_session(session_id)
-        raise HTTPException(429, ASSISTANT_BUSY)
+        raise HTTPException(429, ALREADY_WAITING if already_waiting else ASSISTANT_BUSY)
     turn = PendingTurn(
         gate=gate,
         ticket=ticket,
@@ -334,7 +337,7 @@ async def begin_turn(
     responses={
         404: {"description": NO_SUCH_CHAT},
         409: {"description": CHAT_BUSY},
-        429: {"description": f"{ASSISTANT_BUSY} Or: {DAILY_LIMIT_REACHED}"},
+        429: {"description": f"{ASSISTANT_BUSY} Or: {ALREADY_WAITING} Or: {DAILY_LIMIT_REACHED}"},
     },
 )
 async def send_message(
